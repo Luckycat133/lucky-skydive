@@ -26,6 +26,11 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     public var compositeCursor: Bool
     public var includeMultiDisplayStrip: Bool
     public var codec: DesktopCodec
+    /// Titles of Skydive's own windows that stay visible to the agent even when
+    /// Skydive's UI is excluded from capture (so it can see and drive Practice Lab).
+    public var exceptingWindowTitles: [String]
+
+    public static let defaultExceptingWindowTitles = ["Skydive Practice Lab", "Welcome to Skydive"]
 
     public init(
         preferredDisplayUUID: String? = nil,
@@ -35,7 +40,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         includeSkydiveUI: Bool = false,
         compositeCursor: Bool = true,
         includeMultiDisplayStrip: Bool = true,
-        codec: DesktopCodec = .jpeg
+        codec: DesktopCodec = .jpeg,
+        exceptingWindowTitles: [String] = ScreenCaptureSettings.defaultExceptingWindowTitles
     ) {
         self.preferredDisplayUUID = preferredDisplayUUID
         self.fps = fps
@@ -45,6 +51,34 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         self.compositeCursor = compositeCursor
         self.includeMultiDisplayStrip = includeMultiDisplayStrip
         self.codec = codec
+        self.exceptingWindowTitles = exceptingWindowTitles
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case preferredDisplayUUID
+        case fps
+        case maxDimension
+        case jpegQuality
+        case includeSkydiveUI
+        case compositeCursor
+        case includeMultiDisplayStrip
+        case codec
+        case exceptingWindowTitles
+    }
+
+    /// Tolerant decoding so previously persisted settings (missing newer keys) keep loading.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = ScreenCaptureSettings()
+        preferredDisplayUUID = try c.decodeIfPresent(String.self, forKey: .preferredDisplayUUID)
+        fps = try c.decodeIfPresent(Double.self, forKey: .fps) ?? defaults.fps
+        maxDimension = try c.decodeIfPresent(Int.self, forKey: .maxDimension) ?? defaults.maxDimension
+        jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? defaults.jpegQuality
+        includeSkydiveUI = try c.decodeIfPresent(Bool.self, forKey: .includeSkydiveUI) ?? defaults.includeSkydiveUI
+        compositeCursor = try c.decodeIfPresent(Bool.self, forKey: .compositeCursor) ?? defaults.compositeCursor
+        includeMultiDisplayStrip = try c.decodeIfPresent(Bool.self, forKey: .includeMultiDisplayStrip) ?? defaults.includeMultiDisplayStrip
+        codec = try c.decodeIfPresent(DesktopCodec.self, forKey: .codec) ?? defaults.codec
+        exceptingWindowTitles = try c.decodeIfPresent([String].self, forKey: .exceptingWindowTitles) ?? defaults.exceptingWindowTitles
     }
 }
 
@@ -119,6 +153,23 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     private var lastEmitUptime: UInt64 = 0
     private var isRunning = false
 
+    // Temporary multi-display peek (overrides the captured display without touching preferredDisplayUUID).
+    private var peekDisplayUUID: String?
+    private var peekExpiryUptime: UInt64?
+    private var peekOriginPointerDisplayID: CGDirectDisplayID?
+    private var peekGeneration: UInt64 = 0
+
+    // Serialized SCStream filter reconciliation + voice-mode auxiliary caches.
+    private var filterReconcileTask: Task<Void, Never>?
+    private var isRetargeting = false
+    private var exceptedWindowIDs: Set<CGWindowID> = []
+    private var cachedDisplays: [LocalDisplayInfo] = []
+    private var thumbnailCache: [CGDirectDisplayID: CGImage] = [:]
+    private var lastAuxRefreshUptime: UInt64 = 0
+    private var auxRefreshInFlight = false
+
+    private static let auxRefreshIntervalNs: UInt64 = 3_000_000_000
+
     public override init() {
         super.init()
     }
@@ -135,6 +186,101 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         return latestFrame
     }
 
+    /// Display UUID currently being peeked at, or nil when following the permanent
+    /// `preferredDisplayUUID` / mouse pointer. Setting it starts a 15 s peek.
+    public var activePeekDisplayUUID: String? {
+        get {
+            _ = clearPeekIfPointerMovedDisplay()
+            return lock.withLock { currentPeekLocked() }
+        }
+        set { setTemporaryPeek(displayUUID: newValue) }
+    }
+
+    /// Temporarily captures `displayUUID` (e.g. after the agent clicks a strip thumbnail)
+    /// without overwriting the permanent `preferredDisplayUUID`. Passing nil, letting the
+    /// peek expire, or moving the pointer onto a different display returns capture to the
+    /// preferred display (follow-mouse when unset).
+    public func setTemporaryPeek(displayUUID: String?, durationSeconds: TimeInterval = 15) {
+        let trimmed = displayUUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uuid = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        let duration = max(0, durationSeconds)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let originPointerDisplayID: CGDirectDisplayID? = (uuid != nil && duration > 0)
+            ? DisplaySelection.displayContainingPointer()?.id
+            : nil
+
+        let generation: UInt64 = lock.withLock {
+            peekGeneration &+= 1
+            if let uuid, duration > 0 {
+                peekDisplayUUID = uuid
+                peekExpiryUptime = now + UInt64(duration * 1_000_000_000)
+                peekOriginPointerDisplayID = originPointerDisplayID
+            } else {
+                peekDisplayUUID = nil
+                peekExpiryUptime = nil
+                peekOriginPointerDisplayID = nil
+            }
+            return peekGeneration
+        }
+
+        if uuid != nil, duration > 0 {
+            queue.asyncAfter(deadline: .now() + duration) { [weak self] in
+                self?.expirePeek(generation: generation)
+            }
+        }
+        reconcileStreamFilter(retargetDisplay: true)
+    }
+
+    private func expirePeek(generation: UInt64) {
+        let expired: Bool = lock.withLock {
+            guard peekGeneration == generation, peekDisplayUUID != nil else { return false }
+            peekDisplayUUID = nil
+            peekExpiryUptime = nil
+            peekOriginPointerDisplayID = nil
+            return true
+        }
+        if expired {
+            reconcileStreamFilter(retargetDisplay: true)
+        }
+    }
+
+    /// Auto-clears the temporary peek when the physical mouse pointer moves onto a
+    /// different display than the one it occupied when the peek started.
+    @discardableResult
+    private func clearPeekIfPointerMovedDisplay() -> Bool {
+        let originID: CGDirectDisplayID? = lock.withLock {
+            guard currentPeekLocked() != nil else { return nil }
+            return peekOriginPointerDisplayID
+        }
+        guard let originID else { return false }
+        guard let currentPointerDisplayID = DisplaySelection.displayContainingPointer()?.id,
+              currentPointerDisplayID != originID else {
+            return false
+        }
+        return lock.withLock {
+            guard peekDisplayUUID != nil, peekOriginPointerDisplayID == originID else { return false }
+            peekDisplayUUID = nil
+            peekExpiryUptime = nil
+            peekOriginPointerDisplayID = nil
+            return true
+        }
+    }
+
+    /// Must be called with `lock` held.
+    private func currentPeekLocked() -> String? {
+        if let expiry = peekExpiryUptime, DispatchTime.now().uptimeNanoseconds >= expiry {
+            peekDisplayUUID = nil
+            peekExpiryUptime = nil
+            peekOriginPointerDisplayID = nil
+        }
+        return peekDisplayUUID
+    }
+
+    private func effectiveDisplayUUID(preferred: String?) -> String? {
+        _ = clearPeekIfPointerMovedDisplay()
+        return lock.withLock { currentPeekLocked() } ?? preferred
+    }
+
     public func start(settings: ScreenCaptureSettings) async throws {
         await stop()
 
@@ -143,43 +289,33 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let targetInfo = DisplaySelection.resolveDisplay(preferredUUID: settings.preferredDisplayUUID) else {
+        let targetUUID = effectiveDisplayUUID(preferred: settings.preferredDisplayUUID)
+        guard let targetInfo = DisplaySelection.resolveDisplay(preferredUUID: targetUUID) else {
             throw SkydiveError.displayUnavailable("No local display is available.")
         }
         guard let scDisplay = content.displays.first(where: { $0.displayID == targetInfo.id }) ?? content.displays.first else {
             throw SkydiveError.displayUnavailable("The selected local display is unavailable.")
         }
 
-        let excludedApps: [SCRunningApplication]
-        if settings.includeSkydiveUI {
-            excludedApps = []
-        } else {
-            let ownPID = ProcessInfo.processInfo.processIdentifier
-            excludedApps = content.applications.filter { $0.processID == ownPID }
-        }
-
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-        let config = SCStreamConfiguration()
-        let scaled = Self.scaledDimensions(
-            source: targetInfo.bounds.size,
-            maxDimension: settings.maxDimension
-        )
-        config.width = Int(scaled.width)
-        config.height = Int(scaled.height)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(settings.fps.rounded()))))
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.showsCursor = settings.compositeCursor
-        config.queueDepth = 3
+        let filter = Self.makeFilter(content: content, display: scDisplay, settings: settings)
+        let config = Self.makeStreamConfiguration(for: targetInfo, settings: settings)
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
 
+        let excepted = Set(Self.exceptedWindows(content: content, settings: settings).map(\.windowID))
+        let displays = DisplaySelection.currentDisplays()
         lock.withLock {
             self.settings = settings
             self.activeDisplay = targetInfo
             self.stream = scStream
             self.isRunning = true
+            self.isRetargeting = false
             self.lastEmitUptime = 0
+            self.exceptedWindowIDs = excepted
+            self.cachedDisplays = displays
+            self.thumbnailCache = [:]
+            self.lastAuxRefreshUptime = 0
         }
 
         try await scStream.startCapture()
@@ -192,6 +328,7 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             self.isRunning = false
             let s = self.stream
             self.stream = nil
+            self.thumbnailCache = [:]
             return s
         }()
 
@@ -207,18 +344,15 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let targetInfo = DisplaySelection.resolveDisplay(preferredUUID: settings.preferredDisplayUUID) else {
+        let targetUUID = effectiveDisplayUUID(preferred: settings.preferredDisplayUUID)
+        guard let targetInfo = DisplaySelection.resolveDisplay(preferredUUID: targetUUID) else {
             throw SkydiveError.displayUnavailable("No local display is available.")
         }
         guard let scDisplay = content.displays.first(where: { $0.displayID == targetInfo.id }) ?? content.displays.first else {
             throw SkydiveError.displayUnavailable("The selected local display is unavailable.")
         }
 
-        let excludedApps: [SCRunningApplication] = settings.includeSkydiveUI
-            ? []
-            : content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        let filter = Self.makeFilter(content: content, display: scDisplay, settings: settings)
         let config = SCStreamConfiguration()
         let scaled = Self.scaledDimensions(source: targetInfo.bounds.size, maxDimension: settings.maxDimension)
         config.width = Int(scaled.width)
@@ -234,7 +368,7 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             var imagesByID: [CGDirectDisplayID: CGImage] = [targetInfo.id: cgImage]
             for other in allDisplays where other.id != targetInfo.id {
                 if let scOther = content.displays.first(where: { $0.displayID == other.id }) {
-                    let otherFilter = SCContentFilter(display: scOther, excludingApplications: excludedApps, exceptingWindows: [])
+                    let otherFilter = Self.makeFilter(content: content, display: scOther, settings: settings)
                     let thumbCfg = SCStreamConfiguration()
                     let thumbSize = Self.scaledDimensions(source: other.bounds.size, maxDimension: 360)
                     thumbCfg.width = Int(thumbSize.width)
@@ -279,6 +413,169 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         return frame
     }
 
+    // MARK: - Filter / configuration builders
+
+    /// Skydive's own windows that remain capturable despite the app being excluded.
+    static func exceptedWindows(content: SCShareableContent, settings: ScreenCaptureSettings) -> [SCWindow] {
+        guard !settings.includeSkydiveUI else { return [] }
+        let titles = settings.exceptingWindowTitles
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !titles.isEmpty else { return [] }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        return content.windows.filter { window in
+            guard window.owningApplication?.processID == ownPID,
+                  let title = window.title, !title.isEmpty else { return false }
+            return titles.contains { title.caseInsensitiveCompare($0) == .orderedSame }
+        }
+    }
+
+    static func makeFilter(content: SCShareableContent, display: SCDisplay, settings: ScreenCaptureSettings) -> SCContentFilter {
+        guard !settings.includeSkydiveUI else {
+            return SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let excludedApps = content.applications.filter { $0.processID == ownPID }
+        let excepted = exceptedWindows(content: content, settings: settings)
+        return SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: excepted)
+    }
+
+    static func makeStreamConfiguration(for display: LocalDisplayInfo, settings: ScreenCaptureSettings) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let scaled = scaledDimensions(source: display.bounds.size, maxDimension: settings.maxDimension)
+        config.width = Int(scaled.width)
+        config.height = Int(scaled.height)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(settings.fps.rounded()))))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = settings.compositeCursor
+        config.queueDepth = 3
+        return config
+    }
+
+    // MARK: - Live stream reconciliation (peek retargeting + excepted window refresh)
+
+    /// Serially reconciles the running stream's filter with the desired state. When
+    /// `retargetDisplay` is true the captured display is re-resolved from peek/preferred;
+    /// otherwise only the excepted-window set (e.g. Practice Lab opening later) is refreshed.
+    private func reconcileStreamFilter(retargetDisplay: Bool) {
+        lock.lock()
+        let previous = filterReconcileTask
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.performFilterReconcile(retargetDisplay: retargetDisplay)
+        }
+        filterReconcileTask = task
+        lock.unlock()
+    }
+
+    private func performFilterReconcile(retargetDisplay: Bool) async {
+        let snapshot: (SCStream, ScreenCaptureSettings, LocalDisplayInfo)? = lock.withLock {
+            guard isRunning, let stream, let activeDisplay else { return nil }
+            return (stream, settings, activeDisplay)
+        }
+        guard let snapshot else { return }
+        let (stream, cfg, current) = snapshot
+
+        let target: LocalDisplayInfo
+        if retargetDisplay {
+            let uuid = effectiveDisplayUUID(preferred: cfg.preferredDisplayUUID)
+            guard let resolved = DisplaySelection.resolveDisplay(preferredUUID: uuid) else { return }
+            target = resolved
+        } else {
+            target = current
+        }
+
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let scDisplay = content.displays.first(where: { $0.displayID == target.id }) else {
+            return
+        }
+        let excepted = Set(Self.exceptedWindows(content: content, settings: cfg).map(\.windowID))
+        let displayChanged = target.id != current.id
+        let exceptionsChanged = lock.withLock { excepted != exceptedWindowIDs }
+        guard displayChanged || exceptionsChanged else { return }
+
+        let filter = Self.makeFilter(content: content, display: scDisplay, settings: cfg)
+        if displayChanged {
+            // Suppress frames while the stream switches so no frame is tagged with the wrong display.
+            lock.withLock { isRetargeting = true }
+        }
+        do {
+            if displayChanged {
+                try await stream.updateConfiguration(Self.makeStreamConfiguration(for: target, settings: cfg))
+            }
+            try await stream.updateContentFilter(filter)
+            lock.withLock {
+                self.isRetargeting = false
+                guard self.stream === stream else { return }
+                self.exceptedWindowIDs = excepted
+                if displayChanged {
+                    self.activeDisplay = target
+                    self.thumbnailCache = [:]
+                    self.lastAuxRefreshUptime = 0
+                    self.lastEmitUptime = 0
+                }
+            }
+        } catch {
+            lock.withLock { isRetargeting = false }
+            onError?(error)
+        }
+    }
+
+    /// Periodically refreshes the display list, other-display thumbnails for the voice-mode
+    /// strip, and the excepted-window filter (cheap: at most once every 3 s).
+    private func scheduleAuxiliaryRefreshIfNeeded(now: UInt64) {
+        let shouldRefresh: Bool = lock.withLock {
+            guard isRunning, !auxRefreshInFlight else { return false }
+            guard lastAuxRefreshUptime == 0 || now >= lastAuxRefreshUptime + Self.auxRefreshIntervalNs else { return false }
+            auxRefreshInFlight = true
+            lastAuxRefreshUptime = now
+            return true
+        }
+        guard shouldRefresh else { return }
+        Task { [weak self] in
+            await self?.refreshAuxiliaryState()
+        }
+    }
+
+    private func refreshAuxiliaryState() async {
+        defer { lock.withLock { auxRefreshInFlight = false } }
+
+        let snapshot: (ScreenCaptureSettings, LocalDisplayInfo)? = lock.withLock {
+            guard isRunning, let activeDisplay else { return nil }
+            return (settings, activeDisplay)
+        }
+        guard let snapshot else { return }
+        let (cfg, primary) = snapshot
+
+        if !cfg.includeSkydiveUI {
+            reconcileStreamFilter(retargetDisplay: false)
+        }
+
+        let displays = DisplaySelection.currentDisplays()
+        var thumbs: [CGDirectDisplayID: CGImage] = [:]
+        if cfg.includeMultiDisplayStrip, displays.count > 1,
+           let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
+            for other in displays where other.id != primary.id {
+                guard let scOther = content.displays.first(where: { $0.displayID == other.id }) else { continue }
+                let thumbCfg = SCStreamConfiguration()
+                let thumbSize = Self.scaledDimensions(source: other.bounds.size, maxDimension: 360)
+                thumbCfg.width = Int(thumbSize.width)
+                thumbCfg.height = Int(thumbSize.height)
+                thumbCfg.showsCursor = false
+                let otherFilter = Self.makeFilter(content: content, display: scOther, settings: cfg)
+                if let img = try? await SCScreenshotManager.captureImage(contentFilter: otherFilter, configuration: thumbCfg) {
+                    thumbs[other.id] = img
+                }
+            }
+        }
+
+        lock.withLock {
+            guard isRunning, activeDisplay?.id == primary.id else { return }
+            cachedDisplays = displays
+            thumbnailCache = thumbs
+        }
+    }
+
     public static func scaledDimensions(source: CGSize, maxDimension: Int) -> CGSize {
         let maxD = CGFloat(max(320, maxDimension))
         guard source.width > 0, source.height > 0 else { return CGSize(width: 1280, height: 720) }
@@ -289,14 +586,9 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         return CGSize(width: w, height: h)
     }
 
-    private func encodeJPEG(pixelBuffer: CVPixelBuffer, quality: Double) -> (Data, CGSize)? {
+    private func makeCGImage(pixelBuffer: CVPixelBuffer) -> CGImage? {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let extent = ciImage.extent
-        guard let cgImage = ciContext.createCGImage(ciImage, from: extent),
-              let data = encodeJPEG(cgImage: cgImage, quality: quality) else {
-            return nil
-        }
-        return (data, CGSize(width: cgImage.width, height: cgImage.height))
+        return ciContext.createCGImage(ciImage, from: ciImage.extent)
     }
 
     private func encodeJPEG(cgImage: CGImage, quality: Double) -> Data? {
@@ -325,21 +617,59 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
         let display = activeDisplay
         let now = DispatchTime.now().uptimeNanoseconds
         let minDeltaNs = UInt64((1.0 / max(0.25, cfg.fps)) * 1_000_000_000.0)
-        let shouldEmit = running && (now >= lastEmitUptime + minDeltaNs || lastEmitUptime == 0)
+        let shouldEmit = running && !isRetargeting && (now >= lastEmitUptime + minDeltaNs || lastEmitUptime == 0)
         if shouldEmit { lastEmitUptime = now }
+        let displays = cachedDisplays
+        let thumbnails = thumbnailCache
+        let hasActivePeek = currentPeekLocked() != nil
         lock.unlock()
 
         guard shouldEmit, let display, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        guard let (jpeg, size) = encodeJPEG(pixelBuffer: pixelBuffer, quality: cfg.jpegQuality) else { return }
-
+        if clearPeekIfPointerMovedDisplay() {
+            reconcileStreamFilter(retargetDisplay: true)
+            return
+        }
         let cursor = CGEvent(source: nil)?.location ?? .zero
+        if !hasActivePeek,
+           cfg.preferredDisplayUUID == nil,
+           displays.count > 1,
+           let pointerDisplay = displays.first(where: { $0.bounds.contains(cursor) }),
+           pointerDisplay.id != display.id {
+            reconcileStreamFilter(retargetDisplay: true)
+            return
+        }
+        scheduleAuxiliaryRefreshIfNeeded(now: now)
+        guard let cgImage = makeCGImage(pixelBuffer: pixelBuffer) else { return }
+
+        var finalImage = cgImage
+        var stripLayout: DisplayStripLayout?
+
+        // Voice-mode multi-display strip, composed from cached thumbnails of the other displays.
+        if cfg.includeMultiDisplayStrip, displays.count > 1, displays.contains(where: { $0.id == display.id }) {
+            var imagesByID = thumbnails
+            imagesByID[display.id] = cgImage
+            let pointerDisplayID = displays.first(where: { $0.bounds.contains(cursor) })?.id ?? display.id
+            if let composed = MultiDisplayComposer.compose(
+                primaryImage: cgImage,
+                primaryDisplay: display,
+                allDisplays: displays,
+                imagesByDisplayID: imagesByID,
+                pointerDisplayID: pointerDisplayID
+            ) {
+                finalImage = composed.image
+                stripLayout = composed.layout
+            }
+        }
+
+        guard let jpeg = encodeJPEG(cgImage: finalImage, quality: cfg.jpegQuality) else { return }
         let frame = CapturedFrame(
             jpegData: jpeg,
-            pictureSize: size,
+            pictureSize: CGSize(width: finalImage.width, height: finalImage.height),
             displayBounds: display.bounds,
             displayID: display.id,
             displayUUID: display.uuid,
-            cursorLocation: cursor
+            cursorLocation: cursor,
+            multiDisplayLayout: stripLayout
         )
 
         lock.lock()

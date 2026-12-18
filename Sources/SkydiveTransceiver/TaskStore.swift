@@ -17,6 +17,8 @@ public struct SessionTaskRecord: Codable, Hashable, Sendable, Identifiable {
     public var createdAt: Date
     public var updatedAt: Date
     public var completionSummary: String?
+    /// Queue priority; higher values are promoted first by `nextQueuedTask()`.
+    public var priority: Int
 
     public init(
         id: Int,
@@ -25,7 +27,8 @@ public struct SessionTaskRecord: Codable, Hashable, Sendable, Identifiable {
         state: TaskLifecycleState = .active,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        completionSummary: String? = nil
+        completionSummary: String? = nil,
+        priority: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -34,6 +37,42 @@ public struct SessionTaskRecord: Codable, Hashable, Sendable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.completionSummary = completionSummary
+        self.priority = priority
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, request, state, createdAt, updatedAt, completionSummary, priority
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        request = try c.decode(String.self, forKey: .request)
+        state = try c.decode(TaskLifecycleState.self, forKey: .state)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        completionSummary = try c.decodeIfPresent(String.self, forKey: .completionSummary)
+        priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 0
+    }
+}
+
+/// A persisted conversation/history line for a task, used to replay context when resuming.
+public struct HistoryEntryRecord: Codable, Hashable, Sendable, Identifiable {
+    public let id: Int
+    public let taskID: Int?
+    public let role: String
+    public let channel: String
+    public let text: String
+    public let createdAt: Date
+
+    public init(id: Int, taskID: Int?, role: String, channel: String, text: String, createdAt: Date = Date()) {
+        self.id = id
+        self.taskID = taskID
+        self.role = role
+        self.channel = channel
+        self.text = text
+        self.createdAt = createdAt
     }
 }
 
@@ -69,6 +108,7 @@ public actor TaskStore {
         }
         self.db = handle
         try Self.bootstrapSchema(db: handle)
+        try Self.migrateSchema(db: handle)
     }
 
     deinit {
@@ -123,11 +163,44 @@ public actor TaskStore {
         }
     }
 
+    /// Additive, idempotent migrations for databases created by older builds.
+    private static func migrateSchema(db: OpaquePointer?) throws {
+        let migrations = [
+            "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;"
+        ]
+        for sql in migrations {
+            var errMsg: UnsafeMutablePointer<CChar>?
+            if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
+                let msg = errMsg.map { String(cString: $0) } ?? "Migration error"
+                sqlite3_free(errMsg)
+                // Column already present (fresh or previously migrated database) — safe to ignore.
+                if msg.lowercased().contains("duplicate column") { continue }
+                throw SkydiveError.storageError("Schema migration failed: \(msg)")
+            }
+        }
+        _ = sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_history_task ON history_entries(task_id, id);", nil, nil, nil)
+    }
+
+    private static let taskColumns = "id, title, request, state, created_at, updated_at, completion_summary, priority"
+
+    private func readTaskRow(_ stmt: OpaquePointer?, defaultState: TaskLifecycleState) -> SessionTaskRecord {
+        SessionTaskRecord(
+            id: Int(sqlite3_column_int64(stmt, 0)),
+            title: colText(stmt, 1),
+            request: colText(stmt, 2),
+            state: TaskLifecycleState(rawValue: colText(stmt, 3)) ?? defaultState,
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
+            completionSummary: sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : colText(stmt, 6),
+            priority: Int(sqlite3_column_int64(stmt, 7))
+        )
+    }
+
     // MARK: - Tasks
 
-    public func createTask(title: String, request: String, state: TaskLifecycleState = .active) throws -> SessionTaskRecord {
+    public func createTask(title: String, request: String, state: TaskLifecycleState = .active, priority: Int = 0) throws -> SessionTaskRecord {
         let now = Date()
-        let sql = "INSERT INTO tasks (title, request, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO tasks (title, request, state, created_at, updated_at, priority) VALUES (?, ?, ?, ?, ?, ?);"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw lastError("prepare createTask")
@@ -139,19 +212,21 @@ public actor TaskStore {
         bindText(stmt, index: 3, value: state.rawValue)
         sqlite3_bind_double(stmt, 4, now.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 5, now.timeIntervalSince1970)
+        sqlite3_bind_int64(stmt, 6, Int64(priority))
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastError("step createTask")
         }
         let rowID = Int(sqlite3_last_insert_rowid(db))
-        return SessionTaskRecord(id: rowID, title: title, request: request, state: state, createdAt: now, updatedAt: now)
+        return SessionTaskRecord(id: rowID, title: title, request: request, state: state, createdAt: now, updatedAt: now, priority: priority)
     }
 
-    public func updateTask(id: Int, title: String? = nil, state: TaskLifecycleState? = nil, completionSummary: String? = nil) throws {
+    public func updateTask(id: Int, title: String? = nil, state: TaskLifecycleState? = nil, completionSummary: String? = nil, priority: Int? = nil) throws {
         var sets: [String] = ["updated_at = ?"]
         if title != nil { sets.append("title = ?") }
         if state != nil { sets.append("state = ?") }
         if completionSummary != nil { sets.append("completion_summary = ?") }
+        if priority != nil { sets.append("priority = ?") }
         let sql = "UPDATE tasks SET \(sets.joined(separator: ", ")) WHERE id = ?;"
 
         var stmt: OpaquePointer?
@@ -165,6 +240,7 @@ public actor TaskStore {
         if let title { bindText(stmt, index: idx, value: title); idx += 1 }
         if let state { bindText(stmt, index: idx, value: state.rawValue); idx += 1 }
         if let completionSummary { bindText(stmt, index: idx, value: completionSummary); idx += 1 }
+        if let priority { sqlite3_bind_int64(stmt, idx, Int64(priority)); idx += 1 }
         sqlite3_bind_int64(stmt, idx, Int64(id))
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -173,7 +249,7 @@ public actor TaskStore {
     }
 
     public func listTasks(limit: Int = 50) -> [SessionTaskRecord] {
-        let sql = "SELECT id, title, request, state, created_at, updated_at, completion_summary FROM tasks ORDER BY updated_at DESC LIMIT ?;"
+        let sql = "SELECT \(Self.taskColumns) FROM tasks ORDER BY updated_at DESC LIMIT ?;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
@@ -181,14 +257,7 @@ public actor TaskStore {
 
         var out: [SessionTaskRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = Int(sqlite3_column_int64(stmt, 0))
-            let title = colText(stmt, 1)
-            let req = colText(stmt, 2)
-            let state = TaskLifecycleState(rawValue: colText(stmt, 3)) ?? .done
-            let created = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
-            let updated = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
-            let summary = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : colText(stmt, 6)
-            out.append(SessionTaskRecord(id: id, title: title, request: req, state: state, createdAt: created, updatedAt: updated, completionSummary: summary))
+            out.append(readTaskRow(stmt, defaultState: .done))
         }
         return out
     }
@@ -217,34 +286,46 @@ public actor TaskStore {
         return Int(sqlite3_changes(db))
     }
 
-    /// Returns the oldest `.queued` task in FIFO order so multi-task execution promotes cleanly.
+    /// Returns the next `.queued` task: highest priority first, then FIFO by creation time.
     public func nextQueuedTask() -> SessionTaskRecord? {
-        let sql = "SELECT id, title, request, state, created_at, updated_at, completion_summary FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1;"
+        let sql = "SELECT \(Self.taskColumns) FROM tasks WHERE state = 'queued' ORDER BY priority DESC, created_at ASC, id ASC LIMIT 1;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return SessionTaskRecord(
-            id: Int(sqlite3_column_int64(stmt, 0)),
-            title: colText(stmt, 1),
-            request: colText(stmt, 2),
-            state: TaskLifecycleState(rawValue: colText(stmt, 3)) ?? .queued,
-            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
-            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
-            completionSummary: sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : colText(stmt, 6)
-        )
+        return readTaskRow(stmt, defaultState: .queued)
     }
 
+    /// Deletes a task together with its per-task notes and history entries (shared `task_id = 0` notes are untouched).
     public func deleteTask(id: Int) throws {
-        let sql = "DELETE FROM tasks WHERE id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw lastError("prepare deleteTask")
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            throw lastError("begin deleteTask")
         }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(id))
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw lastError("step deleteTask")
+        let statements = [
+            "DELETE FROM note_files WHERE task_id = ?;",
+            "DELETE FROM history_entries WHERE task_id = ?;",
+            "DELETE FROM tasks WHERE id = ?;"
+        ]
+        do {
+            for sql in statements {
+                // Never cascade into the shared memory namespace.
+                if id == 0 && sql.contains("note_files") { continue }
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    throw lastError("prepare deleteTask")
+                }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_int64(stmt, 1, Int64(id))
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw lastError("step deleteTask")
+                }
+            }
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+                throw lastError("commit deleteTask")
+            }
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
         }
     }
 
@@ -255,6 +336,26 @@ public actor TaskStore {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
+
+        var out: [NoteFileRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(NoteFileRecord(
+                taskID: Int(sqlite3_column_int64(stmt, 0)),
+                path: colText(stmt, 1),
+                content: colText(stmt, 2),
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            ))
+        }
+        return out
+    }
+
+    /// Notes scoped to a single task (`task_id = taskID`), ordered by path.
+    public func listNotes(taskID: Int) -> [NoteFileRecord] {
+        let sql = "SELECT task_id, path, content, updated_at FROM note_files WHERE task_id = ? ORDER BY path ASC;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(taskID))
 
         var out: [NoteFileRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -323,6 +424,35 @@ public actor TaskStore {
         bindText(stmt, index: 4, value: text)
         sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
         _ = sqlite3_step(stmt)
+    }
+
+    /// Returns the most recent `limit` history entries for a task in chronological (oldest-first) order,
+    /// suitable for replaying context when a paused/queued task is resumed.
+    public func listHistory(taskID: Int, limit: Int = 30) -> [HistoryEntryRecord] {
+        let sql = """
+        SELECT id, task_id, role, channel, text, created_at FROM (
+            SELECT id, task_id, role, channel, text, created_at FROM history_entries
+            WHERE task_id = ? ORDER BY id DESC LIMIT ?
+        ) ORDER BY id ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(taskID))
+        sqlite3_bind_int64(stmt, 2, Int64(max(0, limit)))
+
+        var out: [HistoryEntryRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(HistoryEntryRecord(
+                id: Int(sqlite3_column_int64(stmt, 0)),
+                taskID: sqlite3_column_type(stmt, 1) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, 1)),
+                role: colText(stmt, 2),
+                channel: colText(stmt, 3),
+                text: colText(stmt, 4),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+            ))
+        }
+        return out
     }
 
     public func resetMemoryAndCompletedTasks() throws {

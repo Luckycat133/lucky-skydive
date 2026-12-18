@@ -63,6 +63,11 @@ public final class DesktopSession {
     public var pendingGuardianAssessment: GuardianAssessment?
     public var pendingClickReview: PendingClickReview?
 
+    /// True while Skydive is driving the desktop: during a text-vision loop **or** while the
+    /// realtime voice tool worker is executing tool calls. Physical takeover keys off this
+    /// (not just `runState == .working`, which is never set in voice mode).
+    public private(set) var isAgentActing: Bool = false
+
     // Core subsystems
     private let screenCapture = ScreenCaptureEngine()
     private let audioEngine = DesktopAudioEngine()
@@ -82,7 +87,21 @@ public final class DesktopSession {
     private var visionClient: VisionTurnClient?
     private var realtimeTransceiver: RealtimeVoiceTransceiver?
     private var activeRunTask: Task<Void, Never>?
-    private var guardianContinuation: CheckedContinuation<Bool, Never>?
+    private let guardianGate = GuardianApprovalGate()
+    private var activeVisionRunToken: UUID?
+
+    // Serialized realtime voice tool execution (FIFO, single worker).
+    private struct PendingVoiceToolCall {
+        let call: ProposedToolCall
+        let receivedAt: SessionTimestamp
+    }
+    private var pendingVoiceToolCalls: [PendingVoiceToolCall] = []
+    private var voiceToolWorkerTask: Task<Void, Never>?
+    private var voiceToolWorkerID: UUID?
+    private var isExecutingVoiceTool = false
+    /// Set when the user physically takes over during voice mode; cleared on the next user turn.
+    private var voiceToolsSuspended = false
+    private var realtimeProvider: EngineProviderKind?
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
     private var latestAXContext: String = ""
@@ -112,6 +131,7 @@ public final class DesktopSession {
 
     public func bootstrap() {
         permissions.refresh()
+        NSApp.setActivationPolicy(preferences.showInDock ? .regular : .accessory)
         applyPreferencesToSubsystems()
         agentLink.register(launcher: preferences.launcherShortcut, stop: preferences.stopShortcut)
         _ = physicalMonitor.start()
@@ -196,6 +216,7 @@ public final class DesktopSession {
             guard let self else { return }
             Task { @MainActor in
                 self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
                 if self.isVoiceActive, !self.isLocalVoiceMode, Date().timeIntervalSince(self.lastFrameSentAt) >= 1.0 {
                     self.lastFrameSentAt = Date()
                     self.statistics.sentFrames += 1
@@ -224,7 +245,7 @@ public final class DesktopSession {
 
     // MARK: - User Actions & Multi-Task Queue
 
-    public func submitPrompt(_ rawText: String? = nil) {
+    public func submitPrompt(_ rawText: String? = nil, source: TaskInputSource = .text) {
         let text = (rawText ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
@@ -243,6 +264,7 @@ public final class DesktopSession {
         if isVoiceActive && !isLocalVoiceMode, let realtime = realtimeTransceiver {
             log.append(channel: .user, title: text)
             statusHeadline = "Steering live session…"
+            resumeVoiceToolsAfterUserTurn()
             Task {
                 let frame = try? await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
                 await realtime.sendTextPrompt(text, latestFrame: frame)
@@ -252,11 +274,13 @@ public final class DesktopSession {
 
         // Multi-task priority queue: if a task is currently running, queue the new request cleanly
         if runState == .working {
+            let priority = TaskPriorityClassifier.classify(request: text, source: source)
             Task {
                 if let queued = try? await taskStore?.createTask(
                     title: String(text.prefix(64)),
                     request: text,
-                    state: .queued
+                    state: .queued,
+                    priority: priority
                 ) {
                     await reloadTasksAndNotes()
                     log.append(channel: .system, title: "Queued task #\(queued.id)", detail: text)
@@ -274,7 +298,36 @@ public final class DesktopSession {
             noticeMessage = "Wait for the current task to finish or stop it before resuming."
             return
         }
-        startTextVisionTask(prompt: task.request, existingTask: task)
+        Task {
+            let context = await buildResumeContext(for: task)
+            guard self.runState != .working else {
+                self.noticeMessage = "Wait for the current task to finish or stop it before resuming."
+                return
+            }
+            self.startTextVisionTask(prompt: task.request, existingTask: task, resumeContext: context)
+        }
+    }
+
+    /// Compact replay of a paused task's prior conversation and task-scoped notes, so a resumed
+    /// run continues where it left off instead of starting from scratch.
+    private func buildResumeContext(for task: SessionTaskRecord) async -> String? {
+        guard let taskStore else { return nil }
+        let history = await taskStore.listHistory(
+            taskID: task.id,
+            limit: TaskResumeContextBuilder.defaultMaxHistoryEntries
+        )
+        let notes = await taskStore.listNotes(taskID: task.id)
+        return TaskResumeContextBuilder.build(for: task, history: history, notes: notes)
+    }
+
+    public func promoteQueuedTask(_ task: SessionTaskRecord) {
+        let promoted = TaskPriorityClassifier.runNextPromotionPriority
+        Task {
+            try? await taskStore?.updateTask(id: task.id, priority: promoted)
+            await reloadTasksAndNotes()
+            log.append(channel: .system, title: "Promoted queued task #\(task.id) to Run Next", detail: task.title)
+            noticeMessage = "Run Next: \"\(task.title)\""
+        }
     }
 
     public func cancelQueuedTask(_ task: SessionTaskRecord) {
@@ -356,22 +409,21 @@ public final class DesktopSession {
 
     public func approveGuardianAction() {
         sounds.play(.confirm)
-        let cont = guardianContinuation
-        guardianContinuation = nil
-        pendingGuardianAssessment = nil
-        cont?.resume(returning: true)
+        resolveGuardianApproval(true)
     }
 
     public func denyGuardianAction() {
         sounds.play(.stop)
-        let cont = guardianContinuation
-        guardianContinuation = nil
+        resolveGuardianApproval(false)
+    }
+
+    private func resolveGuardianApproval(_ approved: Bool) {
         pendingGuardianAssessment = nil
-        cont?.resume(returning: false)
+        guardianGate.resolve(approved: approved)
     }
 
     public func pauseForUserInterruption(reason: String) {
-        guard runState == .working else { return }
+        guard runState == .working || isAgentActing else { return }
         desktopInput.cancelAndReleaseAll()
         physicalMonitor.isAgentOperating = false
         cursorOverlay.hide()
@@ -380,8 +432,18 @@ public final class DesktopSession {
         noticeMessage = "Control returned to you (\(reason))."
         log.append(channel: .safety, title: "User took control", detail: reason)
 
+        // Never leave an approval prompt (and its awaiting task) dangling.
+        resolveGuardianApproval(false)
+
         activeRunTask?.cancel()
         activeRunTask = nil
+        activeVisionRunToken = nil
+        refreshAgentActing()
+
+        if isVoiceActive && !isLocalVoiceMode {
+            cancelQueuedVoiceToolCalls(reason: "Interrupted: the user took physical control (\(reason)). Wait for new instructions.")
+            Task { await realtimeTransceiver?.cancelResponse() }
+        }
 
         if let active = activeTask {
             Task {
@@ -398,11 +460,9 @@ public final class DesktopSession {
         activeRunTask?.cancel()
         activeRunTask = nil
 
-        if let cont = guardianContinuation {
-            guardianContinuation = nil
-            pendingGuardianAssessment = nil
-            cont.resume(returning: false)
-        }
+        resolveGuardianApproval(false)
+        activeVisionRunToken = nil
+        dropVoiceToolQueue()
 
         desktopInput.cancelAndReleaseAll()
         physicalMonitor.isAgentOperating = false
@@ -429,7 +489,7 @@ public final class DesktopSession {
 
     // MARK: - Vision + Tool Execution Loop
 
-    private func startTextVisionTask(prompt: String, existingTask: SessionTaskRecord?) {
+    private func startTextVisionTask(prompt: String, existingTask: SessionTaskRecord?, resumeContext: String? = nil) {
         activeRunTask?.cancel()
         applyPreferencesToSubsystems()
 
@@ -461,7 +521,13 @@ public final class DesktopSession {
 
         activeRunTask = Task { [weak self] in
             guard let self else { return }
-            await self.runVisionLoop(prompt: prompt, profile: profile, client: client, existingTask: existingTask)
+            await self.runVisionLoop(
+                prompt: prompt,
+                profile: profile,
+                client: client,
+                existingTask: existingTask,
+                resumeContext: resumeContext
+            )
         }
     }
 
@@ -469,10 +535,21 @@ public final class DesktopSession {
         prompt: String,
         profile: EngineProfile,
         client: VisionTurnClient,
-        existingTask: SessionTaskRecord?
+        existingTask: SessionTaskRecord?,
+        resumeContext: String? = nil
     ) async {
+        let runToken = UUID()
+        activeVisionRunToken = runToken
+        refreshAgentActing()
+        defer {
+            if activeVisionRunToken == runToken {
+                activeVisionRunToken = nil
+            }
+            refreshAgentActing()
+        }
+
+        var taskRec: SessionTaskRecord?
         do {
-            let taskRec: SessionTaskRecord?
             if let existingTask {
                 try? await taskStore?.updateTask(id: existingTask.id, state: .active)
                 taskRec = existingTask
@@ -501,6 +578,9 @@ public final class DesktopSession {
 
             var pendingToolFeedback: [(callID: String, name: String, result: String)] = []
             var stepPrompt: String? = prompt
+            if let resumeContext, !resumeContext.isEmpty {
+                stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
+            }
 
             for step in 1...max(1, profile.maxStepsPerTurn) {
                 if Task.isCancelled { break }
@@ -509,6 +589,7 @@ public final class DesktopSession {
                 let captureTs = SessionTimestamp()
                 let frame = try await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
                 desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
                 statistics.sentFrames += 1
 
                 let axPresentation = preferences.includeAccessibilityTree
@@ -613,6 +694,15 @@ public final class DesktopSession {
                         }
                     }
                 } else {
+                    // Inline DSL actions have no tool-call IDs, so their noteworthy outcomes
+                    // (VFS output, display switches, errors, safety blocks/denials) are fed back
+                    // as text in the next turn's prompt.
+                    var inlineFeedback: [String] = []
+                    defer {
+                        if !inlineFeedback.isEmpty {
+                            stepPrompt = "Results of your previous inline actions:\n" + inlineFeedback.joined(separator: "\n")
+                        }
+                    }
                     for action in turn.inlineActions {
                         if Task.isCancelled { break }
                         let result = await executeGuardedAction(
@@ -624,6 +714,10 @@ public final class DesktopSession {
                             latestFrame: frame,
                             taskID: taskRec?.id
                         )
+                        let message = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !result.didStop, !message.isEmpty, !message.hasPrefix("OK: executed") {
+                            inlineFeedback.append("- \(action.humanSummary) → \(String(message.prefix(1_200)))")
+                        }
                         if result.didStop {
                             shouldStop = true
                             stopSummary = result.stopSummary
@@ -647,12 +741,31 @@ public final class DesktopSession {
         } catch let err as SkydiveError where err.localizedDescription == SkydiveError.cancelled.localizedDescription {
             // Handled by stop/interruption
         } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                return
+            }
             physicalMonitor.isAgentOperating = false
+            desktopInput.releaseAllHeldInputs()
             cursorOverlay.hide()
             runState = .error
             noticeMessage = error.localizedDescription
             statusHeadline = "Error"
             log.append(channel: .error, title: "Execution failed", detail: error.localizedDescription)
+
+            // Failed tasks must never stay stuck as `.active`: park them as paused so they can be resumed.
+            _ = await recorder.finish()
+            if !isVoiceActive {
+                await screenCapture.stop()
+            }
+            if let failed = activeTask ?? taskRec {
+                try? await taskStore?.updateTask(
+                    id: failed.id,
+                    state: .paused,
+                    completionSummary: "Error: \(error.localizedDescription)"
+                )
+            }
+            activeTask = nil
+            await reloadTasksAndNotes()
         }
     }
 
@@ -731,8 +844,13 @@ public final class DesktopSession {
         if case .click(_, _, let maybePt) = action,
            let pt = maybePt,
            let slot = latestFrame?.multiDisplayLayout?.hitTestThumbnail(atPicturePoint: pt) {
-            let msg = switchActiveDisplay(identifier: slot.displayUUID)
-            log.append(channel: .command, title: "Switched display via thumbnail", detail: msg)
+            // Temporary 15 s peek — never overwrites the user's permanent preferred display.
+            screenCapture.setTemporaryPeek(displayUUID: slot.displayUUID, durationSeconds: 15)
+            if let info = DisplaySelection.currentDisplays().first(where: { $0.uuid == slot.displayUUID }) {
+                attachOverlay(toDisplayID: info.id, displayUUID: info.uuid)
+            }
+            let msg = "Peeking at display \"\(slot.displayName)\" for 15 seconds; the next screenshot shows it. Capture returns to the preferred display afterwards."
+            log.append(channel: .command, title: "Peeked display via thumbnail", detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
@@ -744,7 +862,8 @@ public final class DesktopSession {
             statusHeadline = "Checking this action for safety…"
         }
 
-        let guardianKey = preferences.apiKey(for: preferences.selectedProfileID)
+        // Dedicated Guardian credential — never the main provider's key.
+        let guardianKey = preferences.guardianAPIKey()
         let assessment = await guardianClient.assess(
             action: action,
             userGoal: currentGoalPrompt,
@@ -801,6 +920,12 @@ public final class DesktopSession {
             log.append(channel: .command, title: action.humanSummary, timing: sample)
             return ActionOutcome(message: "OK: executed \(action.humanSummary)", didStop: false, stopSummary: nil)
         } catch {
+            if Task.isCancelled || error is CancellationError {
+                return ActionOutcome(message: "Cancelled.", didStop: true, stopSummary: nil)
+            }
+            if case SkydiveError.cancelled = error {
+                return ActionOutcome(message: "Cancelled.", didStop: true, stopSummary: nil)
+            }
             log.append(channel: .error, title: "Command failed: \(action.humanSummary)", detail: error.localizedDescription)
             return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
         }
@@ -852,33 +977,54 @@ public final class DesktopSession {
             return "Display \"\(trimmed)\" not found. Available: \(displays.map(\.name).joined(separator: ", "))"
         }
 
-        preferences.captureSettings.preferredDisplayUUID = target.uuid
-        if let screen = NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target.id
-        }) {
-            drawingOverlay.attach(to: screen)
-        }
-        return "Switched active display to \(target.name) (\(Int(target.bounds.width))×\(Int(target.bounds.height)))."
+        screenCapture.setTemporaryPeek(displayUUID: target.uuid, durationSeconds: 15)
+        attachOverlay(toDisplayID: target.id, displayUUID: target.uuid)
+        return "Peeking at display \"\(target.name)\" (\(Int(target.bounds.width))×\(Int(target.bounds.height))) for 15 seconds; capture returns to the preferred/pointer display afterwards."
     }
 
+    /// Points the per-display annotation board and agent cursor overlay at the screen being captured.
+    private func attachOverlay(toDisplayID displayID: CGDirectDisplayID, displayUUID: String) {
+        guard drawingOverlay.activeDisplayUUID != displayUUID else { return }
+        let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        })
+        guard let screen else { return }
+        drawingOverlay.attach(to: screen, displayUUID: displayUUID)
+        cursorOverlay.attach(to: screen)
+    }
+
+    /// Single-flight: a concurrent request can never overwrite an active continuation (which would
+    /// strand the first caller forever). A second request while one is pending is denied (fail closed).
     private func requestGuardianApproval(_ assessment: GuardianAssessment) async -> Bool {
-        pendingGuardianAssessment = assessment
-        return await withCheckedContinuation { continuation in
-            guardianContinuation = continuation
+        if guardianGate.hasPendingApproval || Task.isCancelled {
+            log.append(
+                channel: .safety,
+                title: "Approval denied: another approval is already pending",
+                detail: assessment.actionSummary
+            )
+            return false
+        }
+        let approved = await guardianGate.requestApproval(for: assessment) { [weak self] presented in
+            Task { @MainActor [weak self] in
+                guard let self, self.guardianGate.currentAssessment?.id == presented.id else { return }
+                self.pendingGuardianAssessment = presented
+            }
+        }
+        if pendingGuardianAssessment?.id == assessment.id {
+            pendingGuardianAssessment = nil
+        }
+        return approved
+    }
+
+    private func refreshAgentActing() {
+        let acting = activeVisionRunToken != nil || isExecutingVoiceTool
+        if isAgentActing != acting {
+            isAgentActing = acting
         }
     }
 
     private func handleVFSCommand(_ cmd: VFSCommandKind, taskID: Int?) async -> String {
         guard let taskStore else { return "Task storage unavailable." }
-        let scopeID: (String) -> (Int, String) = { path in
-            if path.hasPrefix("task"), let slash = path.firstIndex(of: "/") {
-                let numStr = path[path.index(path.startIndex, offsetBy: 4)..<slash]
-                if let n = Int(numStr) {
-                    return (n, String(path[path.index(after: slash)...]))
-                }
-            }
-            return (0, path)
-        }
 
         switch cmd {
         case .list:
@@ -886,25 +1032,25 @@ public final class DesktopSession {
             return notes.map { $0.taskID == 0 ? $0.path : "task\($0.taskID)/\($0.path)" }.joined(separator: "\n")
 
         case .read(let path):
-            let (tid, rel) = scopeID(path)
-            return await taskStore.readNote(taskID: tid, path: rel) ?? "(file not found: \(path))"
+            let target = TaskVFSScopeResolver.resolve(path: path, activeTaskID: taskID)
+            return await taskStore.readNote(taskID: target.taskID, path: target.relativePath) ?? "(file not found: \(path))"
 
         case .write(let path, let content):
-            let (tid, rel) = scopeID(path)
+            let target = TaskVFSScopeResolver.resolve(path: path, activeTaskID: taskID)
             do {
-                try await taskStore.writeNote(taskID: tid, path: rel, content: content)
+                try await taskStore.writeNote(taskID: target.taskID, path: target.relativePath, content: content)
                 await reloadTasksAndNotes()
-                return "Saved \(path)"
+                return "Saved \(target.scopedDisplayPath)"
             } catch {
                 return "Failed to write \(path): \(error.localizedDescription)"
             }
 
         case .append(let path, let content):
-            let (tid, rel) = scopeID(path)
+            let target = TaskVFSScopeResolver.resolve(path: path, activeTaskID: taskID)
             do {
-                try await taskStore.appendNote(taskID: tid, path: rel, content: content)
+                try await taskStore.appendNote(taskID: target.taskID, path: target.relativePath, content: content)
                 await reloadTasksAndNotes()
-                return "Appended to \(path)"
+                return "Appended to \(target.scopedDisplayPath)"
             } catch {
                 return "Failed to append \(path): \(error.localizedDescription)"
             }
@@ -912,7 +1058,10 @@ public final class DesktopSession {
         case .search(let query):
             let notes = await taskStore.listNotes()
             let hits = notes.filter { $0.content.localizedCaseInsensitiveContains(query) || $0.path.localizedCaseInsensitiveContains(query) }
-            return hits.isEmpty ? "No matches for \(query)" : hits.map { "\($0.path): \($0.content.prefix(160))" }.joined(separator: "\n")
+            return hits.isEmpty ? "No matches for \(query)" : hits.map {
+                let displayPath = $0.taskID == 0 ? $0.path : "task\($0.taskID)/\($0.path)"
+                return "\(displayPath): \($0.content.prefix(160))"
+            }.joined(separator: "\n")
         }
     }
 
@@ -962,6 +1111,9 @@ public final class DesktopSession {
 
         let transceiver = RealtimeVoiceTransceiver(profile: profile, apiKey: apiKey)
         self.realtimeTransceiver = transceiver
+        self.realtimeProvider = profile.provider
+        dropVoiceToolQueue()
+        voiceToolsSuspended = false
 
         Task { [weak self] in
             guard let self else { return }
@@ -969,6 +1121,7 @@ public final class DesktopSession {
                 try await self.screenCapture.start(settings: self.preferences.captureSettings)
                 let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
                 self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
 
                 let memoryText = await self.taskStore?.memoryPromptSummary() ?? ""
                 let systemPrompt = SkydiveSystemPrompt.build(
@@ -1045,7 +1198,7 @@ public final class DesktopSession {
                 return
             }
             log.append(channel: .user, title: "🎙️ \(transcript)")
-            submitPrompt(transcript)
+            submitPrompt(transcript, source: .voice)
         } catch {
             noticeMessage = error.localizedDescription
             log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
@@ -1066,6 +1219,7 @@ public final class DesktopSession {
         localSpeaker.stop()
         audioEngine.stop()
         cursorOverlay.hide()
+        dropVoiceToolQueue()
         Task {
             await realtimeTransceiver?.disconnect()
             realtimeTransceiver = nil
@@ -1086,12 +1240,14 @@ public final class DesktopSession {
 
         case .speechStarted:
             audioEngine.interruptPlayback()
+            resumeVoiceToolsAfterUserTurn()
             statusHeadline = "Listening…"
 
         case .speechStopped:
             statusHeadline = "Thinking…"
 
         case .userTranscript(let text):
+            resumeVoiceToolsAfterUserTurn()
             log.append(channel: .user, title: text)
 
         case .assistantTranscriptDelta(let delta):
@@ -1101,29 +1257,13 @@ public final class DesktopSession {
             audioEngine.enqueuePlaybackPCM16(pcm, sampleRate: rate)
 
         case .toolCall(let call):
-            Task {
-                let focus = FocusTracker.captureCurrentFocus()
-                let now = SessionTimestamp()
-                let outcome = await executeGuardedAction(
-                    call.action,
-                    callID: call.id,
-                    captureTs: now,
-                    readyTs: now,
-                    focus: focus,
-                    latestFrame: screenCapture.currentLatestFrame,
-                    taskID: activeTask?.id
-                )
-                await realtimeTransceiver?.sendToolOutput(callID: call.id, name: call.name, output: outcome.message)
-                if outcome.didStop {
-                    statusHeadline = outcome.stopSummary ?? "Done"
-                }
-            }
+            enqueueVoiceToolCall(call)
 
         case .turnCompleted:
             if !lastAssistantReply.isEmpty {
                 log.append(channel: .assistant, title: lastAssistantReply)
             }
-            if isVoiceActive {
+            if isVoiceActive && !isAgentActing && pendingVoiceToolCalls.isEmpty {
                 runState = .listening
                 statusHeadline = "Listening…"
             }
@@ -1140,13 +1280,148 @@ public final class DesktopSession {
         }
     }
 
+    // MARK: - Serialized Realtime Voice Tool Queue
+
+    private func enqueueVoiceToolCall(_ call: ProposedToolCall) {
+        if voiceToolsSuspended {
+            // The user took control; answer stale calls without letting the model act or reply.
+            log.append(channel: .safety, title: "Dropped voice tool call after takeover", detail: call.action.humanSummary)
+            sendCancelledVoiceToolOutputs([call], message: "Cancelled: the user took physical control. Wait for new instructions.")
+            return
+        }
+        pendingVoiceToolCalls.append(PendingVoiceToolCall(call: call, receivedAt: SessionTimestamp()))
+        guard voiceToolWorkerTask == nil else { return }
+        let workerID = UUID()
+        voiceToolWorkerID = workerID
+        voiceToolWorkerTask = Task { [weak self] in
+            await self?.drainVoiceToolQueue(workerID: workerID)
+        }
+    }
+
+    /// Executes queued voice tool calls strictly one at a time (FIFO). Every output is sent with
+    /// `triggerResponse: false`; a single `createResponse()` is issued once the batch drains, so the
+    /// model replies once per batch instead of once per call (unless the user interrupted).
+    private func drainVoiceToolQueue(workerID: UUID) async {
+        defer {
+            // A cancelled worker finishing late must not clobber a newer worker's state.
+            if voiceToolWorkerID == workerID {
+                voiceToolWorkerID = nil
+                voiceToolWorkerTask = nil
+                isExecutingVoiceTool = false
+                refreshAgentActing()
+            }
+        }
+
+        while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
+            var sentOutputs = 0
+            while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
+                let item = pendingVoiceToolCalls.removeFirst()
+                isExecutingVoiceTool = true
+                refreshAgentActing()
+
+                let focus = FocusTracker.captureCurrentFocus()
+                let readyTs = SessionTimestamp()
+                let outcome = await executeGuardedAction(
+                    item.call.action,
+                    callID: item.call.id,
+                    captureTs: item.receivedAt,
+                    readyTs: readyTs,
+                    focus: focus,
+                    latestFrame: screenCapture.currentLatestFrame,
+                    taskID: activeTask?.id
+                )
+                guard voiceToolWorkerID == workerID, !Task.isCancelled else { return }
+                isExecutingVoiceTool = false
+                refreshAgentActing()
+                log.recordConnectionLatency(item.receivedAt.elapsedMilliseconds(to: SessionTimestamp()), kind: .modelRoundTrip)
+
+                guard let transceiver = realtimeTransceiver else {
+                    pendingVoiceToolCalls.removeAll()
+                    return
+                }
+                if voiceToolsSuspended {
+                    // Interrupted mid-execution: report it, but never trigger a new response.
+                    sendCancelledVoiceToolOutputs([item.call], message: "Interrupted: the user took physical control. Wait for new instructions.")
+                    return
+                }
+                await transceiver.sendToolOutput(
+                    callID: item.call.id,
+                    name: item.call.name,
+                    output: outcome.message,
+                    triggerResponse: false
+                )
+                sentOutputs += 1
+                if outcome.didStop {
+                    statusHeadline = outcome.stopSummary ?? "Done"
+                }
+            }
+
+            if sentOutputs > 0, !voiceToolsSuspended, !Task.isCancelled {
+                await realtimeTransceiver?.createResponse()
+            }
+            // Calls that arrived while `createResponse()` was in flight are drained by the outer loop.
+        }
+    }
+
+    /// Clears queued (not yet started) voice tool calls after a takeover, answering them with
+    /// `message`, and suspends further tool execution until the user's next turn.
+    private func cancelQueuedVoiceToolCalls(reason message: String) {
+        voiceToolsSuspended = true
+        let dropped = pendingVoiceToolCalls.map(\.call)
+        pendingVoiceToolCalls.removeAll()
+        if !dropped.isEmpty {
+            log.append(channel: .safety, title: "Cancelled \(dropped.count) queued voice action\(dropped.count == 1 ? "" : "s")")
+            sendCancelledVoiceToolOutputs(dropped, message: message)
+        }
+    }
+
+    /// Tool outputs for cancelled calls. Only sent to OpenAI Realtime, where they keep the
+    /// conversation consistent without triggering a reply; Gemini Live would resume generation.
+    private func sendCancelledVoiceToolOutputs(_ calls: [ProposedToolCall], message: String) {
+        guard !calls.isEmpty, realtimeProvider == .openAIRealtime, let transceiver = realtimeTransceiver else { return }
+        Task {
+            for call in calls {
+                await transceiver.sendToolOutput(callID: call.id, name: call.name, output: message, triggerResponse: false)
+            }
+        }
+    }
+
+    private func dropVoiceToolQueue() {
+        pendingVoiceToolCalls.removeAll()
+        voiceToolWorkerTask?.cancel()
+        voiceToolWorkerTask = nil
+        voiceToolWorkerID = nil
+        isExecutingVoiceTool = false
+        refreshAgentActing()
+    }
+
+    /// A new user turn (speech, transcript, or typed steering) re-arms voice tool execution.
+    private func resumeVoiceToolsAfterUserTurn() {
+        guard voiceToolsSuspended else { return }
+        voiceToolsSuspended = false
+        desktopInput.resetCancellation()
+        if runState == .paused {
+            runState = .listening
+        }
+    }
+
     // MARK: - Memory & Persistence Helpers
 
     public func reloadTasksAndNotes() async {
         guard let taskStore else { return }
         let allTasks = await taskStore.listTasks(limit: 50)
         recentTasks = allTasks
-        queuedTasks = allTasks.filter { $0.state == .queued }.reversed()
+        queuedTasks = allTasks
+            .filter { $0.state == .queued }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority > rhs.priority
+                }
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt < rhs.createdAt
+                }
+                return lhs.id < rhs.id
+            }
         pausedTasks = allTasks.filter { $0.state == .paused }
         savedNotes = await taskStore.listNotes()
     }

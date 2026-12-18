@@ -91,7 +91,7 @@ public final class ComposerMenuBarController: NSObject {
         notesItem.target = self
         menu.addItem(notesItem)
 
-        let practiceItem = NSMenuItem(title: "Practice Lab (5 Mini-Apps)…", action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
+        let practiceItem = NSMenuItem(title: "Practice Lab (7 Mini-Apps)…", action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
         practiceItem.keyEquivalentModifierMask = [.command, .option]
         practiceItem.target = self
         menu.addItem(practiceItem)

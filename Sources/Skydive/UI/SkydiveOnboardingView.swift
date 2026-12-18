@@ -1,4 +1,6 @@
+import AVFoundation
 import AppKit
+import DesktopCapture
 import Metal
 import MetalKit
 import SkyPermissions
@@ -134,7 +136,7 @@ private struct OnboardingSkyBackground: View {
                     Color(red: 0.35, green: 0.62, blue: 1.0).opacity(0.22),
                     Color.clear
                 ],
-                center: UnitPoint(x: 0.5 + Double(stepIndex - 2) * 0.06, y: 0.22),
+                center: UnitPoint(x: 0.5 + Double(stepIndex - 6) * 0.03, y: 0.22),
                 startRadius: 20,
                 endRadius: 340
             )
@@ -150,16 +152,40 @@ struct SkydiveOnboardingView: View {
     enum Step: Int, CaseIterable {
         case welcome
         case permissions
+        case microphone
         case shortcut
         case provider
-        case practice
+        case videoSearch
+        case flyerAnnotate
+        case expenseForm
+        case scheduleMeeting
+        case podcastTrim
+        case readablePoster
+        case removeDuplicates
         case ready
 
-        /// Window content size per step; the keyboard and Practice Lab need more room than the text steps.
+        var practiceExercise: PracticeExerciseKind? {
+            switch self {
+            case .videoSearch: return .videoSearch
+            case .flyerAnnotate: return .flyerAnnotate
+            case .expenseForm: return .expenseForm
+            case .scheduleMeeting: return .scheduleMeeting
+            case .podcastTrim: return .podcastTrim
+            case .readablePoster: return .readablePoster
+            case .removeDuplicates: return .removeDuplicates
+            default: return nil
+            }
+        }
+
+        var isPractice: Bool { practiceExercise != nil }
+
+        /// Window content size per step; the keyboard and Practice exercises need more room than the text steps.
         var contentSize: CGSize {
+            if isPractice {
+                return CGSize(width: 860, height: 700)
+            }
             switch self {
             case .shortcut: return CGSize(width: 640, height: 680)
-            case .practice: return CGSize(width: 880, height: 760)
             default: return CGSize(width: 640, height: 580)
             }
         }
@@ -171,17 +197,18 @@ struct SkydiveOnboardingView: View {
     @State private var step: Step = .welcome
     @State private var apiKeyInput: String = ""
     @State private var receiptFold: Double = 0.18
+    @State private var completedExercises: Set<PracticeExerciseKind> = []
     @State private var hostWindow: NSWindow?
 
     var body: some View {
         ZStack {
             OnboardingSkyBackground(stepIndex: step.rawValue)
 
-            VStack(spacing: 18) {
-                Spacer(minLength: 16)
+            VStack(spacing: 16) {
+                Spacer(minLength: 10)
 
-                // Hero emblem: 3D Parachute + Liquid-Glass Blossom (hidden on the roomy Practice Lab step)
-                if step != .practice {
+                // Hero emblem: 3D Parachute + Liquid-Glass Blossom (hidden on roomy Practice exercise steps)
+                if !step.isPractice {
                     heroEmblem
                 }
 
@@ -195,23 +222,28 @@ struct SkydiveOnboardingView: View {
                         .foregroundStyle(Color.white.opacity(0.82))
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 480)
+                        .frame(maxWidth: step.isPractice ? 600 : 480)
+
+                    if let exercise = step.practiceExercise {
+                        practiceStatusBadge(for: exercise)
+                            .padding(.top, 2)
+                    }
                 }
 
                 // Stage Card
                 stageBody
-                    .frame(maxWidth: step == .practice ? 816 : 540)
+                    .frame(maxWidth: step.isPractice ? 800 : 540)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
 
                 Spacer(minLength: 6)
 
                 // Footer Controls
                 footerBar
-                    .frame(maxWidth: step == .practice ? 816 : 540)
+                    .frame(maxWidth: step.isPractice ? 800 : 540)
                     .padding(.bottom, 6)
             }
             .padding(.horizontal, 32)
-            .padding(.vertical, 22)
+            .padding(.vertical, 20)
         }
         .frame(width: step.contentSize.width, height: step.contentSize.height)
         .background(OnboardingWindowAccessor(window: $hostWindow))
@@ -261,7 +293,7 @@ struct SkydiveOnboardingView: View {
 
         default:
             BlossomMetalSurface(
-                voiceActive: step == .provider,
+                voiceActive: step == .provider || step == .microphone,
                 working: false,
                 speechLevel: 0.20,
                 isOrb: true,
@@ -303,6 +335,9 @@ struct SkydiveOnboardingView: View {
 
         case .permissions:
             PermissionGuidePanel(manager: session.permissions, includeMicrophone: true)
+
+        case .microphone:
+            OnboardingMicrophoneStep(session: session)
 
         case .shortcut:
             VStack(spacing: 14) {
@@ -358,10 +393,19 @@ struct SkydiveOnboardingView: View {
                 apiKeyInput = session.preferences.apiKey(for: session.preferences.selectedProfileID)
             }
 
-        case .practice:
-            OnboardingPracticeLab()
+        case .videoSearch, .flyerAnnotate, .expenseForm, .scheduleMeeting, .podcastTrim, .readablePoster, .removeDuplicates:
+            if let exercise = step.practiceExercise {
+                PracticeExerciseStageView(
+                    exercise: exercise,
+                    isCompleted: completedExercises.contains(exercise)
+                ) {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        _ = completedExercises.insert(exercise)
+                    }
+                }
                 .padding(16)
                 .onboardingGlassCard()
+            }
 
         case .ready:
             VStack(spacing: 10) {
@@ -404,8 +448,70 @@ struct SkydiveOnboardingView: View {
         }
     }
 
+    private func practiceStatusBadge(for exercise: PracticeExerciseKind) -> some View {
+        let achieved = completedExercises.contains(exercise)
+        return HStack(spacing: 6) {
+            Image(systemName: achieved ? "checkmark.seal.fill" : "sparkles")
+                .font(.system(size: 11.5, weight: .semibold))
+            Text(achieved ? "Goal achieved ✓" : "Interactive Practice · Try by hand or ask Skydive")
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+        }
+        .foregroundStyle(achieved ? Color(red: 0.42, green: 0.92, blue: 0.62) : Color.white.opacity(0.84))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 4.5)
+        .background(
+            Capsule().fill(
+                achieved
+                    ? Color(red: 0.22, green: 0.74, blue: 0.46).opacity(0.24)
+                    : Color.white.opacity(0.11)
+            )
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                achieved
+                    ? Color(red: 0.42, green: 0.92, blue: 0.62).opacity(0.55)
+                    : Color.white.opacity(0.18),
+                lineWidth: 0.9
+            )
+        )
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: achieved)
+    }
+
+    private var stepProgressIndicator: some View {
+        let total = Step.allCases.count
+        let current = step.rawValue + 1
+        let fraction = CGFloat(current) / CGFloat(total)
+
+        return VStack(spacing: 5) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.20))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0),
+                                    Color(red: 0.45, green: 0.84, blue: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(8, geo.size.width * fraction))
+                }
+            }
+            .frame(width: 140, height: 5)
+
+            Text("Step \(current) of \(total)")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Color.white.opacity(0.76))
+        }
+    }
+
     private var footerBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             if step != .welcome {
                 Button("Back") {
                     step = Step(rawValue: step.rawValue - 1) ?? .welcome
@@ -418,27 +524,31 @@ struct SkydiveOnboardingView: View {
 
             Spacer()
 
-            HStack(spacing: 7) {
-                ForEach(Step.allCases, id: \.self) { s in
-                    Capsule()
-                        .fill(s == step ? Color.white : Color.white.opacity(0.32))
-                        .frame(width: s == step ? 18 : 6, height: 6)
-                }
-            }
+            stepProgressIndicator
 
             Spacer()
 
-            if step == .ready {
-                OnboardingPrimaryButton(title: "Launch Skydive") {
-                    session.preferences.hasCompletedOnboarding = true
-                    onComplete()
-                }
-            } else {
-                OnboardingPrimaryButton(title: step == .provider ? "Save & Continue" : "Continue") {
-                    if step == .provider && !apiKeyInput.isEmpty {
-                        session.preferences.setAPIKey(apiKeyInput, for: session.preferences.selectedProfileID)
+            HStack(spacing: 8) {
+                if step.isPractice {
+                    Button("Skip Practice") {
+                        step = .ready
                     }
-                    step = Step(rawValue: step.rawValue + 1) ?? .ready
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+
+                if step == .ready {
+                    OnboardingPrimaryButton(title: "Launch Skydive") {
+                        session.preferences.hasCompletedOnboarding = true
+                        onComplete()
+                    }
+                } else {
+                    OnboardingPrimaryButton(title: step == .provider ? "Save & Continue" : "Continue") {
+                        if step == .provider && !apiKeyInput.isEmpty {
+                            session.preferences.setAPIKey(apiKeyInput, for: session.preferences.selectedProfileID)
+                        }
+                        step = Step(rawValue: step.rawValue + 1) ?? .ready
+                    }
                 }
             }
         }
@@ -448,9 +558,16 @@ struct SkydiveOnboardingView: View {
         switch step {
         case .welcome: return "Welcome to Skydive"
         case .permissions: return "Enable macOS Permissions"
+        case .microphone: return "Talk to Skydive"
         case .shortcut: return "Always One Shortcut Away"
         case .provider: return "Choose Your Model"
-        case .practice: return "Practice Lab"
+        case .videoSearch: return "Practice: Video Search"
+        case .flyerAnnotate: return "Practice: Flyer Annotate"
+        case .expenseForm: return "Practice: Expense Form"
+        case .scheduleMeeting: return "Practice: Meeting Scheduler"
+        case .podcastTrim: return "Practice: Podcast Trim"
+        case .readablePoster: return "Practice: Poster Readability"
+        case .removeDuplicates: return "Practice: Duplicate Cleaner"
         case .ready: return "Ready to Skydive"
         }
     }
@@ -459,11 +576,280 @@ struct SkydiveOnboardingView: View {
         switch step {
         case .welcome: return "Real-time vision, voice, and computer-use built natively for macOS Liquid Glass."
         case .permissions: return "Allow Screen Recording, Accessibility, and Microphone so Skydive can see, guide, and act safely."
+        case .microphone: return "Allow the microphone, then say a few words to check that Skydive can hear you."
         case .shortcut: return "Summon Skydive instantly or stop everything with a quick double Escape."
         case .provider: return "Powered by your own local Gemini Web API (Hydrogen) or any multimodal provider."
-        case .practice: return "Five safe mini-apps to try by hand — or ask Skydive to drive them for you."
+        case .videoSearch: return "Scrub the storyboard and mark the exact frame where the sun clears the horizon."
+        case .flyerAnnotate: return "Circle or highlight the festival date and venue right on the flyer."
+        case .expenseForm: return "Copy the receipt items on the right into the expense form and submit it."
+        case .scheduleMeeting: return "Find a mutually free one-hour slot for you and Alex and place Launch Sync."
+        case .podcastTrim: return "Drag the gold trim handles past the intro music and sponsor read."
+        case .readablePoster: return "Adjust colors and body size until the Night Market poster passes AA readability."
+        case .removeDuplicates: return "Spot the duplicate corporate card charges in the ledger and clean them up."
         case .ready: return "Your floating Liquid Glass composer is ready across every Space."
         }
+    }
+}
+
+// MARK: - Microphone Step
+
+/// Lightweight standalone microphone meter for the onboarding level test. It owns a private
+/// `DesktopAudioEngine` that only runs while the test is active and is torn down on stop.
+@MainActor
+@Observable
+final class OnboardingMicrophoneProbe {
+    private(set) var level: Float = 0
+    private(set) var isRunning = false
+    private(set) var heardSpeech = false
+    private(set) var errorMessage: String?
+
+    @ObservationIgnored private var engine: DesktopAudioEngine?
+
+    func start() {
+        guard !isRunning else { return }
+        let engine = DesktopAudioEngine()
+        let speakingThreshold = BlossomTimingPreset.standard.speakingThreshold
+        engine.onMeterReading = { [weak self] reading in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                self.level = reading.level
+                if reading.isSpeaking || reading.level >= speakingThreshold {
+                    self.heardSpeech = true
+                }
+            }
+        }
+        do {
+            try engine.start(targetSampleRate: 16_000)
+            self.engine = engine
+            isRunning = true
+            heardSpeech = false
+            errorMessage = nil
+        } catch {
+            engine.onMeterReading = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func stop() {
+        isRunning = false
+        engine?.onMeterReading = nil
+        engine?.stop()
+        engine = nil
+        level = 0
+    }
+}
+
+private struct OnboardingMicrophoneStep: View {
+    @Bindable var session: DesktopSession
+
+    private enum ASRStatus: Equatable {
+        case disabled
+        case checking
+        case ready(String)
+        case offline(String)
+    }
+
+    @State private var probe = OnboardingMicrophoneProbe()
+    @State private var asrStatus: ASRStatus = .checking
+    @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+
+    private let cobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
+
+    private var isGranted: Bool { micStatus == .authorized }
+
+    /// Reuse the live session meter while voice mode is already capturing.
+    private var displayedLevel: Float {
+        session.isVoiceActive ? session.speechLevel : probe.level
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            permissionRow
+            Divider().overlay(Color.white.opacity(0.15))
+            levelTest
+            Divider().overlay(Color.white.opacity(0.15))
+            asrBadgeRow
+        }
+        .padding(18)
+        .onboardingGlassCard()
+        .task {
+            // Live permission status while this step is visible (independent of other pollers).
+            while !Task.isCancelled {
+                let status = AVCaptureDevice.authorizationStatus(for: .audio)
+                if status != micStatus {
+                    micStatus = status
+                    session.permissions.refresh()
+                }
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+        }
+        .task { await refreshASRStatus() }
+        .onChange(of: micStatus) { _, newStatus in
+            if newStatus != .authorized { probe.stop() }
+        }
+        .onDisappear { probe.stop() }
+    }
+
+    // MARK: Permission
+
+    private var permissionRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: isGranted ? "mic.fill" : "mic.slash.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(isGranted ? Color(red: 0.42, green: 0.92, blue: 0.62) : .orange)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(Color.white.opacity(0.1)))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Microphone Access")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(permissionDetail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if isGranted {
+                Label("Allowed", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.92, blue: 0.62))
+            } else {
+                Button(micStatus == .notDetermined ? "Allow Microphone" : "Open System Settings") {
+                    session.permissions.request(.microphone)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(cobalt)
+            }
+        }
+    }
+
+    private var permissionDetail: String {
+        switch micStatus {
+        case .authorized: return "Skydive can hear you when voice mode is on."
+        case .notDetermined: return "macOS will ask once. Audio is only captured while voice mode is active."
+        case .denied, .restricted: return "Turn on Skydive under Privacy & Security → Microphone."
+        @unknown default: return "Check Privacy & Security → Microphone."
+        }
+    }
+
+    // MARK: Level test
+
+    private var levelTest: some View {
+        HStack(spacing: 16) {
+            GlassMicrophoneWaveform(level: displayedLevel)
+                .frame(width: 18, height: 16)
+                .scaleEffect(2.6)
+                .frame(width: 64, height: 48)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+                .opacity(isGranted ? 1 : 0.4)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(levelHeadline)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.12))
+                        Capsule()
+                            .fill(LinearGradient(colors: [cobalt, Color(red: 0.42, green: 0.82, blue: 1.0)], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: geo.size.width * CGFloat(min(1, max(0, displayedLevel))))
+                    }
+                }
+                .frame(height: 6)
+                .animation(.linear(duration: 0.08), value: displayedLevel)
+                if let error = probe.errorMessage {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !session.isVoiceActive {
+                Button(probe.isRunning ? "Stop Test" : "Test Microphone") {
+                    if probe.isRunning { probe.stop() } else { probe.start() }
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .disabled(!isGranted)
+            }
+        }
+    }
+
+    private var levelHeadline: String {
+        if !isGranted { return "Allow access to run a level test" }
+        if session.isVoiceActive { return "Voice mode is live — speak to see your level" }
+        if probe.heardSpeech { return "Heard you loud and clear" }
+        if probe.isRunning { return "Listening… say “Hello, Skydive”" }
+        return "Run a quick level test"
+    }
+
+    // MARK: Qwen3-ASR
+
+    private var asrBadgeRow: some View {
+        HStack(spacing: 10) {
+            asrBadge
+            Text(asrDetail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if session.preferences.localVoiceASR.enabled {
+                Button {
+                    Task { await refreshASRStatus() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.white.opacity(0.8))
+                .disabled(asrStatus == .checking)
+                .help("Check the local Qwen3-ASR server again")
+            }
+        }
+    }
+
+    private var asrBadge: some View {
+        let (label, symbol, tint): (String, String, Color) = {
+            switch asrStatus {
+            case .disabled: return ("Qwen3-ASR · Off", "waveform.slash", .gray)
+            case .checking: return ("Qwen3-ASR · Checking", "ellipsis.circle", Color(red: 0.52, green: 0.78, blue: 1.0))
+            case .ready: return ("Qwen3-ASR · Ready", "checkmark.seal.fill", Color(red: 0.42, green: 0.92, blue: 0.62))
+            case .offline: return ("Qwen3-ASR · Offline", "exclamationmark.triangle.fill", .orange)
+            }
+        }()
+        return Label(label, systemImage: symbol)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(tint.opacity(0.16)))
+            .overlay(Capsule().strokeBorder(tint.opacity(0.4), lineWidth: 0.8))
+            .fixedSize()
+    }
+
+    private var asrDetail: String {
+        let settings = session.preferences.localVoiceASR
+        switch asrStatus {
+        case .disabled:
+            return "Local voice is off — Skydive uses the selected Realtime voice model."
+        case .checking:
+            return "Contacting \(settings.baseURL)…"
+        case .ready(let detail):
+            return detail.isEmpty ? "On-device speech recognition (\(settings.model)) at \(settings.baseURL)." : detail
+        case .offline(let detail):
+            return detail.isEmpty ? "Start the local server at \(settings.baseURL), or enable it in Settings → Local Mac." : detail
+        }
+    }
+
+    private func refreshASRStatus() async {
+        guard session.preferences.localVoiceASR.enabled else {
+            asrStatus = .disabled
+            return
+        }
+        asrStatus = .checking
+        let health = await session.checkLocalQwenASRHealth()
+        asrStatus = health.isReachable ? .ready(health.detail) : .offline(health.detail)
     }
 }
 
@@ -534,14 +920,14 @@ private struct OnboardingWindowAccessor: NSViewRepresentable {
 struct PracticeLabWindowView: View {
     var body: some View {
         ZStack {
-            OnboardingSkyBackground(stepIndex: SkydiveOnboardingView.Step.practice.rawValue)
+            OnboardingSkyBackground(stepIndex: SkydiveOnboardingView.Step.videoSearch.rawValue)
 
             VStack(spacing: 14) {
                 VStack(spacing: 4) {
                     Text("Practice Lab")
                         .font(.system(size: 24, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("Five safe mini-apps to try by hand — or ask Skydive to drive them for you.")
+                    Text("Seven safe mini-apps to try by hand — or ask Skydive to drive them for you.")
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.82))
                 }

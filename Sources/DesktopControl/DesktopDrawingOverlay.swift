@@ -7,40 +7,71 @@ import QuartzCore
 /// `DesktopControl.DesktopDrawingOverlay`, `NativePlatterGlass`, `RasterInkView`,
 /// `InkMotion` animated playback, ink selection copy/cut/paste, and per-annotation
 /// hover-revealed `GlassCloseSurface` (`InkClosePanel`).
+///
+/// Annotations are kept on persistent per-display boards (keyed by display UUID), so
+/// switching the active display never wipes drawings already placed on other displays.
 @MainActor
 public final class DesktopDrawingOverlay {
     public var onAnnotationsChanged: ((Int) -> Void)?
     public var rasterSpeedMultiplier: Double = 4.0
     public var smoothingEnabled: Bool = true
 
-    private var panel: NSPanel?
-    private var canvasView: DrawingCanvasView?
+    /// One transparent overlay panel + canvas per physical display.
+    private final class DisplayBoard {
+        let displayUUID: String
+        let panel: NSPanel
+        let canvas: DrawingCanvasView
+        var displayBounds: CGRect
+
+        init(displayUUID: String, panel: NSPanel, canvas: DrawingCanvasView, displayBounds: CGRect) {
+            self.displayUUID = displayUUID
+            self.panel = panel
+            self.canvas = canvas
+            self.displayBounds = displayBounds
+        }
+    }
+
+    private var boards: [String: DisplayBoard] = [:]
+    private var activeBoardUUID: String?
     private var closePanel: GlassClosePanel?
-    private var activeScreen: NSScreen?
-    private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
 
     private var hoverGlobalMonitor: Any?
     private var hoverLocalMonitor: Any?
-    private var hoveredAnnotationID: String?
+    private var hoveredAnnotation: (boardUUID: String, id: String)?
 
     public init() {}
 
+    /// Total annotation items across every display board.
     public var annotationCount: Int {
-        canvasView?.totalItemCount ?? 0
+        boards.values.reduce(0) { $0 + $1.canvas.totalItemCount }
     }
 
-    public func attach(to screen: NSScreen? = NSScreen.main) {
+    /// UUID of the display board currently receiving new drawings, if any.
+    public var activeDisplayUUID: String? {
+        activeBoardUUID
+    }
+
+    /// Activates (creating on demand) the annotation board for `screen` without
+    /// detaching or wiping any other display's board.
+    public func attach(to screen: NSScreen? = NSScreen.main, displayUUID: String? = nil) {
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let targetScreen else { return }
 
-        if panel != nil, activeScreen == targetScreen {
-            return
-        }
+        let displayID = Self.displayID(for: targetScreen)
+        let uuid = displayUUID ?? displayID.map(Self.displayUUID(for:)) ?? "screen-\(targetScreen.localizedName)"
+        let bounds = displayID.map { CGDisplayBounds($0) } ?? CGDisplayBounds(CGMainDisplayID())
 
-        detach()
-        activeScreen = targetScreen
-        if let num = targetScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-            displayBounds = CGDisplayBounds(num.uint32Value)
+        if let existing = boards[uuid] {
+            // Follow display reconfiguration (resolution / arrangement changes).
+            if existing.panel.frame != targetScreen.frame {
+                existing.panel.setFrame(targetScreen.frame, display: true)
+            }
+            existing.displayBounds = bounds
+            if !existing.panel.isVisible {
+                existing.panel.orderFrontRegardless()
+            }
+            activeBoardUUID = uuid
+            return
         }
 
         let win = NSPanel(
@@ -62,41 +93,41 @@ public final class DesktopDrawingOverlay {
         win.contentView = view
         win.orderFrontRegardless()
 
-        let closer = GlassClosePanel()
-        closer.onCloseClicked = { [weak self] in
-            guard let self, let targetID = self.hoveredAnnotationID else { return }
-            self.clear(id: targetID)
-            self.hideHoverClose()
-        }
-
-        self.panel = win
-        self.canvasView = view
-        self.closePanel = closer
+        boards[uuid] = DisplayBoard(displayUUID: uuid, panel: win, canvas: view, displayBounds: bounds)
+        activeBoardUUID = uuid
+        ensureClosePanel()
     }
 
+    /// Tears down every display board and its annotations.
     public func detach() {
         stopHoverMonitoring()
         closePanel?.orderOut(nil)
         closePanel = nil
-        hoveredAnnotationID = nil
-        canvasView?.stopAnimations()
-        panel?.orderOut(nil)
-        panel = nil
-        canvasView = nil
-        activeScreen = nil
+        hoveredAnnotation = nil
+        for board in boards.values {
+            board.canvas.stopAnimations()
+            board.panel.orderOut(nil)
+        }
+        boards.removeAll()
+        activeBoardUUID = nil
+        onAnnotationsChanged?(annotationCount)
     }
 
     public func addDrawing(_ drawing: DesktopDrawing) {
-        if panel == nil { attach() }
-        guard let view = canvasView else { return }
-        view.addOrUpdateDrawing(drawing, displayBounds: displayBounds)
+        guard let board = activeBoardAttachingIfNeeded() else {
+            onAnnotationsChanged?(annotationCount)
+            return
+        }
+        board.canvas.addOrUpdateDrawing(drawing, displayBounds: board.displayBounds)
         syncMonitoringAndNotify()
     }
 
     public func addInkStroke(_ stroke: InkStrokeCommand, pictureSize: CGSize) {
-        if panel == nil { attach() }
-        guard let view = canvasView else { return }
-        view.addInkStroke(
+        guard let board = activeBoardAttachingIfNeeded() else {
+            onAnnotationsChanged?(annotationCount)
+            return
+        }
+        board.canvas.addInkStroke(
             stroke,
             pictureSize: pictureSize,
             smoothing: smoothingEnabled,
@@ -105,24 +136,63 @@ public final class DesktopDrawingOverlay {
         syncMonitoringAndNotify()
     }
 
+    /// Removes the annotation with `id` from whichever display board holds it,
+    /// or clears every board when `id` is nil.
     public func clear(id: String? = nil) {
-        guard let view = canvasView else { return }
         if let id {
-            view.removeItem(id: id)
-            if hoveredAnnotationID == id {
+            for board in boards.values where board.canvas.containsItem(id: id) {
+                board.canvas.removeItem(id: id)
+            }
+            if hoveredAnnotation?.id == id {
                 hideHoverClose()
             }
         } else {
-            view.clearAll()
+            for board in boards.values {
+                board.canvas.clearAll()
+            }
             hideHoverClose()
         }
         syncMonitoringAndNotify()
     }
 
+    private func activeBoardAttachingIfNeeded() -> DisplayBoard? {
+        if let uuid = activeBoardUUID, let board = boards[uuid] {
+            return board
+        }
+        attach()
+        guard let uuid = activeBoardUUID else { return nil }
+        return boards[uuid]
+    }
+
+    private func ensureClosePanel() {
+        guard closePanel == nil else { return }
+        let closer = GlassClosePanel()
+        closer.onCloseClicked = { [weak self] in
+            guard let self, let target = self.hoveredAnnotation else { return }
+            self.boards[target.boardUUID]?.canvas.removeItem(id: target.id)
+            self.hideHoverClose()
+            self.syncMonitoringAndNotify()
+        }
+        closePanel = closer
+    }
+
+    private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    /// Matches `DisplaySelection` UUID formatting so callers can pass capture display UUIDs.
+    private static func displayUUID(for displayID: CGDirectDisplayID) -> String {
+        if let uuidRef = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+           let str = CFUUIDCreateString(nil, uuidRef) as String? {
+            return str
+        }
+        return "display-\(displayID)"
+    }
+
     // MARK: - Per-Annotation Hover Close (`GlassCloseSurface`)
 
     private func syncMonitoringAndNotify() {
-        let count = canvasView?.totalItemCount ?? 0
+        let count = annotationCount
         if count > 0 {
             startHoverMonitoringIfNeeded()
         } else {
@@ -157,7 +227,7 @@ public final class DesktopDrawingOverlay {
     }
 
     private func evaluateHoverAtCurrentPointer() {
-        guard let panel, let view = canvasView, let closer = closePanel, view.totalItemCount > 0 else {
+        guard let closer = closePanel else {
             hideHoverClose()
             return
         }
@@ -168,22 +238,23 @@ public final class DesktopDrawingOverlay {
             return
         }
 
-        guard panel.frame.contains(mouseScreen) else {
+        // Track whichever display board currently contains the pointer.
+        guard let board = boards.values.first(where: { $0.panel.frame.contains(mouseScreen) }),
+              board.canvas.totalItemCount > 0 else {
             hideHoverClose()
             return
         }
+        let frame = board.panel.frame
 
         // Convert AppKit bottom-left screen coordinate into flipped canvas top-left coordinate
-        let localX = mouseScreen.x - panel.frame.minX
-        let localY = panel.frame.maxY - mouseScreen.y
-        let localPt = CGPoint(x: localX, y: localY)
+        let localPt = CGPoint(x: mouseScreen.x - frame.minX, y: frame.maxY - mouseScreen.y)
 
-        if let hit = view.hitTestAnnotation(at: localPt) {
-            hoveredAnnotationID = hit.id
+        if let hit = board.canvas.hitTestAnnotation(at: localPt) {
+            hoveredAnnotation = (board.displayUUID, hit.id)
             // Place 26x26 glass close button near top-right of the annotation bounds
             let btnSize: CGFloat = 26
-            let screenX = min(panel.frame.maxX - btnSize - 6, max(panel.frame.minX + 6, panel.frame.minX + hit.bounds.maxX - btnSize * 0.45))
-            let screenY = min(panel.frame.maxY - btnSize - 6, max(panel.frame.minY + 6, panel.frame.maxY - hit.bounds.minY - btnSize * 0.55))
+            let screenX = min(frame.maxX - btnSize - 6, max(frame.minX + 6, frame.minX + hit.bounds.maxX - btnSize * 0.45))
+            let screenY = min(frame.maxY - btnSize - 6, max(frame.minY + 6, frame.maxY - hit.bounds.minY - btnSize * 0.55))
             closer.setFrame(CGRect(x: screenX, y: screenY, width: btnSize, height: btnSize), display: true)
             if !closer.isVisible {
                 closer.orderFrontRegardless()
@@ -194,7 +265,7 @@ public final class DesktopDrawingOverlay {
     }
 
     private func hideHoverClose() {
-        hoveredAnnotationID = nil
+        hoveredAnnotation = nil
         closePanel?.orderOut(nil)
     }
 }
@@ -304,6 +375,10 @@ private final class DrawingCanvasView: NSView {
         }
         rebuildPlatters()
         needsDisplay = true
+    }
+
+    func containsItem(id: String) -> Bool {
+        drawings.contains { $0.id == id } || inkStrokes.contains { $0.id == id }
     }
 
     func removeItem(id: String) {
@@ -673,7 +748,9 @@ private final class DrawingCanvasView: NSView {
         case .arc:
             guard let first = drawing.points.first else { return }
             let center = mapPoint(first, pictureSize: drawing.pictureSize)
-            let r = CGFloat(drawing.radius ?? 32.0)
+            let scaleX = (drawing.pictureSize?.width ?? bounds.width) > 0
+                ? bounds.width / (drawing.pictureSize?.width ?? bounds.width) : 1.0
+            let r = CGFloat(drawing.radius ?? 32.0) * scaleX
             let start = CGFloat((drawing.startAngle ?? 0) * .pi / 180.0)
             let end = start + CGFloat((drawing.sweep ?? 180) * .pi / 180.0)
             ctx.setShadow(offset: .zero, blur: 10, color: strokeColor.withAlphaComponent(0.5).cgColor)

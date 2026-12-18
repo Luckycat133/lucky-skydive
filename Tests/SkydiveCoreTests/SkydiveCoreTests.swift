@@ -802,6 +802,493 @@ final class SkydiveCoreTests: XCTestCase {
     }
 }
 
+/// Parity-gap coverage for pure diagnostics, fail-closed safety, task storage, multi-display
+/// prompting, and backward-compatible capture settings.
+final class SkydiveParityGapTests: XCTestCase {
+    // MARK: - SessionDiagnosticsCore: LatencyMath
+
+    func testLatencyMathPercentileMedianAndAverage() {
+        let values: [Double] = [50, 10, 40, 20, 30] // intentionally unsorted
+
+        XCTAssertEqual(LatencyMath.percentile(values, 50), 30, accuracy: 1e-9)
+        // rank = 0.95 * 4 = 3.8 → 40 + (50 - 40) * 0.8
+        XCTAssertEqual(LatencyMath.percentile(values, 95), 48, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.percentile(values, 0), 10, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.percentile(values, 100), 50, accuracy: 1e-9)
+        // Out-of-range percentiles clamp to 0...100.
+        XCTAssertEqual(LatencyMath.percentile(values, 150), 50, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.percentile(values, -5), 10, accuracy: 1e-9)
+
+        XCTAssertEqual(LatencyMath.percentile([42], 95), 42)
+        XCTAssertEqual(LatencyMath.percentile([42], 5), 42)
+        XCTAssertEqual(LatencyMath.percentile([], 50), 0)
+
+        XCTAssertEqual(LatencyMath.median([4, 1, 3, 2]), 2.5, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.median([7, 1, 9]), 7, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.median([]), 0)
+
+        XCTAssertEqual(LatencyMath.average(values), 30, accuracy: 1e-9)
+        XCTAssertEqual(LatencyMath.average([]), 0)
+
+        let stats = LatencyStageStats(values: values)
+        XCTAssertEqual(stats.count, 5)
+        XCTAssertEqual(stats.p50Ms, 30, accuracy: 1e-9)
+        XCTAssertEqual(stats.p95Ms, 48, accuracy: 1e-9)
+        XCTAssertEqual(stats.minMs, 10)
+        XCTAssertEqual(stats.maxMs, 50)
+    }
+
+    func testLatencyMathFormatSwitchesBetweenMillisecondsAndSeconds() {
+        XCTAssertEqual(LatencyMath.format(0), "0 ms")
+        XCTAssertEqual(LatencyMath.format(640), "640 ms")
+        XCTAssertEqual(LatencyMath.format(999.4), "999 ms")
+        XCTAssertEqual(LatencyMath.format(1_000), "1.0 s")
+        XCTAssertEqual(LatencyMath.format(2_400), "2.4 s")
+        XCTAssertEqual(LatencyMath.format(15_000), "15.0 s")
+    }
+
+    // MARK: - SessionDiagnosticsCore: SlowConnectionDetector
+
+    func testSlowConnectionDetectorEscalatesUnknownHealthyDegradedSlow() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        // Window of 2 makes the rolling median track the two most recent samples exactly.
+        var detector = SlowConnectionDetector(windowSize: 2)
+        XCTAssertEqual(detector.evaluation.status, .unknown)
+        XCTAssertFalse(detector.isSlow)
+
+        detector.record(.modelRoundTrip, latencyMs: 800, at: t0)
+        XCTAssertEqual(detector.evaluation.status, .healthy)
+        detector.record(.modelRoundTrip, latencyMs: 900, at: t0.addingTimeInterval(1))
+        XCTAssertEqual(detector.evaluation.status, .healthy)
+        XCTAssertEqual(detector.evaluation.medianModelRoundTripMs ?? -1, 850, accuracy: 1e-9)
+        XCTAssertNil(detector.evaluation.reason)
+        XCTAssertFalse(detector.isSlow)
+
+        detector.record(.modelRoundTrip, latencyMs: 3_000, at: t0.addingTimeInterval(2)) // median 1950
+        XCTAssertEqual(detector.evaluation.status, .healthy)
+
+        detector.record(.modelRoundTrip, latencyMs: 3_200, at: t0.addingTimeInterval(3)) // median 3100 > 2500
+        XCTAssertEqual(detector.evaluation.status, .degraded)
+        XCTAssertTrue(detector.isSlow)
+        XCTAssertTrue(detector.evaluation.reason?.contains("Model round-trip median") == true)
+
+        detector.record(.modelRoundTrip, latencyMs: 6_000, at: t0.addingTimeInterval(4)) // median 4600
+        XCTAssertEqual(detector.evaluation.status, .degraded)
+
+        detector.record(.modelRoundTrip, latencyMs: 7_000, at: t0.addingTimeInterval(5)) // median 6500 > 5000
+        XCTAssertEqual(detector.evaluation.status, .slow)
+        XCTAssertTrue(detector.isSlow)
+        XCTAssertEqual(detector.evaluation.medianModelRoundTripMs ?? -1, 6_500, accuracy: 1e-9)
+        XCTAssertTrue(detector.evaluation.reason?.contains("exceeds 5.0 s") == true)
+
+        // Invalid samples are ignored.
+        let countBefore = detector.samples.count
+        detector.record(.modelRoundTrip, latencyMs: -1, at: t0.addingTimeInterval(6))
+        detector.record(.modelRoundTrip, latencyMs: .nan, at: t0.addingTimeInterval(7))
+        XCTAssertEqual(detector.samples.count, countBefore)
+    }
+
+    func testSlowConnectionDetectorFlagsSuddenThreeTimesSpike() {
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        var detector = SlowConnectionDetector()
+        for (i, ms) in [400.0, 500, 600].enumerated() {
+            detector.record(.modelRoundTrip, latencyMs: ms, at: t0.addingTimeInterval(Double(i)))
+        }
+        XCTAssertEqual(detector.evaluation.status, .healthy)
+
+        // 2600 ≥ 3 × 500 baseline and ≥ the 2500 ms degraded floor, while the overall median (550) stays low.
+        detector.record(.modelRoundTrip, latencyMs: 2_600, at: t0.addingTimeInterval(3))
+        XCTAssertEqual(detector.evaluation.status, .degraded)
+        XCTAssertTrue(detector.evaluation.reason?.contains("spiked") == true)
+        XCTAssertEqual(detector.evaluation.medianModelRoundTripMs ?? -1, 550, accuracy: 1e-9)
+
+        // A 3.5× jump that stays under the degraded floor is not a spike.
+        var quiet = SlowConnectionDetector()
+        for (i, ms) in [100.0, 100, 100, 350].enumerated() {
+            quiet.record(.modelRoundTrip, latencyMs: ms, at: t0.addingTimeInterval(Double(i)))
+        }
+        XCTAssertEqual(quiet.evaluation.status, .healthy)
+        XCTAssertNil(quiet.evaluation.reason)
+    }
+
+    func testSlowConnectionDetectorNetworkFailureEscalationWindowAndReset() {
+        let t0 = Date(timeIntervalSince1970: 3_000_000)
+        var detector = SlowConnectionDetector()
+
+        detector.recordFailure("The request timed out.", at: t0)
+        XCTAssertEqual(detector.evaluation.status, .degraded)
+        XCTAssertEqual(detector.evaluation.recentNetworkFailures, 1)
+        XCTAssertTrue(detector.evaluation.reason?.contains("The request timed out.") == true)
+        XCTAssertEqual(detector.lastFailureDescription, "The request timed out.")
+
+        detector.recordFailure("Socket is not connected", at: t0.addingTimeInterval(10))
+        XCTAssertEqual(detector.evaluation.status, .slow)
+        XCTAssertEqual(detector.evaluation.recentNetworkFailures, 2)
+        XCTAssertTrue(detector.evaluation.reason?.contains("2 network errors") == true)
+        XCTAssertTrue(detector.evaluation.reason?.contains("Socket is not connected") == true)
+
+        // Failures older than the 120 s window stop counting on the next evaluation.
+        detector.record(.modelRoundTrip, latencyMs: 500, at: t0.addingTimeInterval(200))
+        XCTAssertEqual(detector.evaluation.recentNetworkFailures, 0)
+        XCTAssertEqual(detector.evaluation.status, .healthy)
+
+        detector.reset()
+        XCTAssertEqual(detector.evaluation, .unknown)
+        XCTAssertTrue(detector.samples.isEmpty)
+        XCTAssertTrue(detector.failures.isEmpty)
+        XCTAssertNil(detector.lastFailureDescription)
+        XCTAssertFalse(detector.isSlow)
+
+        XCTAssertTrue(SlowConnectionDetector.isNetworkFailure("NSURLErrorDomain -1001: The request timed out."))
+        XCTAssertTrue(SlowConnectionDetector.isNetworkFailure("HTTP 503 Service Unavailable"))
+        XCTAssertTrue(SlowConnectionDetector.isNetworkFailure("Rate limit exceeded"))
+        XCTAssertFalse(SlowConnectionDetector.isNetworkFailure("Invalid JSON in tool arguments"))
+    }
+
+    // MARK: - SessionDiagnosticsCore: SecretRedactor
+
+    func testSecretRedactorScrubsTokenShapesAndPreservesSafeText() {
+        let p = SecretRedactor.placeholder
+
+        let bearerSecret = "abcDEF1234567890xyz"
+        let bearer = SecretRedactor.redact("curl -H Bearer \(bearerSecret) https://api.example.com/v1")
+        XCTAssertFalse(bearer.contains(bearerSecret))
+        XCTAssertTrue(bearer.contains("Bearer \(p)"))
+        XCTAssertTrue(bearer.contains("https://api.example.com/v1"))
+
+        XCTAssertEqual(SecretRedactor.redact("using sk-proj1234567890ABCDEFxyz now"), "using \(p) now")
+        XCTAssertEqual(SecretRedactor.redact("gemini AIzaSyA1234567890abcdefghijklmnopqrstu ok"), "gemini \(p) ok")
+        XCTAssertEqual(SecretRedactor.redact("gh ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ok"), "gh \(p) ok")
+        XCTAssertEqual(SecretRedactor.redact("aws AKIAIOSFODNN7EXAMPLE ok"), "aws \(p) ok")
+        XCTAssertEqual(SecretRedactor.redact("config api_key=zx9Qv7Lm3Np done"), "config api_key=\(p) done")
+        XCTAssertEqual(SecretRedactor.redact(#"{"api_key": "zx9Qv7Lm3Np"}"#), #"{"api_key": "\#(p)"}"#)
+
+        let base64 = String(repeating: "QUJDRA==", count: 8)
+        let image = SecretRedactor.redact("frame data:image/jpeg;base64,\(base64) end")
+        XCTAssertEqual(image, "frame data:image/[REDACTED_BASE64] end")
+
+        let safe = "Open Safari and click the Send button at 420,300 on https://www.apple.com/mac"
+        XCTAssertEqual(SecretRedactor.redact(safe), safe)
+        XCTAssertEqual(SecretRedactor.redact(""), "")
+        // Too-short look-alikes are not over-redacted.
+        XCTAssertEqual(SecretRedactor.redact("sk-short and AKIA1234"), "sk-short and AKIA1234")
+    }
+
+    func testSecretRedactorURLStripsUserInfoAndSensitiveQueryButKeepsHost() {
+        let raw = "https://alice:hunter2pass@api.example.com/v1/models?key=zz9Qv7Lm3Np&page=2"
+        let redacted = SecretRedactor.redactURL(raw)
+        XCTAssertFalse(redacted.contains("alice"))
+        XCTAssertFalse(redacted.contains("hunter2pass"))
+        XCTAssertFalse(redacted.contains("zz9Qv7Lm3Np"))
+        XCTAssertTrue(redacted.hasPrefix("https://"))
+        XCTAssertTrue(redacted.contains("api.example.com/v1/models"))
+        XCTAssertTrue(redacted.contains("page=2"))
+
+        let tokenURL = SecretRedactor.redactURL("wss://realtime.example.org/ws?access_token=tok_abcdef123&model=gpt")
+        XCTAssertFalse(tokenURL.contains("tok_abcdef123"))
+        XCTAssertTrue(tokenURL.contains("realtime.example.org/ws"))
+        XCTAssertTrue(tokenURL.contains("model=gpt"))
+
+        let safeURL = "https://generativelanguage.googleapis.com/v1beta/models?alt=sse"
+        XCTAssertEqual(SecretRedactor.redactURL(safeURL), safeURL)
+    }
+
+    // MARK: - SafetyGuardian fail-closed & credential isolation
+
+    func testGuardianModelConfigCredentialIsolationAndFailClosedDecode() throws {
+        let expectedID = try XCTUnwrap(UUID(uuidString: "9A1F3E20-7C4B-4D1E-9B8A-112233445566"))
+        XCTAssertEqual(GuardianModelConfig.keychainCredentialID, expectedID)
+        XCTAssertEqual(GuardianModelConfig.keychainCredentialID, GuardianModelConfig.keychainCredentialID)
+
+        XCTAssertTrue(GuardianModelConfig().failClosed)
+
+        let legacy = Data(#"""
+        {"enabled":true,"baseURL":"https://api.openai.com/v1","model":"gpt-legacy","timeoutSeconds":8,"inspectVisionFrame":true}
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(GuardianModelConfig.self, from: legacy)
+        XCTAssertTrue(decoded.failClosed)
+        XCTAssertEqual(decoded.baseURL, "https://api.openai.com/v1")
+        XCTAssertEqual(decoded.model, "gpt-legacy")
+        XCTAssertEqual(decoded.timeoutSeconds, 8)
+        XCTAssertTrue(decoded.inspectVisionFrame)
+
+        let empty = try JSONDecoder().decode(GuardianModelConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(empty, GuardianModelConfig())
+
+        let failOpen = GuardianModelConfig(failClosed: false)
+        let roundTripped = try JSONDecoder().decode(GuardianModelConfig.self, from: JSONEncoder().encode(failOpen))
+        XCTAssertFalse(roundTripped.failClosed)
+        XCTAssertEqual(roundTripped, failOpen)
+    }
+
+    func testGuardianFailClosedWithoutRemoteAPIKeyRequiresApprovalForMutatingActions() async {
+        let client = GuardianDecisionClient()
+        let remote = GuardianModelConfig(baseURL: "https://guardian.example.invalid/v1", failClosed: true)
+
+        func assess(_ action: DesktopAction, _ config: GuardianModelConfig) async -> GuardianAssessment {
+            await client.assess(
+                action: action,
+                userGoal: "Open Notes",
+                focus: nil,
+                accessibilityContext: "",
+                latestFrame: nil,
+                strictness: .balanced,
+                config: config,
+                apiKey: ""
+            )
+        }
+
+        let mutating: [DesktopAction] = [
+            .click(button: .left, count: .single, point: CGPoint(x: 200, y: 200)),
+            .hotkey(keys: ["cmd", "n"]),
+            .text("hello world")
+        ]
+        for action in mutating {
+            let verdict = await assess(action, remote)
+            XCTAssertEqual(verdict.verdict, .requiresApproval, "\(action) must fail closed")
+            XCTAssertEqual(verdict.source, .semanticLLM)
+            XCTAssertEqual(verdict.riskCategory, "guardian_unavailable")
+            XCTAssertTrue(verdict.reason.contains("no API key"))
+        }
+
+        let passive: [DesktopAction] = [
+            .move(point: CGPoint(x: 10, y: 10), speed: nil),
+            .draw(DesktopDrawing(kind: .circle, points: [CGPoint(x: 100, y: 100)], radius: 30))
+        ]
+        for action in passive {
+            let verdict = await assess(action, remote)
+            XCTAssertEqual(verdict.verdict, .allowed, "\(action) is passive and must stay allowed")
+            XCTAssertEqual(verdict.source, .deterministic)
+        }
+
+        // Explicit fail-open restores the Layer-1 verdict; a disabled Layer 2 never escalates.
+        let failOpen = await assess(mutating[0], GuardianModelConfig(baseURL: "https://guardian.example.invalid/v1", failClosed: false))
+        XCTAssertEqual(failOpen.verdict, .allowed)
+        XCTAssertEqual(failOpen.source, .deterministic)
+
+        let disabled = await assess(mutating[0], GuardianModelConfig(enabled: false, baseURL: "https://guardian.example.invalid/v1"))
+        XCTAssertEqual(disabled.verdict, .allowed)
+    }
+
+    func testGuardianFailClosedWhenLocalDecisionModelIsUnreachable() async {
+        let client = GuardianDecisionClient()
+        // Port 1 on loopback has no listener: the request fails fast with a connection error.
+        let unreachable = GuardianModelConfig(baseURL: "http://127.0.0.1:1/v1", timeoutSeconds: 3, failClosed: true)
+
+        let click = await client.assess(
+            action: .click(button: .left, count: .single, point: CGPoint(x: 50, y: 50)),
+            userGoal: "Open Notes",
+            focus: nil,
+            accessibilityContext: "",
+            latestFrame: nil,
+            strictness: .balanced,
+            config: unreachable,
+            apiKey: ""
+        )
+        XCTAssertEqual(click.verdict, .requiresApproval)
+        XCTAssertNotEqual(click.verdict, .allowed)
+        XCTAssertEqual(click.source, .semanticLLM)
+        XCTAssertEqual(click.riskCategory, "guardian_unavailable")
+        XCTAssertTrue(click.reason.contains("could not verify"))
+
+        let draw = await client.assess(
+            action: .draw(DesktopDrawing(kind: .circle, points: [CGPoint(x: 1, y: 1)], radius: 4)),
+            userGoal: "Open Notes",
+            focus: nil,
+            accessibilityContext: "",
+            latestFrame: nil,
+            strictness: .balanced,
+            config: unreachable,
+            apiKey: ""
+        )
+        XCTAssertEqual(draw.verdict, .allowed)
+    }
+
+    // MARK: - TaskStore priority queue, history replay, cascade delete
+
+    private func makeTempStore(_ label: String) throws -> (TaskStore, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-\(label)-\(UUID().uuidString)")
+        return (try TaskStore(directory: dir), dir)
+    }
+
+    func testTaskStorePriorityQueuePromotesHigherPriorityAndKeepsFIFOForTies() async throws {
+        let (store, dir) = try makeTempStore("priority")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        _ = try await store.createTask(title: "Active VIP", request: "Not queued", state: .active, priority: 99)
+        let low1 = try await store.createTask(title: "Low 1", request: "Oldest", state: .queued)
+        let low2 = try await store.createTask(title: "Low 2", request: "Second", state: .queued, priority: 0)
+        let high = try await store.createTask(title: "High", request: "Urgent", state: .queued, priority: 5)
+        let mid = try await store.createTask(title: "Mid", request: "Soon", state: .queued, priority: 2)
+        let mid2 = try await store.createTask(title: "Mid 2", request: "Soon too", state: .queued, priority: 2)
+
+        XCTAssertEqual(high.priority, 5)
+        let persistedHigh = await store.listTasks().first(where: { $0.id == high.id })
+        XCTAssertEqual(persistedHigh?.priority, 5)
+
+        var order: [Int] = []
+        while let next = await store.nextQueuedTask() {
+            XCTAssertEqual(next.state, .queued)
+            order.append(next.id)
+            try await store.updateTask(id: next.id, state: .done)
+            if order.count > 10 { break }
+        }
+        XCTAssertEqual(order, [high.id, mid.id, mid2.id, low1.id, low2.id])
+        let drained = await store.nextQueuedTask()
+        XCTAssertNil(drained)
+    }
+
+    func testTaskStoreHistoryReplayIsChronologicalAndScopedToTask() async throws {
+        let (store, dir) = try makeTempStore("history")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let a = try await store.createTask(title: "A", request: "Task A", state: .paused)
+        let b = try await store.createTask(title: "B", request: "Task B", state: .paused)
+
+        await store.appendHistory(taskID: a.id, role: "user", channel: "voice", text: "a1")
+        await store.appendHistory(taskID: b.id, role: "user", channel: "text", text: "b1")
+        await store.appendHistory(taskID: a.id, role: "assistant", channel: "text", text: "a2")
+        await store.appendHistory(taskID: nil, role: "system", channel: "text", text: "global")
+        await store.appendHistory(taskID: a.id, role: "user", channel: "text", text: "a3")
+
+        let historyA = await store.listHistory(taskID: a.id)
+        XCTAssertEqual(historyA.map(\.text), ["a1", "a2", "a3"])
+        XCTAssertEqual(historyA.map(\.role), ["user", "assistant", "user"])
+        XCTAssertEqual(historyA.map(\.channel), ["voice", "text", "text"])
+        XCTAssertTrue(historyA.allSatisfy { $0.taskID == a.id })
+        XCTAssertEqual(historyA.map(\.id), historyA.map(\.id).sorted())
+
+        // A limit keeps the most recent entries, still oldest-first.
+        let tailA = await store.listHistory(taskID: a.id, limit: 2)
+        XCTAssertEqual(tailA.map(\.text), ["a2", "a3"])
+
+        let historyB = await store.listHistory(taskID: b.id)
+        XCTAssertEqual(historyB.map(\.text), ["b1"])
+
+        let none = await store.listHistory(taskID: 9_999)
+        XCTAssertTrue(none.isEmpty)
+    }
+
+    func testTaskStoreDeleteTaskCascadesButPreservesSharedMemory() async throws {
+        let (store, dir) = try makeTempStore("cascade")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let doomed = try await store.createTask(title: "Doomed", request: "Delete me", state: .paused)
+        let keeper = try await store.createTask(title: "Keeper", request: "Keep me", state: .paused)
+        let doomedPath = "task\(doomed.id)/notes.md"
+        let keeperPath = "task\(keeper.id)/notes.md"
+
+        try await store.writeNote(taskID: doomed.id, path: doomedPath, content: "doomed notes")
+        try await store.writeNote(taskID: keeper.id, path: keeperPath, content: "keeper notes")
+        try await store.appendNote(taskID: 0, path: "memory.md", content: "- Shared fact survives")
+        await store.appendHistory(taskID: doomed.id, role: "user", channel: "text", text: "doomed history")
+        await store.appendHistory(taskID: keeper.id, role: "user", channel: "text", text: "keeper history")
+
+        try await store.deleteTask(id: doomed.id)
+
+        let tasks = await store.listTasks()
+        XCTAssertFalse(tasks.contains(where: { $0.id == doomed.id }))
+        XCTAssertTrue(tasks.contains(where: { $0.id == keeper.id }))
+
+        let doomedNotes = await store.listNotes(taskID: doomed.id)
+        XCTAssertTrue(doomedNotes.isEmpty)
+        let doomedRead = await store.readNote(taskID: doomed.id, path: doomedPath)
+        XCTAssertNil(doomedRead)
+        let doomedHistory = await store.listHistory(taskID: doomed.id)
+        XCTAssertTrue(doomedHistory.isEmpty)
+
+        let keeperNote = await store.readNote(taskID: keeper.id, path: keeperPath)
+        XCTAssertEqual(keeperNote, "keeper notes")
+        let keeperHistory = await store.listHistory(taskID: keeper.id)
+        XCTAssertEqual(keeperHistory.map(\.text), ["keeper history"])
+
+        let memory = await store.readNote(taskID: 0, path: "memory.md") ?? ""
+        XCTAssertTrue(memory.contains("Shared fact survives"))
+        let preferences = await store.readNote(taskID: 0, path: "preferences.md")
+        XCTAssertNotNil(preferences)
+
+        // Deleting the shared namespace id never wipes memory.md / preferences.md.
+        try await store.deleteTask(id: 0)
+        let shared = await store.listNotes(taskID: 0).map(\.path)
+        XCTAssertEqual(Set(shared), ["memory.md", "preferences.md"])
+        let memoryAfter = await store.readNote(taskID: 0, path: "memory.md") ?? ""
+        XCTAssertTrue(memoryAfter.contains("Shared fact survives"))
+    }
+
+    // MARK: - SkydiveSystemPrompt multi-display peek guidance
+
+    func testSystemPromptMultiDisplayPeekGuidance() {
+        func build(_ multiDisplaySummary: String) -> String {
+            SkydiveSystemPrompt.build(
+                pictureSize: CGSize(width: 1440, height: 900),
+                displayBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                cursorSpeed: .balanced,
+                symbolicHotKeysEnabled: true,
+                customInstructions: "",
+                memorySummary: "",
+                activeTasksSummary: "",
+                multiDisplaySummary: multiDisplaySummary
+            )
+        }
+
+        let summary = "## Connected Displays\n- Display 1: Built-in Retina (mouse)\n- Display 2: Studio Display"
+        let prompt = build(summary)
+        XCTAssertTrue(prompt.contains(summary))
+        XCTAssertTrue(prompt.contains("## Working Across Multiple Displays"))
+        // Follow-mouse
+        XCTAssertTrue(prompt.contains("follows the display the mouse pointer is on"))
+        // Red outline
+        XCTAssertTrue(prompt.contains("red outline"))
+        // Temporary peek that snaps back on the next cross-display mouse move
+        XCTAssertTrue(prompt.contains("`switch_display`"))
+        XCTAssertTrue(prompt.contains("temporarily"))
+        XCTAssertTrue(prompt.contains("goes back to the mouse's display"))
+        // Per-display drawing persistence
+        XCTAssertTrue(prompt.contains("belong to the display they were drawn on"))
+        XCTAssertTrue(prompt.contains("still there when you return"))
+
+        for singleDisplay in [build(""), build("  \n\t ")] {
+            XCTAssertFalse(singleDisplay.contains("## Working Across Multiple Displays"))
+            XCTAssertFalse(singleDisplay.contains("red outline"))
+        }
+    }
+
+    // MARK: - ScreenCaptureSettings backward-compatible decode
+
+    func testScreenCaptureSettingsExceptingWindowTitlesAndLegacyDecode() throws {
+        let defaults = ScreenCaptureSettings()
+        XCTAssertTrue(defaults.exceptingWindowTitles.contains("Skydive Practice Lab"))
+        XCTAssertTrue(defaults.exceptingWindowTitles.contains("Welcome to Skydive"))
+        XCTAssertEqual(defaults.exceptingWindowTitles, ScreenCaptureSettings.defaultExceptingWindowTitles)
+
+        let legacy = Data(#"""
+        {"preferredDisplayUUID":"ABC-123","fps":4,"maxDimension":1920,"jpegQuality":0.5,
+         "includeSkydiveUI":true,"compositeCursor":false,"includeMultiDisplayStrip":false,"codec":"hevc"}
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(ScreenCaptureSettings.self, from: legacy)
+        XCTAssertEqual(decoded.preferredDisplayUUID, "ABC-123")
+        XCTAssertEqual(decoded.fps, 4)
+        XCTAssertEqual(decoded.maxDimension, 1920)
+        XCTAssertEqual(decoded.jpegQuality, 0.5)
+        XCTAssertTrue(decoded.includeSkydiveUI)
+        XCTAssertFalse(decoded.compositeCursor)
+        XCTAssertFalse(decoded.includeMultiDisplayStrip)
+        XCTAssertEqual(decoded.codec, .hevc)
+        XCTAssertEqual(decoded.exceptingWindowTitles, ScreenCaptureSettings.defaultExceptingWindowTitles)
+
+        let empty = try JSONDecoder().decode(ScreenCaptureSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(empty, defaults)
+
+        // An explicit list (including an empty opt-out) round-trips unchanged.
+        for titles in [["Custom Window"], []] {
+            let custom = ScreenCaptureSettings(exceptingWindowTitles: titles)
+            let roundTripped = try JSONDecoder().decode(ScreenCaptureSettings.self, from: JSONEncoder().encode(custom))
+            XCTAssertEqual(roundTripped.exceptingWindowTitles, titles)
+            XCTAssertEqual(roundTripped, custom)
+        }
+    }
+}
+
 /// Deterministic, manually advanced clock for `PeriodSubstitutionGuard` tests.
 private final class ManualTestClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -810,5 +1297,444 @@ private final class ManualTestClock: @unchecked Sendable {
     var now: TimeInterval {
         get { lock.withLock { value } }
         set { lock.withLock { value = newValue } }
+    }
+}
+
+/// Iteration 2 audit coverage: OpenAI Realtime GA protocol, Gemini Live batched tool responses,
+/// and extracted `SessionOrchestration` primitives.
+final class SkydiveAuditIteration2Tests: XCTestCase {
+    private func makeToolCall(id: String, name: String = "move_mouse") -> ProposedToolCall {
+        ProposedToolCall(
+            id: id,
+            name: name,
+            action: .move(point: CGPoint(x: 100, y: 200), speed: nil),
+            rawArgumentsJSON: #"{"x":100,"y":200}"#
+        )
+    }
+
+    // MARK: - TaskVFSScopeResolver
+
+    func testTaskVFSScopeResolverSharedMemoryAndPreferences() {
+        for raw in ["memory.md", "/memory.md", "MEMORY.md", "preferences.md", "/Preferences.md"] {
+            let target = TaskVFSScopeResolver.resolve(path: raw, activeTaskID: 7)
+            XCTAssertEqual(target.taskID, 0, "Expected shared scope 0 for \(raw)")
+            XCTAssertTrue(target.isShared)
+            XCTAssertEqual(target.relativePath, raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased())
+            XCTAssertEqual(target.scopedDisplayPath, target.relativePath)
+        }
+    }
+
+    func testTaskVFSScopeResolverUnprefixedAndExplicitTaskPaths() {
+        let activeScoped = TaskVFSScopeResolver.resolve(path: "notes.md", activeTaskID: 3)
+        XCTAssertEqual(activeScoped, VFSScopeTarget(taskID: 3, relativePath: "notes.md"))
+        XCTAssertFalse(activeScoped.isShared)
+        XCTAssertEqual(activeScoped.scopedDisplayPath, "task3/notes.md")
+
+        let nestedScoped = TaskVFSScopeResolver.resolve(path: "/scratch/plan.md", activeTaskID: 3)
+        XCTAssertEqual(nestedScoped, VFSScopeTarget(taskID: 3, relativePath: "scratch/plan.md"))
+        XCTAssertEqual(nestedScoped.scopedDisplayPath, "task3/scratch/plan.md")
+
+        let noActiveTask = TaskVFSScopeResolver.resolve(path: "notes.md", activeTaskID: nil)
+        XCTAssertEqual(noActiveTask, VFSScopeTarget(taskID: 0, relativePath: "notes.md"))
+
+        let explicitTask = TaskVFSScopeResolver.resolve(path: "task5/notes.md", activeTaskID: 3)
+        XCTAssertEqual(explicitTask, VFSScopeTarget(taskID: 5, relativePath: "notes.md"))
+        XCTAssertEqual(explicitTask.scopedDisplayPath, "task5/notes.md")
+
+        let explicitWithSlash = TaskVFSScopeResolver.resolve(path: "/task12/checkpoints/step1.md", activeTaskID: nil)
+        XCTAssertEqual(explicitWithSlash, VFSScopeTarget(taskID: 12, relativePath: "checkpoints/step1.md"))
+    }
+
+    // MARK: - TaskResumeContextBuilder
+
+    func testTaskResumeContextBuilderChronologicalReplayAndNotes() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        // Intentionally out-of-order inputs
+        let history = [
+            HistoryEntryRecord(id: 3, taskID: 4, role: "user", channel: "text", text: "Now click Save", createdAt: t0.addingTimeInterval(20)),
+            HistoryEntryRecord(id: 1, taskID: 4, role: "user", channel: "voice", text: "Open Notes app", createdAt: t0),
+            HistoryEntryRecord(id: 2, taskID: 4, role: "assistant", channel: "text", text: "Opened Notes", createdAt: t0.addingTimeInterval(10))
+        ]
+        let notes = [
+            NoteFileRecord(taskID: 4, path: "notes.md", content: "Draft saved in window 1.")
+        ]
+
+        let context = TaskResumeContextBuilder.build(
+            taskID: 4,
+            completionSummary: "Paused by user",
+            history: history,
+            notes: notes
+        )
+        let unwrapped = try? XCTUnwrap(context)
+        XCTAssertNotNil(unwrapped)
+        let text = unwrapped ?? ""
+
+        XCTAssertTrue(text.contains("RESUMING paused task #4."))
+        XCTAssertTrue(text.contains("Last status: Paused by user"))
+        XCTAssertTrue(text.contains("### notes.md\nDraft saved in window 1."))
+
+        // Verify chronological oldest-first ordering
+        let idx1 = text.range(of: "Open Notes app")?.lowerBound
+        let idx2 = text.range(of: "Opened Notes")?.lowerBound
+        let idx3 = text.range(of: "Now click Save")?.lowerBound
+        XCTAssertNotNil(idx1)
+        XCTAssertNotNil(idx2)
+        XCTAssertNotNil(idx3)
+        if let idx1, let idx2, let idx3 {
+            XCTAssertLessThan(idx1, idx2)
+            XCTAssertLessThan(idx2, idx3)
+        }
+
+        XCTAssertNil(TaskResumeContextBuilder.build(taskID: 4, completionSummary: nil, history: [], notes: []))
+        XCTAssertNil(TaskResumeContextBuilder.build(taskID: 4, completionSummary: "   \n ", history: [], notes: []))
+    }
+
+    func testTaskResumeContextBuilderCapsAt4000Characters() {
+        let base = Date(timeIntervalSince1970: 2_000)
+        let history = (1...20).map { i in
+            HistoryEntryRecord(
+                id: i,
+                taskID: 9,
+                role: i % 2 == 0 ? "assistant" : "user",
+                channel: "text",
+                text: "Entry \(i): " + String(repeating: "a", count: 350),
+                createdAt: base.addingTimeInterval(Double(i))
+            )
+        }
+        let notes = (1...8).map { i in
+            NoteFileRecord(
+                taskID: 9,
+                path: "note\(i).md",
+                content: String(repeating: "n", count: 800)
+            )
+        }
+
+        let context = TaskResumeContextBuilder.build(
+            taskID: 9,
+            completionSummary: String(repeating: "s", count: 300),
+            history: history,
+            notes: notes
+        )
+        XCTAssertNotNil(context)
+        XCTAssertLessThanOrEqual(context?.count ?? Int.max, 4_000)
+        XCTAssertTrue(context?.hasSuffix("…(truncated)") == true)
+    }
+
+    // MARK: - TaskPriorityClassifier
+
+    func testTaskPriorityClassifierNormalVoiceUrgentAndRunNext() {
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Organize my desktop folders"), 0)
+        // Words containing "now" as a substring must not trigger urgent priority.
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Close the Safari window"), 0)
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Check what I know"), 0)
+
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Check my inbox", source: .voice), 10)
+
+        for urgent in [
+            "This is urgent, reply to Alice",
+            "Stop the export immediately",
+            "Send the status update now",
+            "马上保存当前文档",
+            "立刻切回终端",
+            "紧急：取消订单"
+        ] {
+            XCTAssertEqual(TaskPriorityClassifier.classify(request: urgent, source: .text), 10, "Expected 10 for \(urgent)")
+        }
+
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Low priority background task", source: .text, promoteRunNext: true), 20)
+        XCTAssertEqual(TaskPriorityClassifier.classify(request: "Voice task", source: .runNext), 20)
+    }
+
+    // MARK: - GuardianApprovalGate
+
+    func testGuardianApprovalGateApproveAndDeny() async {
+        let gate = GuardianApprovalGate()
+        XCTAssertFalse(gate.hasPendingApproval)
+        XCTAssertFalse(gate.resolve(approved: true))
+
+        let assessment = GuardianAssessment(verdict: .requiresApproval, actionSummary: "click Send", reason: "External email")
+        let waiter = Task {
+            await gate.requestApproval(for: assessment)
+        }
+
+        while !gate.hasPendingApproval {
+            await Task.yield()
+        }
+        XCTAssertEqual(gate.currentAssessment?.id, assessment.id)
+        XCTAssertTrue(gate.resolve(approved: true))
+        let approved = await waiter.value
+        XCTAssertTrue(approved)
+        XCTAssertFalse(gate.hasPendingApproval)
+        XCTAssertNil(gate.currentAssessment)
+
+        let waiterDeny = Task {
+            await gate.requestApproval(for: assessment)
+        }
+        while !gate.hasPendingApproval {
+            await Task.yield()
+        }
+        XCTAssertTrue(gate.resolve(approved: false))
+        let denied = await waiterDeny.value
+        XCTAssertFalse(denied)
+    }
+
+    func testGuardianApprovalGateConcurrentSecondRequestFailsClosedWithoutOverwritingFirst() async {
+        let gate = GuardianApprovalGate()
+        let first = GuardianAssessment(verdict: .requiresApproval, actionSummary: "first action", reason: "First")
+        let second = GuardianAssessment(verdict: .requiresApproval, actionSummary: "second action", reason: "Second")
+
+        let firstTask = Task {
+            await gate.requestApproval(for: first)
+        }
+        while !gate.hasPendingApproval {
+            await Task.yield()
+        }
+
+        // Concurrent second request must fail closed immediately without touching the first continuation.
+        let secondResult = await gate.requestApproval(for: second)
+        XCTAssertFalse(secondResult)
+        XCTAssertTrue(gate.hasPendingApproval)
+        XCTAssertEqual(gate.currentAssessment?.id, first.id)
+
+        // Resolving now must still wake the first caller with true.
+        XCTAssertTrue(gate.resolve(approved: true))
+        let firstResult = await firstTask.value
+        XCTAssertTrue(firstResult)
+        XCTAssertFalse(gate.hasPendingApproval)
+    }
+
+    func testGuardianApprovalGateCancelAllAndTaskCancellation() async {
+        let gate = GuardianApprovalGate()
+        let assessment = GuardianAssessment(verdict: .requiresApproval, actionSummary: "rm -rf", reason: "Destructive")
+
+        let t1 = Task {
+            await gate.requestApproval(for: assessment)
+        }
+        while !gate.hasPendingApproval {
+            await Task.yield()
+        }
+        gate.cancelAll()
+        let r1 = await t1.value
+        XCTAssertFalse(r1)
+        XCTAssertFalse(gate.hasPendingApproval)
+
+        let t2 = Task {
+            await gate.requestApproval(for: assessment)
+        }
+        while !gate.hasPendingApproval {
+            await Task.yield()
+        }
+        t2.cancel()
+        let r2 = await t2.value
+        XCTAssertFalse(r2)
+        XCTAssertFalse(gate.hasPendingApproval)
+    }
+
+    // MARK: - VoiceToolQueueState
+
+    func testVoiceToolQueueStateFIFOAndBatchCompletion() {
+        var queue = VoiceToolQueueState()
+        XCTAssertFalse(queue.isAgentActing)
+        XCTAssertFalse(queue.shouldTriggerResponse)
+
+        let c1 = makeToolCall(id: "c1")
+        let c2 = makeToolCall(id: "c2", name: "click_mouse")
+        XCTAssertEqual(queue.enqueue(c1), .enqueued(shouldStartWorker: true))
+        XCTAssertEqual(queue.enqueue(c2), .enqueued(shouldStartWorker: false))
+        XCTAssertEqual(queue.pendingCount, 2)
+
+        let first = queue.dequeueNext()
+        XCTAssertEqual(first?.id, "c1")
+        XCTAssertTrue(queue.isAgentActing)
+        XCTAssertEqual(queue.pendingCount, 1)
+        XCTAssertFalse(queue.shouldTriggerResponse)
+
+        queue.completeCurrent(didSendOutput: true)
+        XCTAssertFalse(queue.isAgentActing)
+        XCTAssertFalse(queue.shouldTriggerResponse, "Batch is not complete while c2 is still queued")
+
+        let second = queue.dequeueNext()
+        XCTAssertEqual(second?.id, "c2")
+        XCTAssertTrue(queue.isAgentActing)
+        XCTAssertEqual(queue.pendingCount, 0)
+
+        queue.completeCurrent(didSendOutput: true)
+        XCTAssertFalse(queue.isAgentActing)
+        XCTAssertTrue(queue.shouldTriggerResponse)
+
+        XCTAssertTrue(queue.consumeResponseTrigger())
+        XCTAssertFalse(queue.shouldTriggerResponse)
+        XCTAssertFalse(queue.consumeResponseTrigger())
+    }
+
+    func testVoiceToolQueueStateInterruptionDrainsAndSuppressesUntilNextTurn() {
+        var queue = VoiceToolQueueState()
+        _ = queue.enqueue(makeToolCall(id: "c1"))
+        _ = queue.enqueue(makeToolCall(id: "c2"))
+        _ = queue.enqueue(makeToolCall(id: "c3"))
+
+        XCTAssertEqual(queue.dequeueNext()?.id, "c1")
+        XCTAssertTrue(queue.isAgentActing)
+
+        let drained = queue.interrupt()
+        XCTAssertEqual(drained.map(\.id), ["c2", "c3"])
+        XCTAssertEqual(queue.pendingCount, 0)
+        XCTAssertFalse(queue.isAgentActing)
+        XCTAssertTrue(queue.interruptedUntilNextTurn)
+        XCTAssertFalse(queue.shouldTriggerResponse)
+
+        // Late completion from unwinding worker must not trigger a response.
+        queue.completeCurrent(didSendOutput: true)
+        XCTAssertFalse(queue.shouldTriggerResponse)
+
+        // New tool calls arriving while interrupted are suppressed.
+        XCTAssertEqual(queue.enqueue(makeToolCall(id: "c4")), .suppressed)
+        XCTAssertEqual(queue.pendingCount, 0)
+        XCTAssertNil(queue.dequeueNext())
+
+        // A new user turn re-arms the queue.
+        queue.beginNextUserTurn()
+        XCTAssertFalse(queue.interruptedUntilNextTurn)
+        XCTAssertEqual(queue.enqueue(makeToolCall(id: "c5")), .enqueued(shouldStartWorker: true))
+        XCTAssertEqual(queue.dequeueNext()?.id, "c5")
+    }
+
+    // MARK: - OpenAI Realtime GA & Gemini Live Batched Tool Responses
+
+    func testOpenAIRealtimeGAURLRequestOmitsLegacyBetaHeader() throws {
+        let req = try RealtimeVoiceTransceiver.buildOpenAIRealtimeURLRequest(
+            baseURL: "wss://api.openai.com/v1/realtime",
+            model: "gpt-realtime",
+            apiKey: "sk-test-token"
+        )
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-test-token")
+        XCTAssertNil(req.value(forHTTPHeaderField: "OpenAI-Beta"))
+        XCTAssertTrue(req.url?.absoluteString.contains("model=gpt-realtime") == true)
+    }
+
+    func testOpenAIRealtimeGASessionUpdatePayloadSchema() throws {
+        let payload = RealtimeVoiceTransceiver.buildOpenAISessionUpdatePayload(
+            systemPrompt: "Control macOS safely.",
+            voiceName: "verse"
+        )
+
+        // Verify valid JSON serialization
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertEqual(decoded["type"] as? String, "session.update")
+        let session = try XCTUnwrap(decoded["session"] as? [String: Any])
+        XCTAssertEqual(session["type"] as? String, "realtime")
+        XCTAssertEqual(session["instructions"] as? String, "Control macOS safely.")
+        XCTAssertEqual(session["tool_choice"] as? String, "auto")
+
+        let tools = try XCTUnwrap(session["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, 14)
+
+        let audio = try XCTUnwrap(session["audio"] as? [String: Any])
+        let input = try XCTUnwrap(audio["input"] as? [String: Any])
+        let inputFmt = try XCTUnwrap(input["format"] as? [String: Any])
+        XCTAssertEqual(inputFmt["type"] as? String, "audio/pcm")
+        XCTAssertEqual(inputFmt["rate"] as? Int, 24_000)
+
+        let transcription = try XCTUnwrap(input["transcription"] as? [String: Any])
+        XCTAssertEqual(transcription["model"] as? String, "gpt-4o-mini-transcribe")
+
+        let output = try XCTUnwrap(audio["output"] as? [String: Any])
+        let outputFmt = try XCTUnwrap(output["format"] as? [String: Any])
+        XCTAssertEqual(outputFmt["type"] as? String, "audio/pcm")
+        XCTAssertEqual(outputFmt["rate"] as? Int, 24_000)
+        XCTAssertEqual(output["voice"] as? String, "verse")
+    }
+
+    func testOpenAIRealtimeEventParserSupportsGAAndLegacyBetaEvents() {
+        let pcmSample = Data([0x01, 0x02, 0x03, 0x04])
+        let b64 = pcmSample.base64EncodedString()
+        let size = CGSize(width: 1440, height: 900)
+
+        for audioType in ["response.output_audio.delta", "response.audio.delta"] {
+            let ev = RealtimeVoiceTransceiver.parseOpenAIRealtimeEvent(["type": audioType, "delta": b64], pictureSize: size)
+            if case .audioDeltaPCM16(let data, let rate)? = ev {
+                XCTAssertEqual(data, pcmSample)
+                XCTAssertEqual(rate, 24_000)
+            } else {
+                XCTFail("Expected audioDeltaPCM16 for \(audioType)")
+            }
+        }
+
+        for transcriptType in ["response.output_audio_transcript.delta", "response.audio_transcript.delta"] {
+            let ev = RealtimeVoiceTransceiver.parseOpenAIRealtimeEvent(["type": transcriptType, "delta": "Hello"], pictureSize: size)
+            if case .assistantTranscriptDelta(let delta)? = ev {
+                XCTAssertEqual(delta, "Hello")
+            } else {
+                XCTFail("Expected assistantTranscriptDelta for \(transcriptType)")
+            }
+        }
+
+        // Benign prune errors are suppressed; real errors surface.
+        XCTAssertNil(RealtimeVoiceTransceiver.parseOpenAIRealtimeEvent([
+            "type": "error",
+            "error": ["event_id": "sdprune_abc", "message": "already deleted"]
+        ], pictureSize: size))
+        if case .error(let msg)? = RealtimeVoiceTransceiver.parseOpenAIRealtimeEvent([
+            "type": "error",
+            "error": ["message": "Rate limited"]
+        ], pictureSize: size) {
+            XCTAssertEqual(msg, "Rate limited")
+        } else {
+            XCTFail("Expected surfaced error")
+        }
+    }
+
+    func testGeminiLiveBatchedToolResponsePayloadWireJSON() throws {
+        let items = [
+            GeminiFunctionResponseItem(id: "call_1", name: "move_mouse", output: "OK: moved"),
+            GeminiFunctionResponseItem(id: "call_2", name: "click_mouse", output: "OK: clicked")
+        ]
+        let payload = RealtimeVoiceTransceiver.buildGeminiToolResponsePayload(responses: items)
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        let toolResponse = try XCTUnwrap(decoded["toolResponse"] as? [String: Any])
+        let functionResponses = try XCTUnwrap(toolResponse["functionResponses"] as? [[String: Any]])
+        XCTAssertEqual(functionResponses.count, 2)
+
+        XCTAssertEqual(functionResponses[0]["id"] as? String, "call_1")
+        XCTAssertEqual(functionResponses[0]["name"] as? String, "move_mouse")
+        XCTAssertEqual((functionResponses[0]["response"] as? [String: Any])?["result"] as? String, "OK: moved")
+
+        XCTAssertEqual(functionResponses[1]["id"] as? String, "call_2")
+        XCTAssertEqual(functionResponses[1]["name"] as? String, "click_mouse")
+        XCTAssertEqual((functionResponses[1]["response"] as? [String: Any])?["result"] as? String, "OK: clicked")
+    }
+
+    func testGeminiLiveTransceiverBuffersAndFlushesToolOutputs() async {
+        let profile = EngineProfile(name: "Gemini Live", provider: .geminiLive)
+        let transceiver = RealtimeVoiceTransceiver(profile: profile, apiKey: "test-key")
+
+        let initialCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(initialCount, 0)
+
+        await transceiver.sendToolOutput(callID: "g1", name: "move_mouse", output: "OK 1", triggerResponse: false)
+        await transceiver.sendToolOutput(callID: "g2", name: "click_mouse", output: "OK 2", triggerResponse: false)
+        let bufferedCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(bufferedCount, 2)
+
+        await transceiver.createResponse()
+        let afterFlushCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(afterFlushCount, 0)
+
+        // triggerResponse: true flushes immediately
+        await transceiver.sendToolOutput(callID: "g3", name: "wait", output: "OK 3", triggerResponse: true)
+        let afterImmediateCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(afterImmediateCount, 0)
+
+        // cancelResponse discards buffered outputs
+        await transceiver.sendToolOutput(callID: "g4", name: "press_key", output: "OK 4", triggerResponse: false)
+        let beforeCancelCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(beforeCancelCount, 1)
+        await transceiver.cancelResponse()
+        let afterCancelCount = await transceiver.bufferedGeminiToolResponseCount
+        XCTAssertEqual(afterCancelCount, 0)
     }
 }

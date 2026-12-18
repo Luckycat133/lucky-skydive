@@ -26,19 +26,44 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
     public var model: String
     public var timeoutSeconds: Double
     public var inspectVisionFrame: Bool
+    /// When `true` (default), a Layer-2 failure (HTTP error, network error, timeout, unparsable
+    /// transport, or missing remote API key) escalates to `.requiresApproval` instead of silently
+    /// falling back to the Layer-1 `.allowed` verdict.
+    public var failClosed: Bool = true
+
+    /// Dedicated Keychain credential ID for the Guardian decision model's API key, kept separate
+    /// from the primary engine profile credentials.
+    public static let keychainCredentialID = UUID(uuidString: "9A1F3E20-7C4B-4D1E-9B8A-112233445566")!
 
     public init(
         enabled: Bool = true,
         baseURL: String = "http://127.0.0.1:18090/v1",
         model: String = "gemini-4-auto",
         timeoutSeconds: Double = 20.0,
-        inspectVisionFrame: Bool = false
+        inspectVisionFrame: Bool = false,
+        failClosed: Bool = true
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
         self.model = model
         self.timeoutSeconds = timeoutSeconds
         self.inspectVisionFrame = inspectVisionFrame
+        self.failClosed = failClosed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, baseURL, model, timeoutSeconds, inspectVisionFrame, failClosed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = GuardianModelConfig()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
+        inspectVisionFrame = try c.decodeIfPresent(Bool.self, forKey: .inspectVisionFrame) ?? defaults.inspectVisionFrame
+        failClosed = try c.decodeIfPresent(Bool.self, forKey: .failClosed) ?? defaults.failClosed
     }
 }
 
@@ -255,16 +280,29 @@ public actor GuardianDecisionClient {
             return layer1
         }
 
+        /// Layer 2 could not produce a verdict. Fail closed (ask the user) unless explicitly configured to fail open.
+        func unverified(_ cause: String, latencyMs: Double? = nil) -> GuardianAssessment {
+            guard config.failClosed else { return layer1 }
+            return GuardianAssessment(
+                verdict: .requiresApproval,
+                actionSummary: action.humanSummary,
+                reason: "Safety Guardian (Layer 2) could not verify this action (\(cause)), so it requires your confirmation before running.",
+                source: .semanticLLM,
+                riskCategory: "guardian_unavailable",
+                latencyMs: latencyMs
+            )
+        }
+
         let isLocal = config.baseURL.contains("127.0.0.1") || config.baseURL.contains("localhost")
         if apiKey.isEmpty && !isLocal {
-            return layer1
+            return unverified("no API key is configured for the remote decision model")
         }
 
         let startTs = SessionTimestamp()
         let trimmedBase = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
         guard let url = URL(string: endpoint) else {
-            return layer1
+            return unverified("the decision model URL is invalid")
         }
 
         let systemPrompt = """
@@ -327,7 +365,7 @@ public actor GuardianDecisionClient {
         ]
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
-            return layer1
+            return unverified("the request could not be encoded")
         }
 
         var req = URLRequest(url: url)
@@ -342,17 +380,29 @@ public actor GuardianDecisionClient {
         do {
             let (data, resp) = try await session.data(for: req)
             let latencyMs = startTs.elapsedMilliseconds(to: SessionTimestamp())
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let http = resp as? HTTPURLResponse else {
+                return unverified("the decision model returned a non-HTTP response", latencyMs: latencyMs)
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                return unverified("the decision model returned HTTP \(http.statusCode)", latencyMs: latencyMs)
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = json["choices"] as? [[String: Any]],
                   let message = choices.first?["message"] as? [String: Any],
                   let content = message["content"] as? String else {
-                return layer1
+                return unverified("the decision model response was malformed", latencyMs: latencyMs)
             }
             return Self.parseVerdictJSON(content, actionSummary: action.humanSummary, latencyMs: latencyMs)
         } catch {
-            // Do not stall automation if the optional local Guardian endpoint is temporarily offline; fall back to Layer 1.
-            return layer1
+            let latencyMs = startTs.elapsedMilliseconds(to: SessionTimestamp())
+            let cause: String
+            if let urlError = error as? URLError, urlError.code == .timedOut {
+                cause = "the decision model timed out"
+            } else {
+                cause = "network error: \(error.localizedDescription)"
+            }
+            // Fail closed by default; `failClosed = false` restores the legacy Layer-1 fallback.
+            return unverified(cause, latencyMs: latencyMs)
         }
     }
 

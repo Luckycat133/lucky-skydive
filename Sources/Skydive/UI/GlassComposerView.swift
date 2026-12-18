@@ -1,4 +1,6 @@
+import AVFoundation
 import DesktopControl
+import SkyPermissions
 import SkydiveSupport
 import SkydiveTransceiver
 import SwiftUI
@@ -51,7 +53,6 @@ struct GlassComposerView: View {
 
     @FocusState private var editorFocused: Bool
     @State private var historyIndex: Int?
-    @State private var hoveringHeader = false
     @State private var submitPulse = 0
 
     private let skydiveCobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
@@ -86,64 +87,43 @@ struct GlassComposerView: View {
         session.submitPrompt()
     }
 
+    /// Every platter that currently *wants* a row; `ActivityPlatterModel` bounds what is shown.
+    private var activityPlatters: ActivityPlatterModel {
+        var candidates: Set<ActivityPlatterKind> = []
+        if session.pendingGuardianAssessment != nil { candidates.insert(.guardian) }
+        if session.pendingClickReview != nil { candidates.insert(.clickReview) }
+        if session.glassForm == .expanded && isWorkingOrVoice && !session.statusHeadline.isEmpty {
+            candidates.insert(.taskTitle)
+        }
+        if !session.lastAssistantReply.isEmpty && session.glassForm != .orb { candidates.insert(.assistantReply) }
+        if !session.queuedTasks.isEmpty { candidates.insert(.queuedTasks) }
+        if session.annotationCount > 0 { candidates.insert(.annotations) }
+        let hasNotice = !(session.noticeMessage ?? "").isEmpty
+        return ActivityPlatterModel(candidates: candidates, hasNotice: hasNotice)
+    }
+
     var body: some View {
+        let platters = activityPlatters
         VStack(spacing: 10) {
             composerHeader
                 .contextMenu { composerContextMenu }
 
-            // Floating Activity Platters beneath header
-            if session.glassForm == .expanded && isWorkingOrVoice && !session.statusHeadline.isEmpty {
-                FloatingTaskTitlePill(title: session.statusHeadline, shimmering: isWorkingOnTask)
+            // Bounded floating Activity Platters beneath the header: ≤ 2 primary rows + 1 notice.
+            ForEach(platters.primaryRows, id: \.self) { kind in
+                activityPlatter(kind)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            if let assessment = session.pendingGuardianAssessment {
-                GuardianCardView(
-                    assessment: assessment,
-                    onApprove: { session.approveGuardianAction() },
-                    onDeny: { session.denyGuardianAction() }
-                )
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if let review = session.pendingClickReview {
-                ClickPausePillView(
-                    review: review,
-                    onContinue: { session.continuePendingClick() },
-                    onCancel: { session.cancelPendingClick() }
-                )
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if let notice = session.noticeMessage, !notice.isEmpty {
+            if platters.showsNotice, let notice = session.noticeMessage {
                 GlassNoticePillView(
                     message: notice,
                     isError: session.runState == .error,
+                    action: GlassNoticeAction.infer(
+                        from: notice,
+                        microphoneStatus: AVCaptureDevice.authorizationStatus(for: .audio)
+                    ),
+                    onAction: performNoticeAction,
                     onDismiss: { session.noticeMessage = nil }
-                )
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if session.annotationCount > 0 {
-                AnnotationPillView(
-                    count: session.annotationCount,
-                    onClear: { session.clearAnnotations() }
-                )
-                .transition(.opacity)
-            }
-
-            if !session.queuedTasks.isEmpty {
-                QueuedTasksPlatter(
-                    tasks: session.queuedTasks,
-                    onCancel: { session.cancelQueuedTask($0) }
-                )
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            if !session.lastAssistantReply.isEmpty && session.glassForm != .orb {
-                AssistantReplyPlatter(
-                    text: session.lastAssistantReply,
-                    onDismiss: { session.lastAssistantReply = "" }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -157,9 +137,61 @@ struct GlassComposerView: View {
         }
         .animation(.spring(response: 0.36, dampingFraction: 0.82), value: session.glassForm)
         .animation(.spring(response: 0.30, dampingFraction: 0.84), value: isWorkingOrVoice)
+        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: platters)
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingGuardianAssessment?.id)
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingClickReview?.id)
         .animation(.easeInOut(duration: 0.2), value: session.noticeMessage)
+    }
+
+    @ViewBuilder
+    private func activityPlatter(_ kind: ActivityPlatterKind) -> some View {
+        switch kind {
+        case .guardian:
+            if let assessment = session.pendingGuardianAssessment {
+                GuardianCardView(
+                    assessment: assessment,
+                    onApprove: { session.approveGuardianAction() },
+                    // "Stop Task" ends the whole run (and resolves the pending check as denied).
+                    onDeny: { session.stopEverything(reason: "Stopped at safety check") }
+                )
+            }
+        case .clickReview:
+            if let review = session.pendingClickReview {
+                ClickPausePillView(
+                    review: review,
+                    onContinue: { session.continuePendingClick() },
+                    onCancel: { session.cancelPendingClick() }
+                )
+            }
+        case .taskTitle:
+            FloatingTaskTitlePill(title: session.statusHeadline, shimmering: isWorkingOnTask)
+        case .assistantReply:
+            AssistantReplyPlatter(
+                text: session.lastAssistantReply,
+                onDismiss: { session.lastAssistantReply = "" }
+            )
+        case .queuedTasks:
+            QueuedTasksPlatter(
+                tasks: session.queuedTasks,
+                onPromote: { session.promoteQueuedTask($0) },
+                onCancel: { session.cancelQueuedTask($0) }
+            )
+        case .annotations:
+            AnnotationPillView(
+                count: session.annotationCount,
+                onClear: { session.clearAnnotations() }
+            )
+        }
+    }
+
+    private func performNoticeAction(_ action: GlassNoticeAction) {
+        switch action {
+        case .permission(let kind, _):
+            session.permissions.request(kind)
+        case .appSettings:
+            onOpenSettings()
+        }
+        session.noticeMessage = nil
     }
 
     @ViewBuilder
@@ -276,7 +308,7 @@ struct GlassComposerView: View {
     // MARK: - State 3: Minimal Single-Line Liquid Glass Composer Capsule
 
     private var expandedLiquidGlassCapsule: some View {
-        ZStack(alignment: .trailing) {
+        GlassHoverClose(onClose: onHidePanel) {
             HStack(alignment: .center, spacing: 10) {
                 TextField("Skydive", text: $session.draftText, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -366,26 +398,6 @@ struct GlassComposerView: View {
                 y: 8
             )
             .submitRecoil(trigger: submitPulse)
-
-            // Hover-revealed floating glass close button beside capsule (`GlassHoverClose`)
-            if hoveringHeader {
-                Button(action: onHidePanel) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .skydiveGlass(in: Circle())
-                }
-                .buttonStyle(.plain)
-                .offset(x: 38)
-                .help("Hide Composer")
-                .transition(.scale(scale: 0.7).combined(with: .opacity))
-            }
-        }
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.16)) {
-                hoveringHeader = hovering
-            }
         }
         .onAppear {
             editorFocused = true
@@ -516,7 +528,7 @@ struct GuardianCardView: View {
                 Image(systemName: "shield.lefthalf.filled")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.orange)
-                Text("Safety Check Required")
+                Text("Task stopped for safety")
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Text(assessment.source == .semanticLLM ? "AI Guardian" : "Rule Guard")
@@ -546,7 +558,7 @@ struct GuardianCardView: View {
 
             HStack {
                 Spacer()
-                Button("Block", role: .destructive, action: onDeny)
+                Button("Stop Task", role: .destructive, action: onDeny)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 Button("Allow Once", action: onApprove)
@@ -596,6 +608,8 @@ struct ClickPausePillView: View {
 struct GlassNoticePillView: View {
     let message: String
     let isError: Bool
+    var action: GlassNoticeAction? = nil
+    var onAction: (GlassNoticeAction) -> Void = { _ in }
     let onDismiss: () -> Void
 
     var body: some View {
@@ -607,6 +621,18 @@ struct GlassNoticePillView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
+            if let action {
+                Button {
+                    onAction(action)
+                } label: {
+                    Label(action.title, systemImage: action.symbolName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                .controlSize(.small)
+                .help(action.helpText)
+            }
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -645,6 +671,7 @@ struct AnnotationPillView: View {
 
 struct QueuedTasksPlatter: View {
     let tasks: [SessionTaskRecord]
+    var onPromote: ((SessionTaskRecord) -> Void)? = nil
     let onCancel: (SessionTaskRecord) -> Void
 
     var body: some View {
@@ -665,6 +692,18 @@ struct QueuedTasksPlatter: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
+                    if let onPromote {
+                        Button {
+                            onPromote(task)
+                        } label: {
+                            Image(systemName: "arrow.up.circle")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Run Next")
+                        .accessibilityLabel("Run Next")
+                    }
                     Button {
                         onCancel(task)
                     } label: {
@@ -713,5 +752,157 @@ struct AssistantReplyPlatter: View {
         .frame(width: 430, alignment: .leading)
         .skydiveGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: Color.black.opacity(0.22), radius: 16, y: 6)
+    }
+}
+
+// MARK: - Glass Hover Close (`GlassHoverClose`)
+
+/// Wraps the composer capsule with a hover-revealed glass `×`. The trailing reveal slot is part of
+/// the hovered container itself, so moving the pointer from the capsule onto `×` never crosses a
+/// dead gap; a short 120 ms grace period on exit absorbs pointer jitter. Negative trailing padding
+/// keeps the capsule's layout width (and therefore the panel's magnetic anchoring) unchanged.
+struct GlassHoverClose<Content: View>: View {
+    static var slotWidth: CGFloat { 40 }
+    static var hideDelay: Duration { .milliseconds(120) }
+
+    let onClose: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var revealed = false
+    @State private var hideTask: Task<Void, Never>?
+
+    var body: some View {
+        content()
+            .padding(.trailing, Self.slotWidth)
+            .overlay(alignment: .trailing) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .skydiveGlass(in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Hide Composer")
+                .frame(width: Self.slotWidth - 4)
+                .scaleEffect(revealed ? 1 : 0.7)
+                .opacity(revealed ? 1 : 0)
+                .allowsHitTesting(revealed)
+                .accessibilityHidden(!revealed)
+            }
+            .contentShape(Rectangle())
+            .onHover(perform: setHovering)
+            .padding(.trailing, -Self.slotWidth)
+            .onDisappear { hideTask?.cancel() }
+    }
+
+    private func setHovering(_ hovering: Bool) {
+        hideTask?.cancel()
+        hideTask = nil
+        if hovering {
+            withAnimation(.easeOut(duration: 0.16)) { revealed = true }
+        } else {
+            hideTask = Task { @MainActor in
+                try? await Task.sleep(for: Self.hideDelay)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.16)) { revealed = false }
+            }
+        }
+    }
+}
+
+// MARK: - Bounded Activity Platter Stack (`ActivityPlatterModel`)
+
+/// Platter kinds that can stack beneath the composer, declared in display priority order:
+/// blocking safety prompts first, then live task context, then passive extras.
+enum ActivityPlatterKind: Int, CaseIterable, Comparable, Hashable, Sendable {
+    case guardian
+    case clickReview
+    case taskTitle
+    case assistantReply
+    case queuedTasks
+    case annotations
+
+    static func < (lhs: ActivityPlatterKind, rhs: ActivityPlatterKind) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Caps the HUD at ``maxPrimaryRows`` primary platters plus at most one notice pill, so the
+/// composer never grows into a chaotic 6–7 pill tower. Lower-priority platters are deferred
+/// (not discarded) and reappear as soon as a higher-priority row clears.
+struct ActivityPlatterModel: Equatable, Sendable {
+    static let maxPrimaryRows = 2
+
+    /// Visible primary rows, highest priority first.
+    let primaryRows: [ActivityPlatterKind]
+    /// Whether the single notice pill slot is shown.
+    let showsNotice: Bool
+    /// Platters that wanted a row but were deferred by the cap.
+    let deferred: [ActivityPlatterKind]
+
+    init(candidates: Set<ActivityPlatterKind>, hasNotice: Bool) {
+        let ordered = candidates.sorted()
+        primaryRows = Array(ordered.prefix(Self.maxPrimaryRows))
+        deferred = Array(ordered.dropFirst(Self.maxPrimaryRows))
+        showsNotice = hasNotice
+    }
+
+    var visibleCount: Int { primaryRows.count + (showsNotice ? 1 : 0) }
+}
+
+// MARK: - Typed Notice Actions (`GlassNoticeAction`)
+
+/// One-click remedy inferred from a notice's wording (e.g. a missing permission or API key).
+enum GlassNoticeAction: Equatable, Sendable {
+    /// Request (or open System Settings for) a macOS privacy permission.
+    case permission(SkydivePermissionKind, title: String)
+    /// Open Skydive's Settings window; `section` names the page the notice refers to.
+    case appSettings(section: String)
+
+    var title: String {
+        switch self {
+        case .permission(_, let title): return title
+        case .appSettings: return "Settings"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .permission(let kind, _): return kind.symbolName
+        case .appSettings(let section): return section == "Providers" ? "key.fill" : "gearshape.fill"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .permission(let kind, _): return "Grant \(kind.title) access in System Settings"
+        case .appSettings(let section): return "Open Skydive Settings → \(section)"
+        }
+    }
+
+    /// Infers the most useful action for `message`, or `nil` when the notice is purely informational.
+    static func infer(from message: String, microphoneStatus: AVAuthorizationStatus) -> GlassNoticeAction? {
+        let text = message.lowercased()
+        if text.contains("screen recording") || text.contains("screen & system audio") {
+            return .permission(.screenRecording, title: "Open Settings")
+        }
+        if text.contains("accessibility") {
+            return .permission(.accessibility, title: "Open Settings")
+        }
+        if text.contains("microphone") {
+            return .permission(.microphone, title: microphoneStatus == .notDetermined ? "Allow" : "Open Settings")
+        }
+        if text.contains("api key") {
+            return .appSettings(section: "Providers")
+        }
+        if let range = message.range(of: "Settings → ") {
+            let tail = message[range.upperBound...]
+            let section = tail.prefix { $0 != "," && $0 != "." && $0 != ";" && $0 != "\n" }
+                .trimmingCharacters(in: .whitespaces)
+            if !section.isEmpty { return .appSettings(section: section) }
+        }
+        return nil
     }
 }

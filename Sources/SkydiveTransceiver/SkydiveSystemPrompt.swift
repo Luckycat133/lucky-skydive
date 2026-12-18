@@ -44,6 +44,7 @@ public enum SkydiveSystemPrompt {
 
         if !multiDisplaySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append(multiDisplaySummary)
+            sections.append(multiDisplayGuidance)
         }
 
         if !memorySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -64,6 +65,16 @@ public enum SkydiveSystemPrompt {
 
         return sections.joined(separator: "\n\n")
     }
+
+    /// How multi-display viewing works. Only included when more than one display is connected.
+    static let multiDisplayGuidance = """
+    ## Working Across Multiple Displays
+    - The large screen view follows the display the mouse pointer is on. When the pointer moves to another display, the large view switches to it automatically.
+    - Thumbnails of the other displays appear alongside the large view. The thumbnail with the red outline is the display the mouse is currently on.
+    - Clicking a thumbnail (or calling `switch_display`) shows that display in the large view temporarily. Following the mouse stays on, so the view goes back to the mouse's display the next time the pointer moves to a different display.
+    - Coordinates always refer to the display shown in the large view. Check which display is active before you click, drag, or type.
+    - Screen drawings (annotations and ink) belong to the display they were drawn on. They stay there when you switch displays and are still there when you return. Clear them on that display when you no longer need them.
+    """
 }
 
 public enum SkydiveToolSchemas {

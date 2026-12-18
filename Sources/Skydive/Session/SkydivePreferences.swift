@@ -86,6 +86,12 @@ public final class SkydivePreferences {
         didSet { defaults.set(showsDeveloperSettings, forKey: "skydive.showsDeveloperSettings") }
     }
 
+    /// Dock presence (`.regular` activation policy) showing the live 7-petal Blossom icon.
+    /// Defaults to `true` so the 7-petal Dock icon appears out of the box.
+    public var showInDock: Bool {
+        didSet { defaults.set(showInDock, forKey: "skydive.showInDock") }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -147,6 +153,7 @@ public final class SkydivePreferences {
         self.includeAccessibilityTree = defaults.object(forKey: "skydive.includeAccessibilityTree") as? Bool ?? true
         self.hasCompletedOnboarding = defaults.bool(forKey: "skydive.hasCompletedOnboarding")
         self.showsDeveloperSettings = defaults.object(forKey: "skydive.showsDeveloperSettings") as? Bool ?? true
+        self.showInDock = defaults.object(forKey: "skydive.showInDock") as? Bool ?? true
     }
 
     public var activeProfile: EngineProfile {
@@ -166,6 +173,20 @@ public final class SkydivePreferences {
 
     public func setAPIKey(_ key: String, for profileID: UUID) {
         try? KeychainCredentialStore.saveAPIKey(key, for: profileID)
+    }
+
+    /// Dedicated Keychain credential for the Layer-2 Safety Guardian endpoint.
+    /// Never falls back to the main provider's key, so the action model's credential is not
+    /// silently shared with a (possibly different) Guardian endpoint.
+    public func guardianAPIKey() -> String {
+        KeychainCredentialStore.loadAPIKey(for: GuardianModelConfig.keychainCredentialID) ?? ""
+    }
+
+    public func setGuardianAPIKey(_ key: String) {
+        try? KeychainCredentialStore.saveAPIKey(
+            key.trimmingCharacters(in: .whitespacesAndNewlines),
+            for: GuardianModelConfig.keychainCredentialID
+        )
     }
 
     private func saveCodable<T: Encodable>(_ value: T, key: String) {

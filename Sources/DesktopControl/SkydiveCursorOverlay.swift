@@ -47,9 +47,20 @@ public final class SkydiveCursorOverlay {
             win.contentView = view
             self.panel = win
             self.cursorView = view
+        } else {
+            panel?.setFrame(targetScreen.frame, display: true)
+            cursorView?.frame = CGRect(origin: .zero, size: targetScreen.frame.size)
         }
         panel?.orderFrontRegardless()
         cursorView?.setActive(true)
+    }
+
+    public func attach(to screen: NSScreen) {
+        if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            displayBounds = CGDisplayBounds(num.uint32Value)
+        }
+        panel?.setFrame(screen.frame, display: true)
+        cursorView?.frame = CGRect(origin: .zero, size: screen.frame.size)
     }
 
     public func hide() {

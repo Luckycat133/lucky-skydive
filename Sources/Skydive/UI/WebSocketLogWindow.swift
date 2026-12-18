@@ -1,5 +1,6 @@
 import AppKit
 import SkydiveSupport
+import SkydiveTransceiver
 import SwiftUI
 
 /// Live Session Inspector & AVAS Latency Visualizer mirroring `Skydive.WebSocketLogView`.

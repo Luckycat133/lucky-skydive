@@ -105,6 +105,13 @@ private struct GeneralSettingsTab: View {
     @Bindable var session: DesktopSession
     var onOpenOnboarding: () -> Void
     @Binding var showResetMemoryAlert: Bool
+    @State private var editingGuardianKey: String = ""
+    @State private var guardianKeySavedBadge = false
+
+    private var guardianEndpointIsLocal: Bool {
+        let url = session.preferences.guardianModel.baseURL
+        return url.contains("127.0.0.1") || url.contains("localhost")
+    }
 
     var body: some View {
         Form {
@@ -156,6 +163,33 @@ private struct GeneralSettingsTab: View {
                     TextField("Guardian Model", text: $session.preferences.guardianModel.model)
                         .font(.system(.body, design: .monospaced))
                     Toggle("Include screen frame for visual prompt-injection inspection", isOn: $session.preferences.guardianModel.inspectVisionFrame)
+                    Toggle("Fail closed (require approval if Guardian is unreachable)", isOn: $session.preferences.guardianModel.failClosed)
+
+                    if guardianEndpointIsLocal {
+                        Label("Local Guardian endpoint · No key required", systemImage: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else {
+                        HStack(spacing: 8) {
+                            SecureField("Guardian API Key (Keychain)", text: $editingGuardianKey)
+                                .frame(minWidth: 210)
+                            Button("Save") {
+                                session.preferences.setGuardianAPIKey(editingGuardianKey)
+                                guardianKeySavedBadge = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    guardianKeySavedBadge = false
+                                }
+                            }
+                            if guardianKeySavedBadge {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        .onAppear {
+                            editingGuardianKey = session.preferences.guardianAPIKey()
+                        }
+                    }
                 }
             } header: {
                 Label("Safety Guardian", systemImage: "shield.lefthalf.filled")
@@ -175,7 +209,7 @@ private struct GeneralSettingsTab: View {
                 Label("Setup & Memory", systemImage: "arrow.counterclockwise")
             }
 
-            RuntimeDiagnosticsSection()
+            RuntimeDiagnosticsSection(session: session)
         }
         .formStyle(.grouped)
     }
@@ -235,7 +269,9 @@ struct RuntimeDiagnostics: Equatable {
         if let certificates = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
            let leaf = certificates.first {
             let summary = (SecCertificateCopySubjectSummary(leaf) as String?) ?? "Unknown certificate"
-            if summary == persistentIdentityName { return .persistentLocal(summary) }
+            if summary == persistentIdentityName || summary.contains("Local Signing") {
+                return .persistentLocal(summary)
+            }
             if summary.hasPrefix("Developer ID Application") { return .developerID(summary) }
             return .otherCertificate(summary)
         }
@@ -263,7 +299,10 @@ struct RuntimeDiagnostics: Equatable {
 }
 
 private struct RuntimeDiagnosticsSection: View {
+    @Bindable var session: DesktopSession
     @State private var diagnostics = RuntimeDiagnostics.current()
+    /// `AgentLink` is not observable, so the status is snapshotted on appear / refresh.
+    @State private var helperStatus: String = ""
     @State private var installedAppExists = FileManager.default.fileExists(atPath: RuntimeDiagnostics.installedAppURL.path)
 
     private var bundleIDMatches: Bool {
@@ -296,6 +335,23 @@ private struct RuntimeDiagnosticsSection: View {
 
             LabeledContent("Version", value: diagnostics.version)
 
+            LabeledContent("Helper LaunchAgent") {
+                Text(helperStatus.isEmpty ? session.agentLink.helperRegistrationStatus : helperStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+            }
+
+            Toggle("Show Skydive in Dock (live 7-petal Blossom icon)", isOn: Binding(
+                get: { session.preferences.showInDock },
+                set: { val in
+                    session.preferences.showInDock = val
+                    NSApp.setActivationPolicy(val ? .regular : .accessory)
+                }
+            ))
+
             LabeledContent("Running From") {
                 Text(diagnostics.bundlePath)
                     .font(.caption.monospaced())
@@ -315,6 +371,7 @@ private struct RuntimeDiagnosticsSection: View {
                 Button {
                     diagnostics = RuntimeDiagnostics.current()
                     installedAppExists = FileManager.default.fileExists(atPath: RuntimeDiagnostics.installedAppURL.path)
+                    helperStatus = session.agentLink.helperRegistrationStatus
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -323,6 +380,7 @@ private struct RuntimeDiagnosticsSection: View {
             }
         } header: {
             Label("Diagnostics & Runtime Info", systemImage: "stethoscope")
+                .onAppear { helperStatus = session.agentLink.helperRegistrationStatus }
         } footer: {
             Text(diagnostics.signingIsPersistent
                  ? "Signed with a stable certificate, so macOS privacy permissions persist across rebuilds."

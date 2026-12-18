@@ -173,9 +173,11 @@ enum ComposerPlacementAnchor: String, CaseIterable, Sendable {
 
 // MARK: - Dynamic Liquid-Glass Dock Tile
 
-/// Renders Skydive's dynamic Dock artwork (`NSApp.applicationIconImage`): a 6-petal cobalt
-/// Liquid-Glass Blossom on a deep navy glass squircle, with a glowing cobalt ring while
-/// working and a cyan/cobalt breathing pulse while voice mode is live.
+/// Renders Skydive's dynamic Dock artwork (`NSApp.applicationIconImage`): a 7-petal cobalt
+/// Liquid-Glass Blossom (Skydive's canonical 7-petal silhouette) on a deep navy glass
+/// squircle, with a glowing cobalt ring while working and a cyan/cobalt breathing pulse while
+/// voice mode is live. The 12fps voice pulse only runs while the Dock tile is actually visible
+/// (`.regular` activation policy); in `.accessory` / `.prohibited` mode it is never scheduled.
 @MainActor
 public final class GlassDockTileController {
     public enum State: Hashable, Sendable {
@@ -191,12 +193,28 @@ public final class GlassDockTileController {
     private var staticCache: [State: NSImage] = [:]
     private var pulseTimer: Timer?
     private var pulseStart: CFTimeInterval = 0
+    private var activationPolicyObservation: NSKeyValueObservation?
 
     nonisolated private static let iconSide: CGFloat = 512
     private static let pulsePeriod: Double = 1.5
+    /// Canonical Skydive Blossom petal count (also used by `scripts/generate_app_icon.swift`).
+    static let petalCount = 7
 
     public init() {
         originalIcon = NSApp?.applicationIconImage
+        // Resume / pause the animated tile when the app moves in or out of Dock mode.
+        activationPolicyObservation = NSRunningApplication.current.observe(\.activationPolicy, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.refreshArtwork() }
+        }
+    }
+
+    /// The Dock tile is only on screen for `.regular` apps; animating it otherwise wastes CPU.
+    private var isDockTileVisible: Bool {
+        NSApp.activationPolicy() == .regular
+    }
+
+    private var shouldAnimatePulse: Bool {
+        state == .voice && isDockTileVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     /// Observes `DesktopSession` run/voice state and keeps the Dock tile in sync.
@@ -208,9 +226,14 @@ public final class GlassDockTileController {
     public func apply(_ next: State) {
         guard next != state else { return }
         state = next
-        stopPulse()
+        refreshArtwork()
+    }
 
-        if next == .voice && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    /// Re-evaluates the artwork for the current state and activation policy.
+    private func refreshArtwork() {
+        guard let state else { return }
+        if shouldAnimatePulse {
+            guard pulseTimer == nil else { return }
             pulseStart = CACurrentMediaTime()
             renderPulseFrame()
             let timer = Timer(timeInterval: 1.0 / 12.0, repeats: true) { [weak self] _ in
@@ -219,8 +242,9 @@ public final class GlassDockTileController {
             RunLoop.main.add(timer, forMode: .common)
             pulseTimer = timer
         } else {
-            let image = staticCache[next] ?? Self.renderIcon(state: next, pulse: 0.35)
-            staticCache[next] = image
+            stopPulse()
+            let image = staticCache[state] ?? Self.renderIcon(state: state, pulse: 0.35)
+            staticCache[state] = image
             NSApp.applicationIconImage = image
         }
     }
@@ -258,6 +282,11 @@ public final class GlassDockTileController {
     }
 
     private func renderPulseFrame() {
+        // Belt-and-braces: drop straight to the static frame if Dock mode ended mid-pulse.
+        guard shouldAnimatePulse else {
+            refreshArtwork()
+            return
+        }
         let elapsed = CACurrentMediaTime() - pulseStart
         let phase = CGFloat(elapsed.truncatingRemainder(dividingBy: Self.pulsePeriod) / Self.pulsePeriod)
         NSApp.applicationIconImage = Self.renderIcon(state: .voice, pulse: phase)
@@ -388,13 +417,13 @@ public final class GlassDockTileController {
             }
         }
 
-        // 3. Six-petal Liquid-Glass Blossom.
+        // 3. Seven-petal Liquid-Glass Blossom.
         let petalLength = bodySize * 0.20
-        let petalWidth = bodySize * 0.105
+        let petalWidth = bodySize * 0.095
         let petalOffset = bodySize * 0.115
         let tipTint: CGColor = state == .voice ? color(0.55, 0.90, 1.0, 0.92) : color(0.58, 0.74, 1.0, 0.92)
-        for i in 0..<6 {
-            let angle = CGFloat(i) * .pi / 3 + .pi / 2
+        for i in 0..<petalCount {
+            let angle = CGFloat(i) * 2 * .pi / CGFloat(petalCount) + .pi / 2
             var transform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle)
             let petalRect = CGRect(x: petalOffset - petalLength / 2, y: -petalWidth / 2, width: petalLength, height: petalWidth)
             let petal = CGPath(ellipseIn: petalRect, transform: &transform)

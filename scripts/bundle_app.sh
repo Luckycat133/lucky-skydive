@@ -42,6 +42,12 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" \
 cp "$BIN_DIR/Skydive" "$APP_BUNDLE/Contents/MacOS/Skydive"
 cp "$BIN_DIR/SkydiveHelper" "$HELPER_BUNDLE/Contents/MacOS/SkydiveHelper"
 
+echo "==> Rendering procedural 7-petal Blossom app icon..."
+ICON_WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_WORK_DIR"' EXIT
+swift "$ROOT_DIR/scripts/generate_app_icon.swift" "$ICON_WORK_DIR/SkydiveAppIcon.icns"
+cp "$ICON_WORK_DIR/SkydiveAppIcon.icns" "$APP_BUNDLE/Contents/Resources/SkydiveAppIcon.icns"
+
 # Copy SwiftPM resource bundle if generated
 if [ -d "$BIN_DIR/Skydive_Skydive.bundle" ]; then
     cp -R "$BIN_DIR/Skydive_Skydive.bundle" "$APP_BUNDLE/Contents/Resources/"
@@ -58,6 +64,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <string>Skydive</string>
     <key>CFBundleExecutable</key>
     <string>Skydive</string>
+    <key>CFBundleIconFile</key>
+    <string>SkydiveAppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.skydive.clone</string>
     <key>CFBundleName</key>
@@ -71,7 +79,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
-    <true/>
+    <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

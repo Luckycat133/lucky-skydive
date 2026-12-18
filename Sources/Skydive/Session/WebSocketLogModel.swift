@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SkydiveSupport
+import SkydiveTransceiver
 
 public enum SessionLogChannel: String, Codable, CaseIterable, Sendable {
     case user

@@ -8,7 +8,8 @@ struct SkydiveMainApp {
         let app = NSApplication.shared
         let delegate = SkydiveApplicationDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory)
+        let showInDock = UserDefaults.standard.object(forKey: "skydive.showInDock") as? Bool ?? true
+        app.setActivationPolicy(showInDock ? .regular : .accessory)
         app.run()
     }
 }
