@@ -225,6 +225,16 @@ final class SkydiveCoreTests: XCTestCase {
         let library = try device.makeLibrary(source: source, options: nil)
         XCTAssertNotNil(library.makeFunction(name: "blossomSurfaceVertex"))
         XCTAssertNotNil(library.makeFunction(name: "blossomSurfaceFragment"))
+
+        let parachutePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Skydive/Resources/Shaders/ParachuteCanopy.metal")
+        let pSource = try String(contentsOf: parachutePath, encoding: .utf8)
+        let pLib = try device.makeLibrary(source: pSource, options: nil)
+        XCTAssertNotNil(pLib.makeFunction(name: "parachuteWingVertex"))
+        XCTAssertNotNil(pLib.makeFunction(name: "parachuteWingFragment"))
     }
 
     func testMicrophoneMeterEnvelopeResponse() throws {

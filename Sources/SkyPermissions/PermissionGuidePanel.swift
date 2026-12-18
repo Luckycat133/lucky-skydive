@@ -14,7 +14,7 @@ public struct PermissionGuidePanel: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(visibleKinds) { kind in
                 PermissionRowCard(
                     kind: kind,
@@ -26,7 +26,7 @@ public struct PermissionGuidePanel: View {
         }
         .onAppear {
             manager.refresh()
-            manager.startPolling(interval: .milliseconds(800))
+            manager.startPolling(interval: .milliseconds(750))
         }
         .onDisappear {
             manager.stopPolling()
@@ -40,15 +40,17 @@ private struct PermissionRowCard: View {
     let onRequest: () -> Void
     let onOpenSettings: () -> Void
 
+    private let cobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
+
     var body: some View {
         HStack(spacing: 14) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isGranted ? Color.green.opacity(0.16) : Color.accentColor.opacity(0.14))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill((isGranted ? Color.green : cobalt).opacity(0.20))
                     .frame(width: 40, height: 40)
                 Image(systemName: isGranted ? "checkmark.circle.fill" : kind.symbolName)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(isGranted ? Color.green : Color.accentColor)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(isGranted ? Color.green : Color(red: 0.48, green: 0.76, blue: 1.0))
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -64,22 +66,19 @@ private struct PermissionRowCard: View {
 
             if isGranted {
                 Label("Allowed", systemImage: "checkmark")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.green)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.green.opacity(0.12), in: Capsule())
+                    .background(Color.green.opacity(0.16), in: Capsule())
             } else {
                 HStack(spacing: 6) {
-                    Button("Allow") {
-                        onRequest()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    Button("Allow", action: onRequest)
+                        .buttonStyle(.borderedProminent)
+                        .tint(cobalt)
+                        .controlSize(.small)
 
-                    Button {
-                        onOpenSettings()
-                    } label: {
+                    Button(action: onOpenSettings) {
                         Image(systemName: "gearshape")
                     }
                     .buttonStyle(.bordered)
@@ -88,11 +87,25 @@ private struct PermissionRowCard: View {
                 }
             }
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .permissionCardSurface()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func permissionCardSurface() -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        } else {
+            self
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9)
+                )
+        }
     }
 }

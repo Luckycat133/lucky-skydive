@@ -11,15 +11,17 @@ struct BlossomUniforms {
     var workingLevel: Float
     var orbProgress: Float
     var breathPhase: Float
+    var showsCenterMark: Float
     var accentColor: SIMD4<Float>
 }
 
-/// Native Metal-backed Skydive Blossom Liquid Glass surface mirroring `Skydive.BlossomMetalView`.
+/// Native Metal-backed 7-petal Liquid-Glass Blossom renderer mirroring `Skydive.BlossomMetalView`.
 struct BlossomMetalSurface: NSViewRepresentable {
     var voiceActive: Bool
     var working: Bool
     var speechLevel: Float
     var isOrb: Bool
+    var showsCenterMark: Bool = true
     var accentColor: Color = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
 
     func makeNSView(context: Context) -> BlossomHostView {
@@ -31,6 +33,7 @@ struct BlossomMetalSurface: NSViewRepresentable {
         nsView.targetWorking = working ? 1.0 : 0.0
         nsView.targetSpeech = speechLevel
         nsView.targetOrb = isOrb ? 1.0 : 0.0
+        nsView.showsCenterMark = showsCenterMark ? 1.0 : 0.0
 
         let resolved = NSColor(accentColor).usingColorSpace(.sRGB) ?? NSColor.systemBlue
         nsView.accentRGBA = SIMD4<Float>(
@@ -47,6 +50,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
     var targetWorking: Float = 0
     var targetSpeech: Float = 0
     var targetOrb: Float = 1
+    var showsCenterMark: Float = 1
     var accentRGBA = SIMD4<Float>(53.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0, 1.0)
 
     private var commandQueue: MTLCommandQueue?
@@ -72,7 +76,9 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
 
     private func configureMetal() {
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        wantsLayer = true
         layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
         framebufferOnly = true
         preferredFramesPerSecond = 60
         enableSetNeedsDisplay = false
@@ -127,7 +133,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
         let lerp: Float = 0.14
         smoothedVoice += (targetVoice - smoothedVoice) * lerp
         smoothedWorking += (targetWorking - smoothedWorking) * lerp
-        smoothedSpeech += (targetSpeech - smoothedSpeech) * 0.28
+        smoothedSpeech += (targetSpeech - smoothedSpeech) * 0.26
         smoothedOrb += (targetOrb - smoothedOrb) * 0.16
 
         let elapsed = Float(CACurrentMediaTime() - startTime)
@@ -138,7 +144,8 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
             speechLevel: smoothedSpeech,
             workingLevel: smoothedWorking,
             orbProgress: smoothedOrb,
-            breathPhase: elapsed * 2.1,
+            breathPhase: elapsed * 2.2,
+            showsCenterMark: showsCenterMark,
             accentColor: accentRGBA
         )
 

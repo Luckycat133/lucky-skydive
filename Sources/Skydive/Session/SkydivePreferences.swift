@@ -81,11 +81,28 @@ public final class SkydivePreferences {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
-        let loadedProfiles: [EngineProfile] = Self.loadCodable(from: defaults, key: "skydive.profiles")
+        var loadedProfiles: [EngineProfile] = Self.loadCodable(from: defaults, key: "skydive.profiles")
             ?? EngineProfile.defaultProfiles()
+        var migratedHydrogenID: UUID?
+        if !loadedProfiles.contains(where: { $0.model == "gemini-4-hydrogen" }) {
+            let hydrogen = EngineProfile(
+                name: "Gemini Web API (Hydrogen)",
+                provider: .openAICompatible,
+                baseURL: "http://127.0.0.1:18090/v1",
+                model: "gemini-4-hydrogen"
+            )
+            loadedProfiles.insert(hydrogen, at: 0)
+            migratedHydrogenID = hydrogen.id
+        }
         self.profiles = loadedProfiles
 
-        if let rawID = defaults.string(forKey: "skydive.selectedProfileID"),
+        if let migratedHydrogenID {
+            self.selectedProfileID = migratedHydrogenID
+            if let data = try? JSONEncoder().encode(loadedProfiles) {
+                defaults.set(data, forKey: "skydive.profiles")
+            }
+            defaults.set(migratedHydrogenID.uuidString, forKey: "skydive.selectedProfileID")
+        } else if let rawID = defaults.string(forKey: "skydive.selectedProfileID"),
            let parsed = UUID(uuidString: rawID),
            loadedProfiles.contains(where: { $0.id == parsed }) {
             self.selectedProfileID = parsed

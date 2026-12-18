@@ -4,7 +4,7 @@ import Foundation
 import QuartzCore
 
 /// Full-screen click-through transparent annotation & raster ink overlay mirroring
-/// `DesktopControl.DesktopDrawingOverlay` and `DesktopControl.RasterInkView`.
+/// `DesktopControl.DesktopDrawingOverlay`, `NativePlatterGlass`, and `RasterInkView`.
 @MainActor
 public final class DesktopDrawingOverlay {
     public var onAnnotationsChanged: ((Int) -> Void)?
@@ -94,7 +94,7 @@ public final class DesktopDrawingOverlay {
 private final class DrawingCanvasView: NSView {
     private var drawings: [DesktopDrawing] = []
     private var inkStrokes: [(stroke: InkStrokeCommand, mappedPoints: [CGPoint])] = []
-    private var platterViews: [String: NSVisualEffectView] = [:]
+    private var platterViews: [String: NSView] = [:]
 
     override var isFlipped: Bool { true }
 
@@ -122,7 +122,6 @@ private final class DrawingCanvasView: NSView {
     func addInkStroke(_ stroke: InkStrokeCommand, pictureSize: CGSize, smoothing: Bool) {
         let mapped = stroke.points.map { mapPoint($0, pictureSize: pictureSize) }
         if stroke.tool == .eraser {
-            // Erase strokes that intersect the eraser radius
             let eraserRadius = CGFloat(stroke.size ?? 24)
             inkStrokes.removeAll { entry in
                 entry.mappedPoints.contains { pt in
@@ -167,29 +166,58 @@ private final class DrawingCanvasView: NSView {
             let rect = CGRect(
                 x: min(p1.x, p2.x),
                 y: min(p1.y, p2.y),
-                width: max(20, abs(p2.x - p1.x)),
-                height: max(20, abs(p2.y - p1.y))
+                width: max(24, abs(p2.x - p1.x)),
+                height: max(24, abs(p2.y - p1.y))
             )
-            let radius = CGFloat(drawing.radius ?? 16)
-            let effectView: NSVisualEffectView
+            let radius = CGFloat(drawing.radius ?? 20)
+            let tint = SkydiveColorParser.parse(
+                drawing.fillColor ?? drawing.color,
+                fallback: NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.22)
+            )
+
+            let glassView: NSView
             if let existing = platterViews[drawing.id] {
-                effectView = existing
+                glassView = existing
             } else {
-                effectView = NSVisualEffectView(frame: rect)
-                effectView.material = .hudWindow
-                effectView.blendingMode = .behindWindow
-                effectView.state = .active
-                effectView.wantsLayer = true
-                addSubview(effectView)
-                platterViews[drawing.id] = effectView
+                glassView = makeNativePlatterView(frame: rect, cornerRadius: radius, tint: tint)
+                glassView.alphaValue = 0
+                addSubview(glassView)
+                platterViews[drawing.id] = glassView
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.24
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    glassView.animator().alphaValue = 1
+                }
             }
-            effectView.frame = rect
-            effectView.layer?.cornerRadius = radius
-            effectView.layer?.masksToBounds = true
-            let tint = SkydiveColorParser.parse(drawing.fillColor ?? drawing.color, fallback: NSColor(red: 53/255, green: 102/255, blue: 240/255, alpha: 0.16))
-            effectView.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
-            effectView.layer?.borderWidth = 1.25
-            effectView.layer?.borderColor = tint.withAlphaComponent(0.55).cgColor
+            glassView.frame = rect
+            if #available(macOS 26.0, *), let nativeGlass = glassView as? NSGlassEffectView {
+                nativeGlass.cornerRadius = radius
+                nativeGlass.tintColor = tint.withAlphaComponent(0.20)
+            } else {
+                glassView.layer?.cornerRadius = radius
+                glassView.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
+                glassView.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
+            }
+        }
+    }
+
+    private func makeNativePlatterView(frame: CGRect, cornerRadius: CGFloat, tint: NSColor) -> NSView {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.cornerRadius = cornerRadius
+            glass.tintColor = tint.withAlphaComponent(0.20)
+            return glass
+        } else {
+            let effect = NSVisualEffectView(frame: frame)
+            effect.material = .hudWindow
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = cornerRadius
+            effect.layer?.masksToBounds = true
+            effect.layer?.borderWidth = 1.0
+            effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.30).cgColor
+            return effect
         }
     }
 
@@ -202,7 +230,6 @@ private final class DrawingCanvasView: NSView {
         for drawing in drawings {
             drawPrimitive(drawing, in: ctx)
         }
-
         for entry in inkStrokes {
             drawInk(entry.stroke, points: entry.mappedPoints, in: ctx)
         }
@@ -222,16 +249,17 @@ private final class DrawingCanvasView: NSView {
             let p1 = mapPoint(drawing.points[0], pictureSize: drawing.pictureSize)
             let p2 = mapPoint(drawing.points[1], pictureSize: drawing.pictureSize)
             let rect = CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
-            let radius = CGFloat(drawing.radius ?? 8.0)
+            let radius = CGFloat(drawing.radius ?? 12.0)
             let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
             if drawing.kind == .fill || fillColor != nil {
-                let fc = fillColor ?? strokeColor.withAlphaComponent(0.22)
+                let fc = fillColor ?? strokeColor.withAlphaComponent(0.20)
                 ctx.setFillColor(fc.cgColor)
                 ctx.addPath(path)
                 ctx.fillPath()
             }
             if drawing.kind != .fill || drawing.strokeColor != nil {
+                ctx.setShadow(offset: .zero, blur: 10, color: strokeColor.withAlphaComponent(0.55).cgColor)
                 ctx.setStrokeColor(strokeColor.cgColor)
                 ctx.setLineWidth(lineWidth)
                 ctx.addPath(path)
@@ -249,6 +277,7 @@ private final class DrawingCanvasView: NSView {
                 ctx.setFillColor(fc.cgColor)
                 ctx.fillEllipse(in: rect)
             }
+            ctx.setShadow(offset: .zero, blur: 12, color: strokeColor.withAlphaComponent(0.55).cgColor)
             ctx.setStrokeColor(strokeColor.cgColor)
             ctx.setLineWidth(lineWidth)
             ctx.strokeEllipse(in: rect)
@@ -259,6 +288,7 @@ private final class DrawingCanvasView: NSView {
             let r = CGFloat(drawing.radius ?? 32.0)
             let start = CGFloat((drawing.startAngle ?? 0) * .pi / 180.0)
             let end = start + CGFloat((drawing.sweep ?? 180) * .pi / 180.0)
+            ctx.setShadow(offset: .zero, blur: 10, color: strokeColor.withAlphaComponent(0.5).cgColor)
             ctx.setStrokeColor(strokeColor.cgColor)
             ctx.setLineWidth(lineWidth)
             ctx.setLineCap(.round)
@@ -268,6 +298,7 @@ private final class DrawingCanvasView: NSView {
         case .line, .polyline:
             guard drawing.points.count >= 2 else { return }
             let mapped = drawing.points.map { mapPoint($0, pictureSize: drawing.pictureSize) }
+            ctx.setShadow(offset: .zero, blur: 8, color: strokeColor.withAlphaComponent(0.5).cgColor)
             ctx.setStrokeColor(strokeColor.cgColor)
             ctx.setLineWidth(lineWidth)
             ctx.setLineCap(.round)
@@ -294,34 +325,38 @@ private final class DrawingCanvasView: NSView {
             ]
             let attrStr = NSAttributedString(string: text, attributes: attrs)
             let textSize = attrStr.size()
-            let padding = CGSize(width: 12, height: 6)
+            let padding = CGSize(width: 14, height: 7)
             let pillRect = CGRect(
                 x: origin.x,
                 y: origin.y,
                 width: textSize.width + padding.width * 2,
                 height: textSize.height + padding.height * 2
             )
-            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-            let bgColor = fillColor ?? NSColor.black.withAlphaComponent(0.76)
+            let radius = pillRect.height * 0.5
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+            ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 14, color: NSColor.black.withAlphaComponent(0.32).cgColor)
+            let bgColor = fillColor ?? NSColor(red: 0.08, green: 0.11, blue: 0.22, alpha: 0.82)
             ctx.setFillColor(bgColor.cgColor)
             ctx.addPath(pillPath)
             ctx.fillPath()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
-            ctx.setLineWidth(1)
+
+            ctx.setShadow(offset: .zero, blur: 0, color: nil)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+            ctx.setLineWidth(1.0)
             ctx.addPath(pillPath)
             ctx.strokePath()
 
             attrStr.draw(at: CGPoint(x: pillRect.minX + padding.width, y: pillRect.minY + padding.height))
 
         case .platter:
-            // Rendered via frosted NSVisualEffectView subview above; optionally draw text inside if present.
             if let text = drawing.text, !text.isEmpty, drawing.points.count >= 2 {
                 let p1 = mapPoint(drawing.points[0], pictureSize: drawing.pictureSize)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.systemFont(ofSize: 13.5, weight: .medium),
                     .foregroundColor: NSColor.labelColor
                 ]
-                NSAttributedString(string: text, attributes: attrs).draw(at: CGPoint(x: p1.x + 14, y: p1.y + 12))
+                NSAttributedString(string: text, attributes: attrs).draw(at: CGPoint(x: p1.x + 16, y: p1.y + 14))
             }
         }
     }
@@ -331,7 +366,7 @@ private final class DrawingCanvasView: NSView {
         ctx.saveGState()
         defer { ctx.restoreGState() }
 
-        let color = SkydiveColorParser.parse(stroke.color, fallback: NSColor(red: 53/255, green: 102/255, blue: 240/255, alpha: 0.92))
+        let color = SkydiveColorParser.parse(stroke.color, fallback: NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.94))
         let width = CGFloat(stroke.size ?? 5.0)
 
         if stroke.tool == .text1, let text = stroke.text, !text.isEmpty {
@@ -343,6 +378,7 @@ private final class DrawingCanvasView: NSView {
             return
         }
 
+        ctx.setShadow(offset: .zero, blur: 5, color: color.withAlphaComponent(0.32).cgColor)
         ctx.setStrokeColor(color.cgColor)
         ctx.setLineWidth(width)
         ctx.setLineCap(.round)

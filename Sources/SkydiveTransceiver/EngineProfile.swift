@@ -89,6 +89,12 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
     public static func defaultProfiles() -> [EngineProfile] {
         [
             EngineProfile(
+                name: "Gemini Web API (Hydrogen)",
+                provider: .openAICompatible,
+                baseURL: "http://127.0.0.1:18090/v1",
+                model: "gemini-4-hydrogen"
+            ),
+            EngineProfile(
                 name: "OpenAI Vision (GPT-4o)",
                 provider: .openAICompatible,
                 baseURL: "https://api.openai.com/v1",

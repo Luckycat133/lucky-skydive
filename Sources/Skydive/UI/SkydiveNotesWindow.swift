@@ -1,7 +1,7 @@
 import SkydiveTransceiver
 import SwiftUI
 
-/// Persistent Memory & Task Notes browser/editor mirroring `Skydive.SkydiveNotesView`.
+/// Persistent Memory & Task Notes editor mirroring `Skydive.SkydiveNotesView`.
 struct SkydiveNotesWindowView: View {
     @Bindable var session: DesktopSession
 
@@ -18,8 +18,18 @@ struct SkydiveNotesWindowView: View {
             List(selection: $selectedNoteID) {
                 Section("Shared Memory") {
                     ForEach(session.savedNotes.filter { $0.taskID == 0 }) { note in
-                        Label(note.path, systemImage: note.path == "memory.md" ? "brain" : "slider.horizontal.3")
-                            .tag(note.id)
+                        HStack(spacing: 8) {
+                            Image(systemName: note.path == "memory.md" ? "brain.head.profile" : "slider.horizontal.3")
+                                .foregroundStyle(Color(red: 53/255, green: 102/255, blue: 240/255))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(note.path)
+                                    .font(.system(size: 13, weight: .medium))
+                                Text(note.updatedAt, style: .relative)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .tag(note.id)
                     }
                 }
 
@@ -34,31 +44,42 @@ struct SkydiveNotesWindowView: View {
                 }
 
                 Section("Recent Tasks") {
-                    ForEach(session.recentTasks.prefix(15)) { task in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(task.title)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                            Text("#\(task.id) · \(task.state.rawValue)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    if session.recentTasks.isEmpty {
+                        Text("No tasks yet")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(session.recentTasks.prefix(15)) { task in
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(taskDotColor(task.state))
+                                    .frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(task.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                    Text("#\(task.id) · \(task.state.rawValue)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
+            .navigationSplitViewColumnWidth(min: 210, ideal: 230)
         } detail: {
             if let note = selectedNote {
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.plaintext")
+                            .foregroundStyle(.secondary)
                         Text(note.taskID == 0 ? note.path : "task\(note.taskID)/\(note.path)")
-                            .font(.headline.monospaced())
+                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                         Spacer()
-                        if isDirty {
-                            Text("Unsaved changes")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
+                        Label(isDirty ? "Unsaved" : "Saved", systemImage: isDirty ? "circle.fill" : "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(isDirty ? .orange : .green)
                         Button("Save") {
                             Task {
                                 await session.saveNote(taskID: note.taskID, path: note.path, content: draftContent)
@@ -69,23 +90,42 @@ struct SkydiveNotesWindowView: View {
                         .controlSize(.small)
                         .disabled(!isDirty)
                     }
-                    .padding(12)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                     .background(.bar)
 
                     Divider()
 
                     TextEditor(text: $draftContent)
                         .font(.system(size: 13, design: .monospaced))
-                        .padding(12)
+                        .scrollContentBackground(.hidden)
+                        .padding(14)
                         .onChange(of: draftContent) { _, newValue in
                             isDirty = (newValue != note.content)
                         }
+
+                    Divider()
+
+                    HStack {
+                        let words = draftContent.split { $0.isWhitespace || $0.isNewline }.count
+                        Text("\(words) words · \(draftContent.count) characters")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Text("SQLite · skydive.sqlite3")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.bar)
                 }
             } else {
                 ContentUnavailableView("Select a Note", systemImage: "note.text")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 720, minHeight: 460)
+        .frame(minWidth: 740, minHeight: 480)
         .onAppear {
             Task {
                 await session.reloadTasksAndNotes()
@@ -100,6 +140,15 @@ struct SkydiveNotesWindowView: View {
                 draftContent = note.content
                 isDirty = false
             }
+        }
+    }
+
+    private func taskDotColor(_ state: TaskLifecycleState) -> Color {
+        switch state {
+        case .active: return Color(red: 53/255, green: 102/255, blue: 240/255)
+        case .queued: return .orange
+        case .done: return .green
+        case .paused: return .secondary
         }
     }
 }

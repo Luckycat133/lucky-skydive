@@ -1,26 +1,29 @@
 import SkydiveSupport
 import SwiftUI
 
-/// Live session inspector, event log, and AVAS timing breakdown mirroring `Skydive.WebSocketLogView`.
+/// Live Session Inspector & AVAS Latency Visualizer mirroring `Skydive.WebSocketLogView`.
 struct WebSocketLogWindowView: View {
     @Bindable var session: DesktopSession
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top summary metrics bar
-            HStack(spacing: 16) {
-                MetricBadge(label: "Turns", value: "\(session.statistics.turns)")
-                MetricBadge(label: "Actions", value: "\(session.statistics.completedActions)")
-                MetricBadge(label: "Frames", value: "\(session.statistics.sentFrames)")
-                MetricBadge(label: "Input Tokens", value: "\(session.statistics.inputTokens)")
-                MetricBadge(label: "Output Tokens", value: "\(session.statistics.outputTokens)")
+            // Top pinned metrics & filter toolbar
+            HStack(spacing: 10) {
+                MetricPill(label: "Turns", value: "\(session.statistics.turns)", tint: .blue)
+                MetricPill(label: "Actions", value: "\(session.statistics.completedActions)", tint: .teal)
+                MetricPill(label: "Frames", value: "\(session.statistics.sentFrames)", tint: .indigo)
+                MetricPill(label: "In Tok", value: "\(session.statistics.inputTokens)", tint: .secondary)
+                MetricPill(label: "Out Tok", value: "\(session.statistics.outputTokens)", tint: .secondary)
+
                 Spacer()
+
                 Toggle("Reasoning", isOn: $session.log.showReasoning)
                     .toggleStyle(.checkbox)
                 Toggle("Commands", isOn: $session.log.showCommands)
                     .toggleStyle(.checkbox)
-                Toggle("Timing", isOn: $session.log.showTimings)
+                Toggle("AVAS", isOn: $session.log.showTimings)
                     .toggleStyle(.checkbox)
+
                 Button("Clear") {
                     session.log.clear()
                 }
@@ -36,13 +39,13 @@ struct WebSocketLogWindowView: View {
                 ContentUnavailableView(
                     "No Session Activity Yet",
                     systemImage: "waveform.path.ecg",
-                    description: Text("Submit an instruction or start Voice Mode to inspect live frames, model reasoning, commands, and latency timings.")
+                    description: Text("Submit an instruction or start Voice Mode to inspect live frames, model reasoning, commands, and AVAS latency timings.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     List(session.log.filteredEntries) { entry in
-                        LogEntryRow(entry: entry, showTiming: session.log.showTimings)
+                        TimelineLogRow(entry: entry, showTiming: session.log.showTimings)
                             .id(entry.id)
                     }
                     .listStyle(.inset)
@@ -56,32 +59,37 @@ struct WebSocketLogWindowView: View {
                 }
             }
         }
-        .frame(minWidth: 740, minHeight: 460)
+        .frame(minWidth: 780, minHeight: 480)
     }
 }
 
-private struct MetricBadge: View {
+private struct MetricPill: View {
     let label: String
     let value: String
+    let tint: Color
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 6) {
             Text(label)
-                .font(.caption2)
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(tint == .secondary ? Color.primary : tint)
         }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.06), in: Capsule())
     }
 }
 
-private struct LogEntryRow: View {
+private struct TimelineLogRow: View {
     let entry: SessionLogEntry
     let showTiming: Bool
 
     private var badgeColor: Color {
         switch entry.channel {
-        case .user: return .blue
+        case .user: return Color(red: 53/255, green: 102/255, blue: 240/255)
         case .assistant: return .indigo
         case .thinking: return .purple
         case .command: return .teal
@@ -92,47 +100,91 @@ private struct LogEntryRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(entry.channel.rawValue.uppercased())
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeColor, in: Capsule())
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(badgeColor)
+                .frame(width: 8, height: 8)
+                .padding(.top, 5)
 
-                Text(entry.title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(entry.channel.rawValue.uppercased())
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.14), in: Capsule())
 
-                Spacer()
+                    Text(entry.title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .textSelection(.enabled)
 
-                Text(entry.timestamp, style: .time)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+                    Spacer()
 
-            if !entry.detail.isEmpty {
-                Text(entry.detail)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .padding(.leading, 4)
-            }
-
-            if showTiming, let t = entry.timing {
-                HStack(spacing: 12) {
-                    Text(String(format: "capture→ready: %.0fms", t.captureToReadyMs))
-                    Text(String(format: "ready→start: %.0fms", t.readyToStartMs))
-                    Text(String(format: "exec: %.0fms", t.executionMs))
-                    Text(String(format: "total: %.0fms", t.totalMs))
-                        .bold()
+                    Text(entry.timestamp, style: .time)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .padding(.leading, 4)
+
+                if !entry.detail.isEmpty {
+                    Text(entry.detail)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                if showTiming, let t = entry.timing {
+                    AVASTimingBar(sample: t)
+                }
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct AVASTimingBar: View {
+    let sample: CommandTimingSample
+
+    var body: some View {
+        let total = max(1.0, sample.totalMs)
+        let capFrac = max(0.04, sample.captureToReadyMs / total)
+        let readyFrac = max(0.04, sample.readyToStartMs / total)
+        let execFrac = max(0.04, sample.executionMs / total)
+        let norm = capFrac + readyFrac + execFrac
+
+        VStack(alignment: .leading, spacing: 4) {
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.blue.opacity(0.85))
+                        .frame(width: geo.size.width * (capFrac / norm))
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.purple.opacity(0.85))
+                        .frame(width: geo.size.width * (readyFrac / norm))
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.green.opacity(0.85))
+                        .frame(width: geo.size.width * (execFrac / norm))
+                }
+            }
+            .frame(height: 5)
+
+            HStack(spacing: 12) {
+                Label(String(format: "model %.0fms", sample.captureToReadyMs), systemImage: "circle.fill")
+                    .foregroundStyle(.blue)
+                Label(String(format: "queue %.0fms", sample.readyToStartMs), systemImage: "circle.fill")
+                    .foregroundStyle(.purple)
+                Label(String(format: "exec %.0fms", sample.executionMs), systemImage: "circle.fill")
+                    .foregroundStyle(.green)
+                Spacer()
+                Text(String(format: "total %.0fms", sample.totalMs))
+                    .foregroundStyle(.secondary)
+                    .bold()
+            }
+            .font(.system(size: 10, design: .monospaced))
+        }
+        .padding(.top, 2)
     }
 }

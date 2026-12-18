@@ -121,7 +121,18 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
             self?.onboardingWindow = nil
             self?.launcherController?.show(expand: true)
         }
-        let win = makeUtilityWindow(title: "Welcome to Skydive", rootView: view, size: NSSize(width: 600, height: 540))
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 640, height: 580)),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Welcome to Skydive"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.isReleasedWhenClosed = false
+        win.contentView = NSHostingView(rootView: view)
         win.center()
         onboardingWindow = win
         win.makeKeyAndOrderFront(nil)

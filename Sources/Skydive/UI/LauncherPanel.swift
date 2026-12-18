@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Borderless floating HUD panel mirroring `Skydive.LauncherPanel`.
+/// Borderless top-anchored floating Liquid-Glass HUD panel mirroring `Skydive.LauncherPanel`.
 @MainActor
 public final class LauncherPanelController {
     private let session: DesktopSession
     private var panel: FloatingComposerPanel?
+    private var hostingView: NSHostingView<GlassComposerView>?
     private let onOpenSettings: () -> Void
     private let onOpenInspector: () -> Void
     private let onOpenNotes: () -> Void
@@ -66,13 +67,18 @@ public final class LauncherPanelController {
             onOpenSettings: onOpenSettings,
             onOpenInspector: onOpenInspector,
             onOpenNotes: onOpenNotes,
-            onHidePanel: { [weak self] in self?.hide() }
+            onHidePanel: { [weak self] in self?.hide() },
+            onContentHeightChanged: { [weak self] newHeight in
+                self?.resizeKeepingTopAnchored(contentHeight: newHeight)
+            }
         )
         let hosting = NSHostingView(rootView: contentView)
+        hosting.sizingOptions = [.intrinsicContentSize]
         hosting.translatesAutoresizingMaskIntoConstraints = false
+        self.hostingView = hosting
 
         let win = FloatingComposerPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 120),
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -89,6 +95,17 @@ public final class LauncherPanelController {
         self.panel = win
     }
 
+    private func resizeKeepingTopAnchored(contentHeight: CGFloat) {
+        guard let panel else { return }
+        let targetHeight = max(92, min(580, ceil(contentHeight) + 6))
+        guard abs(panel.frame.height - targetHeight) > 1.0 else { return }
+        let topEdge = panel.frame.maxY
+        var nextFrame = panel.frame
+        nextFrame.size.height = targetHeight
+        nextFrame.origin.y = topEdge - targetHeight
+        panel.setFrame(nextFrame, display: true, animate: false)
+    }
+
     private func positionAtTopCenter() {
         guard let panel else { return }
         let mouseLoc = NSEvent.mouseLocation
@@ -96,8 +113,9 @@ public final class LauncherPanelController {
         guard let screen else { return }
 
         let visible = screen.visibleFrame
-        let width: CGFloat = 600
-        let height: CGFloat = 420
+        let fitting = hostingView?.fittingSize ?? NSSize(width: 540, height: 120)
+        let width = max(520, fitting.width)
+        let height = max(92, min(560, fitting.height))
         let topOffset = CGFloat(session.preferences.composerTopOffset)
         let originX = visible.midX - width / 2
         let originY = visible.maxY - height - topOffset
