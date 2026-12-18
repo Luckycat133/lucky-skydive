@@ -1,0 +1,655 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import CoreGraphics
+import Foundation
+import SkydiveSupport
+
+public struct DesktopInputSettings: Codable, Hashable, Sendable {
+    public var cursorSpeed: CursorSpeed
+    public var pressMilliseconds: Int
+    public var textEventMilliseconds: Int
+    public var keepMouseBelowMenuBar: Bool
+    public var avoidDock: Bool
+    public var symbolicHotKeysEnabled: Bool
+    public var clickReviewMilliseconds: Int
+
+    public init(
+        cursorSpeed: CursorSpeed = .balanced,
+        pressMilliseconds: Int = 45,
+        textEventMilliseconds: Int = 12,
+        keepMouseBelowMenuBar: Bool = false,
+        avoidDock: Bool = false,
+        symbolicHotKeysEnabled: Bool = true,
+        clickReviewMilliseconds: Int = 0
+    ) {
+        self.cursorSpeed = cursorSpeed
+        self.pressMilliseconds = pressMilliseconds
+        self.textEventMilliseconds = textEventMilliseconds
+        self.keepMouseBelowMenuBar = keepMouseBelowMenuBar
+        self.avoidDock = avoidDock
+        self.symbolicHotKeysEnabled = symbolicHotKeysEnabled
+        self.clickReviewMilliseconds = clickReviewMilliseconds
+    }
+}
+
+public struct PendingClickReview: Sendable, Equatable {
+    public let id: UUID
+    public let point: CGPoint
+    public let description: String
+    public let durationMs: Int
+
+    public init(id: UUID = UUID(), point: CGPoint, description: String, durationMs: Int) {
+        self.id = id
+        self.point = point
+        self.description = description
+        self.durationMs = durationMs
+    }
+}
+
+/// Real macOS CGEvent desktop automation executor mirroring `DesktopControl.DesktopInput`.
+public final class DesktopInput: @unchecked Sendable {
+    public var settings: DesktopInputSettings
+    public var displayBounds: CGRect
+    public var pictureSize: CGSize
+
+    /// Hooks into visual overlays & click pacing UI
+    public var onCursorMove: ((CGPoint) -> Void)?
+    public var onCursorClick: ((CGPoint, MouseButtonKind) -> Void)?
+    public var onDrawingCommand: ((DesktopDrawing) -> Void)?
+    public var onInkCommand: ((InkStrokeCommand) -> Void)?
+    public var onClearAnnotations: ((String?) -> Void)?
+    public var onPendingClickReview: ((PendingClickReview?) -> Void)?
+    public var onSyntheticEventMarker: ((Bool) -> Void)?
+
+    private let lock = NSLock()
+    private let eventSource: CGEventSource?
+    private var heldKeyCodes: Set<CGKeyCode> = []
+    private var heldModifiers: CGEventFlags = []
+    private var heldButtons: Set<MouseButtonKind> = []
+    private var currentLocation: CGPoint
+    private var isCancelledFlag = false
+    private var activeReviewContinuation: CheckedContinuation<Bool, Never>?
+
+    /// Private marker stored in `eventSourceUserData` so `PhysicalInputMonitor` distinguishes
+    /// Skydive's synthetic input from real user physical mouse/keyboard input.
+    public static let syntheticEventUserData: Int64 = 0x534B594449564501
+
+    public init(
+        settings: DesktopInputSettings = DesktopInputSettings(),
+        displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID()),
+        pictureSize: CGSize = CGDisplayBounds(CGMainDisplayID()).size
+    ) {
+        self.settings = settings
+        self.displayBounds = displayBounds
+        self.pictureSize = pictureSize
+        self.eventSource = CGEventSource(stateID: .hidSystemState)
+        self.currentLocation = CGEvent(source: nil)?.location ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+    }
+
+    public func updateGeometry(displayBounds: CGRect, pictureSize: CGSize) {
+        lock.lock()
+        self.displayBounds = displayBounds
+        self.pictureSize = pictureSize
+        lock.unlock()
+    }
+
+    public func resetCancellation() {
+        lock.lock()
+        isCancelledFlag = false
+        lock.unlock()
+    }
+
+    public func cancelAndReleaseAll() {
+        lock.lock()
+        isCancelledFlag = true
+        let review = activeReviewContinuation
+        activeReviewContinuation = nil
+        lock.unlock()
+
+        review?.resume(returning: false)
+        onPendingClickReview?(nil)
+        releaseAllHeldInputs()
+    }
+
+    public func continuePendingReview() {
+        lock.lock()
+        let review = activeReviewContinuation
+        activeReviewContinuation = nil
+        lock.unlock()
+        onPendingClickReview?(nil)
+        review?.resume(returning: true)
+    }
+
+    public func execute(_ action: DesktopAction) async throws {
+        if checkCancelled() { throw SkydiveError.cancelled }
+
+        switch action {
+        case .move(let pt, let explicitSpeed):
+            let target = desktopPoint(from: pt)
+            try await movePointer(to: target, explicitSpeed: explicitSpeed)
+
+        case .click(let button, let count, let maybePt):
+            let target: CGPoint
+            if let maybePt {
+                target = desktopPoint(from: maybePt)
+                try await movePointer(to: target, explicitSpeed: nil)
+            } else {
+                target = getCurrentLocation()
+            }
+            if settings.clickReviewMilliseconds > 0 {
+                let approved = await runClickReview(
+                    point: target,
+                    durationMs: settings.clickReviewMilliseconds,
+                    description: "\(button.rawValue.capitalized) click"
+                )
+                guard approved else { throw SkydiveError.cancelled }
+            }
+            try await performClick(at: target, button: button, count: count)
+
+        case .drag(let from, let to, let waypoints, let button, let speed):
+            let startPt = desktopPoint(from: from)
+            let endPt = desktopPoint(from: to)
+            let midPts = waypoints.map { desktopPoint(from: $0) }
+            try await movePointer(to: startPt, explicitSpeed: nil)
+            postMouseButton(button: button, down: true, at: startPt, clickCount: 1)
+            for wp in midPts {
+                try await movePointer(to: wp, explicitSpeed: speed, draggingButton: button)
+            }
+            try await movePointer(to: endPt, explicitSpeed: speed, draggingButton: button)
+            postMouseButton(button: button, down: false, at: endPt, clickCount: 1)
+
+        case .scroll(let dy, let dx, let at):
+            if let at {
+                try await movePointer(to: desktopPoint(from: at), explicitSpeed: nil)
+            }
+            postScroll(deltaY: dy, deltaX: dx)
+
+        case .press(let key):
+            try await tapKey(named: key)
+
+        case .holdKey(let key):
+            try holdKey(named: key)
+
+        case .holdMouse(let button):
+            let loc = getCurrentLocation()
+            postMouseButton(button: button, down: true, at: loc, clickCount: 1)
+
+        case .hotkey(let keys):
+            try await performHotkey(keys)
+
+        case .symbolicHotKey(let sym):
+            guard settings.symbolicHotKeysEnabled else {
+                throw SkydiveError.invalidCommand("Symbolic hotkeys are disabled. Enable them in Skydive Settings for the local Mac.")
+            }
+            try await performSymbolicHotKey(sym)
+
+        case .text(let string):
+            try await typeText(string)
+
+        case .sleep(let ms):
+            try await Task.sleep(for: .milliseconds(ms))
+
+        case .confirm(let ms, let pt, let desc):
+            let target = desktopPoint(from: pt)
+            try await movePointer(to: target, explicitSpeed: nil)
+            let approved = await runClickReview(point: target, durationMs: ms, description: desc ?? "Confirm action")
+            guard approved else { throw SkydiveError.cancelled }
+
+        case .cancelConfirmation:
+            let review = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                let r = activeReviewContinuation
+                activeReviewContinuation = nil
+                return r
+            }
+            onPendingClickReview?(nil)
+            review?.resume(returning: false)
+
+        case .release:
+            releaseAllHeldInputs()
+
+        case .draw(let drawing):
+            var copy = drawing
+            if copy.pictureSize == nil {
+                copy.pictureSize = lock.withLock { pictureSize }
+            }
+            onDrawingCommand?(copy)
+
+        case .ink(let stroke):
+            onInkCommand?(stroke)
+
+        case .clearAnnotations(let id):
+            onClearAnnotations?(id)
+
+        case .task, .vfs, .stop:
+            break
+        }
+    }
+
+    public func releaseAllHeldInputs() {
+        lock.lock()
+        let keys = Array(heldKeyCodes)
+        let buttons = Array(heldButtons)
+        let loc = currentLocation
+        heldKeyCodes.removeAll()
+        heldModifiers = []
+        heldButtons.removeAll()
+        lock.unlock()
+
+        for btn in buttons {
+            postMouseButton(button: btn, down: false, at: loc, clickCount: 1)
+        }
+        for code in keys {
+            postKeyEvent(keyCode: code, down: false, flags: [])
+        }
+    }
+
+    // MARK: - Coordinate Mapping & Guard Rails
+
+    private func desktopPoint(from picturePoint: CGPoint) -> CGPoint {
+        lock.lock()
+        let bounds = displayBounds
+        let pic = pictureSize
+        let keepBelowMenu = settings.keepMouseBelowMenuBar
+        let avoidDock = settings.avoidDock
+        lock.unlock()
+
+        let nx = pic.width > 0 ? (picturePoint.x / pic.width) : 0.5
+        let ny = pic.height > 0 ? (picturePoint.y / pic.height) : 0.5
+        var x = bounds.minX + max(0, min(1, nx)) * bounds.width
+        var y = bounds.minY + max(0, min(1, ny)) * bounds.height
+
+        if keepBelowMenu {
+            y = max(bounds.minY + 26, y)
+        }
+        if avoidDock {
+            y = min(bounds.maxY - 10, y)
+        }
+        x = max(bounds.minX, min(bounds.maxX - 1, x))
+        return CGPoint(x: x, y: y)
+    }
+
+    private func getCurrentLocation() -> CGPoint {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentLocation
+    }
+
+    private func checkCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCancelledFlag
+    }
+
+    // MARK: - Smooth Pointer Motion (Logarithmic calibration at 600pt)
+
+    private func movePointer(to target: CGPoint, explicitSpeed: Double?, draggingButton: MouseButtonKind? = nil) async throws {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("macOS is blocking keyboard and mouse events. Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+
+        let start = CGEvent(source: nil)?.location ?? getCurrentLocation()
+        let dx = target.x - start.x
+        let dy = target.y - start.y
+        let distance = hypot(dx, dy)
+
+        if distance < 1.5 {
+            postMouseMove(to: target, draggingButton: draggingButton)
+            return
+        }
+
+        let durationSeconds: Double
+        if let explicitSpeed, explicitSpeed.isFinite, explicitSpeed >= 1.0 {
+            durationSeconds = min(2.5, distance / explicitSpeed)
+        } else {
+            let presetRate = settings.cursorSpeed.pointsPerSecond
+            if !presetRate.isFinite {
+                durationSeconds = 0
+            } else {
+                // Logarithmic timing calibrated to presetRate at 600 desktop points (matching Skydive)
+                let baseAt600 = 600.0 / presetRate
+                let logFactor = log2(1.0 + distance / 150.0) / log2(1.0 + 600.0 / 150.0)
+                durationSeconds = max(0.035, min(1.2, baseAt600 * logFactor))
+            }
+        }
+
+        if durationSeconds <= 0.015 {
+            postMouseMove(to: target, draggingButton: draggingButton)
+            return
+        }
+
+        let steps = max(4, min(60, Int((durationSeconds * 60.0).rounded())))
+        let stepNs = UInt64((durationSeconds / Double(steps)) * 1_000_000_000.0)
+
+        for i in 1...steps {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            let t = Double(i) / Double(steps)
+            // Smooth ease-in-out cubic curve
+            let eased = t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
+            let pt = CGPoint(x: start.x + dx * eased, y: start.y + dy * eased)
+            postMouseMove(to: pt, draggingButton: draggingButton)
+            try await Task.sleep(nanoseconds: stepNs)
+        }
+    }
+
+    private func postMouseMove(to point: CGPoint, draggingButton: MouseButtonKind?) {
+        let type: CGEventType
+        let cgButton: CGMouseButton
+        switch draggingButton {
+        case .left:
+            type = .leftMouseDragged; cgButton = .left
+        case .right:
+            type = .rightMouseDragged; cgButton = .right
+        case .middle:
+            type = .otherMouseDragged; cgButton = .center
+        case nil:
+            type = .mouseMoved; cgButton = .left
+        }
+
+        lock.lock()
+        currentLocation = point
+        let flags = heldModifiers
+        lock.unlock()
+
+        onCursorMove?(point)
+        if let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: cgButton) {
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            event.post(tap: .cghidEventTap)
+            onSyntheticEventMarker?(false)
+        }
+    }
+
+    private func performClick(at point: CGPoint, button: MouseButtonKind, count: ClickCountKind) async throws {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        onCursorClick?(point, button)
+        let totalClicks = Int(count.numericCount)
+        for clickIndex in 1...totalClicks {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            postMouseButton(button: button, down: true, at: point, clickCount: Int64(clickIndex))
+            try await Task.sleep(for: .milliseconds(max(18, settings.pressMilliseconds)))
+            postMouseButton(button: button, down: false, at: point, clickCount: Int64(clickIndex))
+            if clickIndex < totalClicks {
+                try await Task.sleep(for: .milliseconds(55))
+            }
+        }
+    }
+
+    private func postMouseButton(button: MouseButtonKind, down: Bool, at point: CGPoint, clickCount: Int64) {
+        let (type, cgButton): (CGEventType, CGMouseButton) = {
+            switch (button, down) {
+            case (.left, true): return (.leftMouseDown, .left)
+            case (.left, false): return (.leftMouseUp, .left)
+            case (.right, true): return (.rightMouseDown, .right)
+            case (.right, false): return (.rightMouseUp, .right)
+            case (.middle, true): return (.otherMouseDown, .center)
+            case (.middle, false): return (.otherMouseUp, .center)
+            }
+        }()
+
+        lock.lock()
+        currentLocation = point
+        if down { heldButtons.insert(button) } else { heldButtons.remove(button) }
+        let flags = heldModifiers
+        lock.unlock()
+
+        if let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: cgButton) {
+            event.setIntegerValueField(.mouseEventClickState, value: clickCount)
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            event.post(tap: .cghidEventTap)
+            onSyntheticEventMarker?(false)
+        }
+    }
+
+    private func postScroll(deltaY: Int32, deltaX: Int32) {
+        if let event = CGEvent(
+            scrollWheelEvent2Source: eventSource,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: deltaY,
+            wheel2: deltaX,
+            wheel3: 0
+        ) {
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            event.post(tap: .cghidEventTap)
+            onSyntheticEventMarker?(false)
+        }
+    }
+
+    // MARK: - Keyboard & Text Synthesis
+
+    private func tapKey(named name: String) async throws {
+        guard let code = DesktopKeyMap.keyCode(for: name) else {
+            throw SkydiveError.invalidCommand("Unsupported key name: \(name)")
+        }
+        let flags = lock.withLock { heldModifiers }
+        postKeyEvent(keyCode: code, down: true, flags: flags)
+        try await Task.sleep(for: .milliseconds(max(16, settings.pressMilliseconds)))
+        postKeyEvent(keyCode: code, down: false, flags: flags)
+    }
+
+    private func holdKey(named name: String) throws {
+        if let modFlag = DesktopKeyMap.modifierFlag(for: name) {
+            lock.lock()
+            heldModifiers.insert(modFlag)
+            lock.unlock()
+        }
+        guard let code = DesktopKeyMap.keyCode(for: name) else {
+            throw SkydiveError.invalidCommand("Unsupported key name: \(name)")
+        }
+        lock.lock()
+        heldKeyCodes.insert(code)
+        let flags = heldModifiers
+        lock.unlock()
+        postKeyEvent(keyCode: code, down: true, flags: flags)
+    }
+
+    private func performHotkey(_ keys: [String]) async throws {
+        var flags: CGEventFlags = []
+        var primaryCode: CGKeyCode?
+        for key in keys {
+            if let mod = DesktopKeyMap.modifierFlag(for: key) {
+                flags.insert(mod)
+            } else if let code = DesktopKeyMap.keyCode(for: key) {
+                primaryCode = code
+            }
+        }
+        guard let code = primaryCode else {
+            throw SkydiveError.invalidCommand("Unsupported hotkey: \(keys.joined(separator: "+"))")
+        }
+        postKeyEvent(keyCode: code, down: true, flags: flags)
+        try await Task.sleep(for: .milliseconds(max(24, settings.pressMilliseconds)))
+        postKeyEvent(keyCode: code, down: false, flags: flags)
+    }
+
+    private func performSymbolicHotKey(_ sym: SymbolicHotKey) async throws {
+        switch sym {
+        case .spotlight: try await performHotkey(["cmd", "space"])
+        case .missionControl: try await performHotkey(["ctrl", "up"])
+        case .applicationWindows: try await performHotkey(["ctrl", "down"])
+        case .showDesktop: try await performHotkey(["f11"])
+        case .screenshot: try await performHotkey(["cmd", "shift", "3"])
+        case .screenshotToClipboard: try await performHotkey(["cmd", "ctrl", "shift", "3"])
+        case .screenshotRegion: try await performHotkey(["cmd", "shift", "4"])
+        case .screenshotRegionToClipboard: try await performHotkey(["cmd", "ctrl", "shift", "4"])
+        case .focusMenuBar: try await performHotkey(["ctrl", "f2"])
+        case .focusDock: try await performHotkey(["ctrl", "f3"])
+        case .focusNextWindow: try await performHotkey(["cmd", "`"])
+        case .focusFloatingWindow: try await performHotkey(["ctrl", "f6"])
+        case .focusApplicationWindow: try await performHotkey(["ctrl", "f4"])
+        case .toggleDockAutohide: try await performHotkey(["cmd", "opt", "d"])
+        case .characterViewer: try await performHotkey(["ctrl", "cmd", "space"])
+        }
+    }
+
+    private func typeText(_ text: String) async throws {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        for scalar in text {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            if scalar == "\n" {
+                try await tapKey(named: "return")
+                continue
+            }
+            if scalar == "\t" {
+                try await tapKey(named: "tab")
+                continue
+            }
+            var utf16 = Array(String(scalar).utf16)
+            if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                onSyntheticEventMarker?(true)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+                onSyntheticEventMarker?(false)
+            }
+            if settings.textEventMilliseconds > 0 {
+                try await Task.sleep(for: .milliseconds(settings.textEventMilliseconds))
+            }
+        }
+    }
+
+    private func postKeyEvent(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {
+        if let event = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) {
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            event.post(tap: .cghidEventTap)
+            onSyntheticEventMarker?(false)
+        }
+    }
+
+    // MARK: - Click Pacing Pre-Click Review
+
+    private func runClickReview(point: CGPoint, durationMs: Int, description: String) async -> Bool {
+        let review = PendingClickReview(point: point, description: description, durationMs: durationMs)
+        onPendingClickReview?(review)
+
+        return await withCheckedContinuation { continuation in
+            lock.lock()
+            activeReviewContinuation = continuation
+            lock.unlock()
+
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(durationMs))
+                guard let self else { return }
+                let pending = self.lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                    let p = self.activeReviewContinuation
+                    self.activeReviewContinuation = nil
+                    return p
+                }
+                if let pending {
+                    self.onPendingClickReview?(nil)
+                    pending.resume(returning: true)
+                }
+            }
+        }
+    }
+}
+
+public enum DesktopKeyMap {
+    public static func modifierFlag(for name: String) -> CGEventFlags? {
+        switch name.lowercased() {
+        case "cmd", "command", "meta", "super", "⌘": return .maskCommand
+        case "shift", "⇧": return .maskShift
+        case "opt", "option", "alt", "⌥": return .maskAlternate
+        case "ctrl", "control", "⌃": return .maskControl
+        case "fn": return .maskSecondaryFn
+        default: return nil
+        }
+    }
+
+    public static func keyCode(for name: String) -> CGKeyCode? {
+        switch name.lowercased() {
+        case "a": return CGKeyCode(kVK_ANSI_A)
+        case "b": return CGKeyCode(kVK_ANSI_B)
+        case "c": return CGKeyCode(kVK_ANSI_C)
+        case "d": return CGKeyCode(kVK_ANSI_D)
+        case "e": return CGKeyCode(kVK_ANSI_E)
+        case "f": return CGKeyCode(kVK_ANSI_F)
+        case "g": return CGKeyCode(kVK_ANSI_G)
+        case "h": return CGKeyCode(kVK_ANSI_H)
+        case "i": return CGKeyCode(kVK_ANSI_I)
+        case "j": return CGKeyCode(kVK_ANSI_J)
+        case "k": return CGKeyCode(kVK_ANSI_K)
+        case "l": return CGKeyCode(kVK_ANSI_L)
+        case "m": return CGKeyCode(kVK_ANSI_M)
+        case "n": return CGKeyCode(kVK_ANSI_N)
+        case "o": return CGKeyCode(kVK_ANSI_O)
+        case "p": return CGKeyCode(kVK_ANSI_P)
+        case "q": return CGKeyCode(kVK_ANSI_Q)
+        case "r": return CGKeyCode(kVK_ANSI_R)
+        case "s": return CGKeyCode(kVK_ANSI_S)
+        case "t": return CGKeyCode(kVK_ANSI_T)
+        case "u": return CGKeyCode(kVK_ANSI_U)
+        case "v": return CGKeyCode(kVK_ANSI_V)
+        case "w": return CGKeyCode(kVK_ANSI_W)
+        case "x": return CGKeyCode(kVK_ANSI_X)
+        case "y": return CGKeyCode(kVK_ANSI_Y)
+        case "z": return CGKeyCode(kVK_ANSI_Z)
+        case "0": return CGKeyCode(kVK_ANSI_0)
+        case "1": return CGKeyCode(kVK_ANSI_1)
+        case "2": return CGKeyCode(kVK_ANSI_2)
+        case "3": return CGKeyCode(kVK_ANSI_3)
+        case "4": return CGKeyCode(kVK_ANSI_4)
+        case "5": return CGKeyCode(kVK_ANSI_5)
+        case "6": return CGKeyCode(kVK_ANSI_6)
+        case "7": return CGKeyCode(kVK_ANSI_7)
+        case "8": return CGKeyCode(kVK_ANSI_8)
+        case "9": return CGKeyCode(kVK_ANSI_9)
+        case "return", "enter": return CGKeyCode(kVK_Return)
+        case "tab": return CGKeyCode(kVK_Tab)
+        case "space", " ": return CGKeyCode(kVK_Space)
+        case "backspace", "delete": return CGKeyCode(kVK_Delete)
+        case "forwarddelete": return CGKeyCode(kVK_ForwardDelete)
+        case "escape", "esc": return CGKeyCode(kVK_Escape)
+        case "up", "uparrow": return CGKeyCode(kVK_UpArrow)
+        case "down", "downarrow": return CGKeyCode(kVK_DownArrow)
+        case "left", "leftarrow": return CGKeyCode(kVK_LeftArrow)
+        case "right", "rightarrow": return CGKeyCode(kVK_RightArrow)
+        case "home": return CGKeyCode(kVK_Home)
+        case "end": return CGKeyCode(kVK_End)
+        case "pageup": return CGKeyCode(kVK_PageUp)
+        case "pagedown": return CGKeyCode(kVK_PageDown)
+        case "f1": return CGKeyCode(kVK_F1)
+        case "f2": return CGKeyCode(kVK_F2)
+        case "f3": return CGKeyCode(kVK_F3)
+        case "f4": return CGKeyCode(kVK_F4)
+        case "f5": return CGKeyCode(kVK_F5)
+        case "f6": return CGKeyCode(kVK_F6)
+        case "f7": return CGKeyCode(kVK_F7)
+        case "f8": return CGKeyCode(kVK_F8)
+        case "f9": return CGKeyCode(kVK_F9)
+        case "f10": return CGKeyCode(kVK_F10)
+        case "f11": return CGKeyCode(kVK_F11)
+        case "f12": return CGKeyCode(kVK_F12)
+        case "-": return CGKeyCode(kVK_ANSI_Minus)
+        case "=": return CGKeyCode(kVK_ANSI_Equal)
+        case "[": return CGKeyCode(kVK_ANSI_LeftBracket)
+        case "]": return CGKeyCode(kVK_ANSI_RightBracket)
+        case ";": return CGKeyCode(kVK_ANSI_Semicolon)
+        case "'": return CGKeyCode(kVK_ANSI_Quote)
+        case ",": return CGKeyCode(kVK_ANSI_Comma)
+        case ".": return CGKeyCode(kVK_ANSI_Period)
+        case "/": return CGKeyCode(kVK_ANSI_Slash)
+        case "\\": return CGKeyCode(kVK_ANSI_Backslash)
+        case "`": return CGKeyCode(kVK_ANSI_Grave)
+        case "cmd", "command": return CGKeyCode(kVK_Command)
+        case "shift": return CGKeyCode(kVK_Shift)
+        case "opt", "option", "alt": return CGKeyCode(kVK_Option)
+        case "ctrl", "control": return CGKeyCode(kVK_Control)
+        default: return nil
+        }
+    }
+}

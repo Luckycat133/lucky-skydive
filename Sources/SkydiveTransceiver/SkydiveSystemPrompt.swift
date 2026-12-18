@@ -1,0 +1,240 @@
+import CoreGraphics
+import DesktopControl
+import Foundation
+import SkydiveSupport
+
+/// Generates Skydive's system prompt and multimodal computer-use tool declarations.
+public enum SkydiveSystemPrompt {
+    public static func build(
+        pictureSize: CGSize,
+        displayBounds: CGRect,
+        cursorSpeed: CursorSpeed,
+        symbolicHotKeysEnabled: Bool,
+        customInstructions: String,
+        memorySummary: String,
+        activeTasksSummary: String
+    ) -> String {
+        var sections: [String] = []
+
+        sections.append("""
+        You are Skydive, a real-time macOS computer-use and interactive screen-guidance assistant.
+        You see the user's live macOS display and can either control the computer directly (mouse, keyboard, hotkeys, scrolling, typing) or guide the user visually using transparent screen overlays, glass callout platters, arrows, circles, labels, and freehand ink.
+        """)
+
+        sections.append("""
+        ## Coordinate System & Screen Geometry
+        - Active display picture dimensions: \(Int(pictureSize.width)) × \(Int(pictureSize.height)) pixels (origin 0,0 at top-left).
+        - Desktop bounds: (\(Int(displayBounds.minX)), \(Int(displayBounds.minY)), \(Int(displayBounds.maxX)), \(Int(displayBounds.maxY))).
+        - Always supply coordinates in picture pixel units (0..\(Int(pictureSize.width)), 0..\(Int(pictureSize.height))).
+        - Current cursor speed preset: \(cursorSpeed.rawValue). Ordinary moves use smooth logarithmic timing calibrated at 600 desktop points.
+        - Symbolic hotkeys enabled: \(symbolicHotKeysEnabled ? "yes" : "no").
+        """)
+
+        sections.append("""
+        ## Operating Principles
+        1. Act decisively and verify after each visual change. Never repeat an action blindly without checking the latest screen frame.
+        2. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
+        3. Pay special attention to selected text or focused controls reported in the accessibility context.
+        4. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
+        5. Keep spoken or written responses concise, natural, and directly actionable. When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
+        6. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
+        """)
+
+        if !memorySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## Persistent Memory & Preferences\n\(memorySummary)")
+        }
+
+        if !activeTasksSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## Active & Queued Tasks\n\(activeTasksSummary)")
+        }
+
+        if !customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## User Custom Instructions\n\(customInstructions)")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+}
+
+public enum SkydiveToolSchemas {
+    /// OpenAI Chat Completions / Realtime tool schema definitions.
+    public static func openAITools(forRealtime: Bool = false) -> [[String: Any]] {
+        let specs: [(name: String, description: String, properties: [String: Any], required: [String])] = [
+            (
+                "move_mouse",
+                "Move the pointer smoothly to picture pixel coordinates (x, y).",
+                [
+                    "x": ["type": "number", "description": "Horizontal coordinate in picture pixels"],
+                    "y": ["type": "number", "description": "Vertical coordinate in picture pixels"],
+                    "speed": ["type": "number", "description": "Optional override speed in desktop points/sec"]
+                ],
+                ["x", "y"]
+            ),
+            (
+                "click_mouse",
+                "Click at picture coordinates (x, y) or at the current cursor location.",
+                [
+                    "x": ["type": "number"],
+                    "y": ["type": "number"],
+                    "button": ["type": "string", "enum": ["left", "right", "middle"]],
+                    "click_type": ["type": "string", "enum": ["single", "double", "triple"]]
+                ],
+                []
+            ),
+            (
+                "drag_mouse",
+                "Drag from (from_x, from_y) to (to_x, to_y).",
+                [
+                    "from_x": ["type": "number"],
+                    "from_y": ["type": "number"],
+                    "to_x": ["type": "number"],
+                    "to_y": ["type": "number"],
+                    "button": ["type": "string", "enum": ["left", "right", "middle"]]
+                ],
+                ["from_x", "from_y", "to_x", "to_y"]
+            ),
+            (
+                "scroll_screen",
+                "Scroll vertically (dy) and/or horizontally (dx) in pixels at optional (x, y).",
+                [
+                    "dy": ["type": "integer", "description": "Negative scrolls down, positive scrolls up"],
+                    "dx": ["type": "integer"],
+                    "x": ["type": "number"],
+                    "y": ["type": "number"]
+                ],
+                ["dy"]
+            ),
+            (
+                "type_text",
+                "Type Unicode text into the currently focused macOS control.",
+                ["text": ["type": "string"]],
+                ["text"]
+            ),
+            (
+                "press_key",
+                "Press a single named key (e.g. return, tab, escape, backspace, up, down, space).",
+                ["key": ["type": "string"]],
+                ["key"]
+            ),
+            (
+                "hotkey",
+                "Press a keyboard shortcut combination such as ['cmd', 'c'] or ['cmd', 'space'].",
+                ["keys": ["type": "array", "items": ["type": "string"]]],
+                ["keys"]
+            ),
+            (
+                "wait",
+                "Pause briefly (in milliseconds) to let the UI settle before observing the next frame.",
+                ["milliseconds": ["type": "integer"]],
+                ["milliseconds"]
+            ),
+            (
+                "annotate_screen",
+                "Draw a visual annotation overlay on the user's screen (box, circle, line, polyline, label, or translucent glass platter) without taking over the mouse.",
+                [
+                    "kind": ["type": "string", "enum": ["box", "rect", "fill", "circle", "line", "polyline", "label", "platter"]],
+                    "id": ["type": "string"],
+                    "x1": ["type": "number"],
+                    "y1": ["type": "number"],
+                    "x2": ["type": "number"],
+                    "y2": ["type": "number"],
+                    "radius": ["type": "number"],
+                    "color": ["type": "string", "description": "Color name or #RRGGBB"],
+                    "fill": ["type": "string"],
+                    "width": ["type": "number"],
+                    "text": ["type": "string"],
+                    "text_style": ["type": "string", "enum": ["title2", "headline", "body", "callout", "caption1"]]
+                ],
+                ["kind"]
+            ),
+            (
+                "ink_stroke",
+                "Draw a freehand ink pen or eraser stroke on the screen overlay.",
+                [
+                    "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "text1"]],
+                    "points": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "properties": ["x": ["type": "number"], "y": ["type": "number"]],
+                            "required": ["x", "y"]
+                        ]
+                    ],
+                    "color": ["type": "string"],
+                    "size": ["type": "number"],
+                    "text": ["type": "string"]
+                ],
+                ["points"]
+            ),
+            (
+                "clear_annotations",
+                "Clear all screen annotations or a specific annotation by ID.",
+                ["id": ["type": "string"]],
+                []
+            ),
+            (
+                "memory_note",
+                "Read, write, append, or list persistent Skydive memory notes (memory.md, preferences.md, task<N>/notes.md).",
+                [
+                    "operation": ["type": "string", "enum": ["read", "write", "append", "list"]],
+                    "path": ["type": "string"],
+                    "content": ["type": "string"]
+                ],
+                ["operation"]
+            ),
+            (
+                "finish_task",
+                "Mark the current user request complete and return a concise summary.",
+                ["summary": ["type": "string"]],
+                ["summary"]
+            )
+        ]
+
+        return specs.map { spec in
+            let params: [String: Any] = [
+                "type": "object",
+                "properties": spec.properties,
+                "required": spec.required
+            ]
+            if forRealtime {
+                return [
+                    "type": "function",
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": params
+                ]
+            } else {
+                return [
+                    "type": "function",
+                    "function": [
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": params
+                    ]
+                ]
+            }
+        }
+    }
+
+    /// Anthropic Claude Messages API tool definitions.
+    public static func anthropicTools() -> [[String: Any]] {
+        openAITools(forRealtime: true).map { tool in
+            [
+                "name": tool["name"] ?? "",
+                "description": tool["description"] ?? "",
+                "input_schema": tool["parameters"] ?? [:]
+            ]
+        }
+    }
+
+    /// Google Gemini Live / GenerateContent function declarations.
+    public static func geminiFunctionDeclarations() -> [[String: Any]] {
+        openAITools(forRealtime: true).map { tool in
+            [
+                "name": tool["name"] ?? "",
+                "description": tool["description"] ?? "",
+                "parameters": tool["parameters"] ?? [:]
+            ]
+        }
+    }
+}
