@@ -13,7 +13,8 @@ public enum SkydiveSystemPrompt {
         customInstructions: String,
         memorySummary: String,
         activeTasksSummary: String,
-        multiDisplaySummary: String = ""
+        multiDisplaySummary: String = "",
+        turnMetadata: PromptMetadata? = nil
     ) -> String {
         var sections: [String] = []
 
@@ -51,6 +52,10 @@ public enum SkydiveSystemPrompt {
 
         if !activeTasksSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("## Active & Queued Tasks\n\(activeTasksSummary)")
+        }
+
+        if let turnMetadata {
+            sections.append(turnMetadata.renderForPrompt())
         }
 
         if !customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

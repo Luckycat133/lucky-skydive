@@ -52,6 +52,7 @@ struct GlassComposerView: View {
     @FocusState private var editorFocused: Bool
     @State private var historyIndex: Int?
     @State private var hoveringHeader = false
+    @State private var submitPulse = 0
 
     private let skydiveCobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
 
@@ -73,6 +74,18 @@ struct GlassComposerView: View {
         return session.statusHeadline
     }
 
+    /// Active task titles get the metallic `TitleShimmer` sheen while the agent works.
+    private var isWorkingOnTask: Bool {
+        session.runState == .working || session.runState == .connecting
+    }
+
+    /// Submits the draft with a tactile press → recoil pulse on the capsule.
+    private func submitWithPulse() {
+        guard hasDraftText else { return }
+        submitPulse &+= 1
+        session.submitPrompt()
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             composerHeader
@@ -80,7 +93,7 @@ struct GlassComposerView: View {
 
             // Floating Activity Platters beneath header
             if session.glassForm == .expanded && isWorkingOrVoice && !session.statusHeadline.isEmpty {
-                FloatingTaskTitlePill(title: session.statusHeadline)
+                FloatingTaskTitlePill(title: session.statusHeadline, shimmering: isWorkingOnTask)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -215,6 +228,7 @@ struct GlassComposerView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: true, vertical: false)
+                    .titleShimmer(active: session.runState == .working && !session.isTranscribingLocalVoice)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         session.glassForm = .expanded
@@ -270,7 +284,7 @@ struct GlassComposerView: View {
                     .lineLimit(1...4)
                     .focused($editorFocused)
                     .onSubmit {
-                        session.submitPrompt()
+                        submitWithPulse()
                     }
                     .onKeyPress(.upArrow) {
                         guard session.draftText.isEmpty || historyIndex != nil, !session.promptHistory.isEmpty else {
@@ -320,7 +334,7 @@ struct GlassComposerView: View {
                     .transition(.scale.combined(with: .opacity))
                 } else if hasDraftText {
                     Button {
-                        session.submitPrompt()
+                        submitWithPulse()
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 24))
@@ -351,6 +365,7 @@ struct GlassComposerView: View {
                 radius: editorFocused ? 22 : 18,
                 y: 8
             )
+            .submitRecoil(trigger: submitPulse)
 
             // Hover-revealed floating glass close button beside capsule (`GlassHoverClose`)
             if hoveringHeader {
@@ -454,6 +469,7 @@ struct SkydiveWhiteStopButton: View {
 
 private struct FloatingTaskTitlePill: View {
     let title: String
+    var shimmering: Bool = false
 
     var body: some View {
         Text(title)
@@ -461,6 +477,7 @@ private struct FloatingTaskTitlePill: View {
             .foregroundStyle(.primary.opacity(0.92))
             .lineLimit(1)
             .truncationMode(.tail)
+            .titleShimmer(active: shimmering)
             .padding(.horizontal, 16)
             .padding(.vertical, 7)
             .frame(maxWidth: 320)

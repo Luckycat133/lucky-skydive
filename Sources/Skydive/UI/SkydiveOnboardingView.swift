@@ -152,7 +152,17 @@ struct SkydiveOnboardingView: View {
         case permissions
         case shortcut
         case provider
+        case practice
         case ready
+
+        /// Window content size per step; the keyboard and Practice Lab need more room than the text steps.
+        var contentSize: CGSize {
+            switch self {
+            case .shortcut: return CGSize(width: 640, height: 680)
+            case .practice: return CGSize(width: 880, height: 760)
+            default: return CGSize(width: 640, height: 580)
+            }
+        }
     }
 
     @Bindable var session: DesktopSession
@@ -161,6 +171,7 @@ struct SkydiveOnboardingView: View {
     @State private var step: Step = .welcome
     @State private var apiKeyInput: String = ""
     @State private var receiptFold: Double = 0.18
+    @State private var hostWindow: NSWindow?
 
     var body: some View {
         ZStack {
@@ -169,8 +180,10 @@ struct SkydiveOnboardingView: View {
             VStack(spacing: 18) {
                 Spacer(minLength: 16)
 
-                // Hero emblem: 3D Parachute + Liquid-Glass Blossom
-                heroEmblem
+                // Hero emblem: 3D Parachute + Liquid-Glass Blossom (hidden on the roomy Practice Lab step)
+                if step != .practice {
+                    heroEmblem
+                }
 
                 VStack(spacing: 6) {
                     Text(stepTitle)
@@ -187,22 +200,42 @@ struct SkydiveOnboardingView: View {
 
                 // Stage Card
                 stageBody
-                    .frame(maxWidth: 540)
+                    .frame(maxWidth: step == .practice ? 816 : 540)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
 
                 Spacer(minLength: 6)
 
                 // Footer Controls
                 footerBar
-                    .frame(maxWidth: 540)
+                    .frame(maxWidth: step == .practice ? 816 : 540)
                     .padding(.bottom, 6)
             }
             .padding(.horizontal, 32)
             .padding(.vertical, 22)
         }
-        .frame(width: 640, height: 580)
+        .frame(width: step.contentSize.width, height: step.contentSize.height)
+        .background(OnboardingWindowAccessor(window: $hostWindow))
         .preferredColorScheme(.dark)
         .animation(.spring(response: 0.38, dampingFraction: 0.85), value: step)
+        .onChange(of: step) { _, newStep in resizeHostWindow(to: newStep.contentSize) }
+        .onChange(of: hostWindow) { _, _ in resizeHostWindow(to: step.contentSize) }
+    }
+
+    /// Grows/shrinks the hosting window around its current center so nothing clips, kept on-screen.
+    private func resizeHostWindow(to size: CGSize) {
+        DispatchQueue.main.async {
+            guard let window = hostWindow else { return }
+            let current = window.frame
+            var target = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+            target.origin.x = current.midX - target.width / 2
+            target.origin.y = current.midY - target.height / 2
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                target.origin.x = min(max(target.origin.x, visible.minX), visible.maxX - target.width)
+                target.origin.y = min(max(target.origin.y, visible.minY), visible.maxY - target.height)
+            }
+            guard target.size != current.size || target.origin != current.origin else { return }
+            window.setFrame(target, display: true, animate: true)
+        }
     }
 
     @ViewBuilder
@@ -272,32 +305,16 @@ struct SkydiveOnboardingView: View {
             PermissionGuidePanel(manager: session.permissions, includeMicrophone: true)
 
         case .shortcut:
-            VStack(spacing: 16) {
-                HStack(spacing: 12) {
-                    KeycapView(label: "⌥", sublabel: "option", highlighted: true, width: 74)
-                    Text("+")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.75))
-                    KeycapView(label: "space", sublabel: nil, highlighted: true, width: 170)
-                }
-                Text("Summon or dismiss Skydive from any Space with \(session.preferences.launcherShortcut.displayString).")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
+            VStack(spacing: 14) {
+                OnboardingKeyboardView(
+                    launcherShortcut: session.preferences.launcherShortcut,
+                    composerVisible: session.isComposerVisible
+                )
+                Text("Press \(session.preferences.launcherShortcut.displayString) to summon or dismiss Skydive from any Space. Tap Escape twice to halt all actions and release held keys or mouse buttons.")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-
-                Divider().overlay(Color.white.opacity(0.18))
-
-                HStack(spacing: 10) {
-                    KeycapView(label: "esc", sublabel: nil, highlighted: false, width: 56)
-                    Text("× 2")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.85))
-                    Text("Immediately halts all actions and releases held keys or mouse buttons.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
             .padding(20)
             .onboardingGlassCard()
@@ -340,6 +357,11 @@ struct SkydiveOnboardingView: View {
             .onAppear {
                 apiKeyInput = session.preferences.apiKey(for: session.preferences.selectedProfileID)
             }
+
+        case .practice:
+            OnboardingPracticeLab()
+                .padding(16)
+                .onboardingGlassCard()
 
         case .ready:
             VStack(spacing: 10) {
@@ -428,6 +450,7 @@ struct SkydiveOnboardingView: View {
         case .permissions: return "Enable macOS Permissions"
         case .shortcut: return "Always One Shortcut Away"
         case .provider: return "Choose Your Model"
+        case .practice: return "Practice Lab"
         case .ready: return "Ready to Skydive"
         }
     }
@@ -438,6 +461,7 @@ struct SkydiveOnboardingView: View {
         case .permissions: return "Allow Screen Recording, Accessibility, and Microphone so Skydive can see, guide, and act safely."
         case .shortcut: return "Summon Skydive instantly or stop everything with a quick double Escape."
         case .provider: return "Powered by your own local Gemini Web API (Hydrogen) or any multimodal provider."
+        case .practice: return "Five safe mini-apps to try by hand — or ask Skydive to drive them for you."
         case .ready: return "Your floating Liquid Glass composer is ready across every Space."
         }
     }
@@ -469,38 +493,6 @@ private struct OnboardingFeatureRow: View {
     }
 }
 
-private struct KeycapView: View {
-    let label: String
-    let sublabel: String?
-    let highlighted: Bool
-    let width: CGFloat
-
-    var body: some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
-            if let sublabel {
-                Text(sublabel)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .opacity(0.75)
-            }
-        }
-        .foregroundStyle(highlighted ? Color.white : Color.white.opacity(0.88))
-        .frame(width: width, height: 48)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(highlighted
-                      ? Color(red: 53/255, green: 102/255, blue: 240/255).opacity(0.65)
-                      : Color.white.opacity(0.14))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.white.opacity(highlighted ? 0.55 : 0.28), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.24), radius: 8, y: 4)
-    }
-}
-
 private struct OnboardingPrimaryButton: View {
     let title: String
     let action: () -> Void
@@ -514,6 +506,55 @@ private struct OnboardingPrimaryButton: View {
             Button(title, action: action)
                 .buttonStyle(.borderedProminent)
         }
+    }
+}
+
+// MARK: - Window Accessor
+
+/// Captures the hosting `NSWindow` so the onboarding flow can resize it per step.
+private struct OnboardingWindowAccessor: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { window = view.window }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if window !== nsView.window {
+            DispatchQueue.main.async { window = nsView.window }
+        }
+    }
+}
+
+// MARK: - Standalone Practice Lab Window
+
+/// Standalone Practice Lab host so the menu bar can open the lab outside onboarding.
+struct PracticeLabWindowView: View {
+    var body: some View {
+        ZStack {
+            OnboardingSkyBackground(stepIndex: SkydiveOnboardingView.Step.practice.rawValue)
+
+            VStack(spacing: 14) {
+                VStack(spacing: 4) {
+                    Text("Practice Lab")
+                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("Five safe mini-apps to try by hand — or ask Skydive to drive them for you.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.82))
+                }
+
+                OnboardingPracticeLab()
+                    .padding(16)
+                    .onboardingGlassCard()
+            }
+            .padding(.horizontal, 32)
+            .padding(.vertical, 26)
+        }
+        .frame(minWidth: 880, idealWidth: 880, minHeight: 620, idealHeight: 620)
+        .preferredColorScheme(.dark)
     }
 }
 

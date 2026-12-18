@@ -11,6 +11,7 @@ public final class ComposerMenuBarController: NSObject {
     private let onOpenInspector: () -> Void
     private let onOpenNotes: () -> Void
     private let onOpenOnboarding: () -> Void
+    private let onOpenPracticeLab: () -> Void
 
     public init(
         session: DesktopSession,
@@ -18,7 +19,8 @@ public final class ComposerMenuBarController: NSObject {
         onOpenSettings: @escaping () -> Void,
         onOpenInspector: @escaping () -> Void,
         onOpenNotes: @escaping () -> Void,
-        onOpenOnboarding: @escaping () -> Void
+        onOpenOnboarding: @escaping () -> Void,
+        onOpenPracticeLab: @escaping () -> Void = {}
     ) {
         self.session = session
         self.onToggleLauncher = onToggleLauncher
@@ -26,6 +28,7 @@ public final class ComposerMenuBarController: NSObject {
         self.onOpenInspector = onOpenInspector
         self.onOpenNotes = onOpenNotes
         self.onOpenOnboarding = onOpenOnboarding
+        self.onOpenPracticeLab = onOpenPracticeLab
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         configureStatusItem()
@@ -88,6 +91,11 @@ public final class ComposerMenuBarController: NSObject {
         notesItem.target = self
         menu.addItem(notesItem)
 
+        let practiceItem = NSMenuItem(title: "Practice Lab (5 Mini-Apps)…", action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
+        practiceItem.keyEquivalentModifierMask = [.command, .option]
+        practiceItem.target = self
+        menu.addItem(practiceItem)
+
         let onboardingItem = NSMenuItem(title: "Setup & Permissions Guide…", action: #selector(handleOpenOnboarding), keyEquivalent: "")
         onboardingItem.target = self
         menu.addItem(onboardingItem)
@@ -111,6 +119,7 @@ public final class ComposerMenuBarController: NSObject {
     @objc private func handleClearAnnotations() { session.clearAnnotations() }
     @objc private func handleOpenInspector() { onOpenInspector() }
     @objc private func handleOpenNotes() { onOpenNotes() }
+    @objc private func handleOpenPracticeLab() { onOpenPracticeLab() }
     @objc private func handleOpenOnboarding() { onOpenOnboarding() }
     @objc private func handleOpenSettings() { onOpenSettings() }
     @objc private func handleQuit() {

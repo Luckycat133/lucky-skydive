@@ -76,6 +76,7 @@ public final class DesktopSession {
     private let localASRClient = LocalQwenASRClient()
     private let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
     private let localSpeaker = LocalVoiceSpeaker()
+    private let metadataBuilder = PromptMetadataBuilder()
 
     private var taskStore: TaskStore?
     private var visionClient: VisionTurnClient?
@@ -393,6 +394,7 @@ public final class DesktopSession {
     public func stopEverything(reason: String = "Stopped by user") {
         sounds.play(.stop)
         localSpeaker.stop()
+        metadataBuilder.reset()
         activeRunTask?.cancel()
         activeRunTask = nil
 
@@ -529,9 +531,13 @@ public final class DesktopSession {
                     customInstructions: profile.customInstructions,
                     memorySummary: memoryText,
                     activeTasksSummary: activeSummary,
-                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? ""
+                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
+                    turnMetadata: buildTurnMetadata(for: frame)
                 )
 
+                metadataBuilder.beginTurn()
+                let turnStartedAt = Date()
+                let promptForRecord = stepPrompt ?? prompt
                 let turn = try await client.sendTurn(
                     systemPrompt: systemPrompt,
                     input: ConversationStepInput(
@@ -545,18 +551,38 @@ public final class DesktopSession {
                 pendingToolFeedback.removeAll()
 
                 let readyTs = SessionTimestamp()
+                let turnLatencyMs = captureTs.elapsedMilliseconds(to: readyTs)
                 statistics.turns += 1
                 statistics.inputTokens += turn.inputTokens
                 statistics.outputTokens += turn.outputTokens
+                metadataBuilder.addTokens(turn.inputTokens + turn.outputTokens)
+                log.recordConnectionLatency(turnLatencyMs, kind: .modelRoundTrip)
 
                 if let reasoning = turn.reasoningText, !reasoning.isEmpty {
                     log.append(channel: .thinking, title: "Model reasoning", detail: reasoning)
                 }
                 if !turn.assistantText.isEmpty {
                     lastAssistantReply = turn.assistantText
-                    log.append(channel: .assistant, title: turn.assistantText)
+                    log.append(
+                        channel: .assistant,
+                        title: turn.assistantText,
+                        thumbnailJPEG: frame.jpegData
+                    )
                     await taskStore?.appendHistory(taskID: taskRec?.id, role: "assistant", channel: "text", text: turn.assistantText)
                 }
+                let plannedSummaries = !turn.toolCalls.isEmpty
+                    ? turn.toolCalls.map(\.action.humanSummary)
+                    : turn.inlineActions.map(\.humanSummary)
+                log.recordContextTurn(
+                    userPrompt: promptForRecord,
+                    assistantReply: turn.assistantText,
+                    thumbnailJPEG: frame.jpegData,
+                    inputTokens: turn.inputTokens,
+                    outputTokens: turn.outputTokens,
+                    toolSummaries: plannedSummaries,
+                    timestamp: turnStartedAt,
+                    completedAt: Date()
+                )
 
                 // Collect actions from tool calls or inline skydive DSL
                 if turn.toolCalls.isEmpty && turn.inlineActions.isEmpty {
@@ -771,12 +797,41 @@ public final class DesktopSession {
             if statistics.recentTimings.count > 100 {
                 statistics.recentTimings.removeFirst()
             }
+            metadataBuilder.recordCommand(action.humanSummary)
             log.append(channel: .command, title: action.humanSummary, timing: sample)
             return ActionOutcome(message: "OK: executed \(action.humanSummary)", didStop: false, stopSummary: nil)
         } catch {
             log.append(channel: .error, title: "Command failed: \(action.humanSummary)", detail: error.localizedDescription)
             return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
         }
+    }
+
+    private func buildTurnMetadata(for frame: CapturedFrame) -> PromptMetadata {
+        let vp = frame.primaryViewportSize
+        let bounds = frame.displayBounds
+        let mousePic: CGPoint?
+        if bounds.width > 0, bounds.height > 0 {
+            let nx = (frame.cursorLocation.x - bounds.minX) / bounds.width
+            let ny = (frame.cursorLocation.y - bounds.minY) / bounds.height
+            mousePic = CGPoint(x: nx * vp.width, y: ny * vp.height)
+        } else {
+            mousePic = nil
+        }
+
+        let flags = NSEvent.modifierFlags
+        var mods: [String] = []
+        if flags.contains(.control) { mods.append("ctrl") }
+        if flags.contains(.option) { mods.append("opt") }
+        if flags.contains(.shift) { mods.append("shift") }
+        if flags.contains(.command) { mods.append("cmd") }
+        if flags.contains(.capsLock) { mods.append("capslock") }
+
+        return metadataBuilder.snapshot(
+            mousePosition: mousePic,
+            heldModifiers: mods,
+            activeAnnotationCount: annotationCount,
+            clickPacingMs: preferences.inputSettings.clickReviewMilliseconds
+        )
     }
 
     private func switchActiveDisplay(identifier: String) -> String {

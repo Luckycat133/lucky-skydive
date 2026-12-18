@@ -49,7 +49,11 @@ public struct PendingClickReview: Sendable, Equatable {
 
 /// Real macOS CGEvent desktop automation executor mirroring `DesktopControl.DesktopInput`.
 public final class DesktopInput: @unchecked Sendable {
-    public var settings: DesktopInputSettings
+    private var _settings: DesktopInputSettings
+    public var settings: DesktopInputSettings {
+        get { lock.withLock { _settings } }
+        set { lock.withLock { _settings = newValue } }
+    }
     public var displayBounds: CGRect
     public var pictureSize: CGSize
 
@@ -70,6 +74,7 @@ public final class DesktopInput: @unchecked Sendable {
     private var currentLocation: CGPoint
     private var isCancelledFlag = false
     private var activeReviewContinuation: CheckedContinuation<Bool, Never>?
+    private let periodGuard = PeriodSubstitutionGuard()
 
     /// Private marker stored in `eventSourceUserData` so `PhysicalInputMonitor` distinguishes
     /// Skydive's synthetic input from real user physical mouse/keyboard input.
@@ -80,7 +85,7 @@ public final class DesktopInput: @unchecked Sendable {
         displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID()),
         pictureSize: CGSize = CGDisplayBounds(CGMainDisplayID()).size
     ) {
-        self.settings = settings
+        self._settings = settings
         self.displayBounds = displayBounds
         self.pictureSize = pictureSize
         self.eventSource = CGEventSource(stateID: .hidSystemState)
@@ -98,6 +103,7 @@ public final class DesktopInput: @unchecked Sendable {
         lock.lock()
         isCancelledFlag = false
         lock.unlock()
+        periodGuard.beginSession()
     }
 
     public func cancelAndReleaseAll() {
@@ -109,6 +115,7 @@ public final class DesktopInput: @unchecked Sendable {
 
         review?.resume(returning: false)
         onPendingClickReview?(nil)
+        periodGuard.endSession()
         releaseAllHeldInputs()
     }
 
@@ -492,32 +499,37 @@ public final class DesktopInput: @unchecked Sendable {
         guard AXIsProcessTrusted() else {
             throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
         }
-        for scalar in text {
+        let steps = periodGuard.plan(for: text)
+        for step in steps {
             if checkCancelled() { throw SkydiveError.cancelled }
-            if scalar == "\n" {
-                try await tapKey(named: "return")
-                continue
-            }
-            if scalar == "\t" {
-                try await tapKey(named: "tab")
-                continue
-            }
-            var utf16 = Array(String(scalar).utf16)
-            if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                onSyntheticEventMarker?(true)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-                onSyntheticEventMarker?(false)
-            }
-            if settings.textEventMilliseconds > 0 {
-                try await Task.sleep(for: .milliseconds(settings.textEventMilliseconds))
+            switch step {
+            case .key(let name):
+                try await tapKey(named: name)
+            case .pause(let ms):
+                if ms > 0 {
+                    try await Task.sleep(for: .milliseconds(ms))
+                }
+            case .text(let chunk):
+                var utf16 = Array(chunk.utf16)
+                guard !utf16.isEmpty else { continue }
+                if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                    up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                    onSyntheticEventMarker?(true)
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                    onSyntheticEventMarker?(false)
+                }
+                let textDelay = settings.textEventMilliseconds
+                if textDelay > 0 {
+                    try await Task.sleep(for: .milliseconds(textDelay))
+                }
             }
         }
+        periodGuard.noteEmitted()
     }
 
     private func postKeyEvent(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {

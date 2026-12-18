@@ -14,7 +14,7 @@ struct SkydiveMainApp {
 }
 
 @MainActor
-final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
+final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let session = DesktopSession()
     private var launcherController: LauncherPanelController?
     private var menuBarController: ComposerMenuBarController?
@@ -23,6 +23,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
     private var inspectorWindow: NSWindow?
     private var notesWindow: NSWindow?
     private var onboardingWindow: NSWindow?
+    private var practiceLabWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -41,7 +42,8 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
             onOpenNotes: { [weak self] in self?.openNotesWindow() },
-            onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() }
+            onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() },
+            onOpenPracticeLab: { [weak self] in self?.openPracticeLabWindow() }
         )
         self.menuBarController = menuBar
 
@@ -93,7 +95,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let view = WebSocketLogWindowView(session: session)
-        let win = makeUtilityWindow(title: "Skydive Session Inspector", rootView: view, size: NSSize(width: 780, height: 500))
+        let win = makeUtilityWindow(title: "Skydive Session Inspector", rootView: view, size: NSSize(width: 860, height: 540))
         inspectorWindow = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -134,11 +136,50 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
-        win.contentView = NSHostingView(rootView: view)
+        win.delegate = self
+        let hosting = NSHostingView(rootView: view)
+        hosting.sizingOptions = []
+        win.contentView = hosting
         win.center()
         onboardingWindow = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openPracticeLabWindow() {
+        if let win = practiceLabWindow {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 880, height: 640)),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Skydive Practice Lab"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.contentView = NSHostingView(rootView: PracticeLabWindowView())
+        win.center()
+        practiceLabWindow = win
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow else { return }
+        if closing === onboardingWindow {
+            closing.contentView = nil
+            onboardingWindow = nil
+        } else if closing === practiceLabWindow {
+            closing.contentView = nil
+            practiceLabWindow = nil
+        }
     }
 
     // MARK: - Native App & Edit Menu (Cmd+C/V/X/A, Cmd+, Settings)
@@ -151,6 +192,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(withTitle: "Memory & Notes…", action: #selector(menuOpenNotes), keyEquivalent: "m")
         appMenu.addItem(withTitle: "Session Inspector…", action: #selector(menuOpenInspector), keyEquivalent: "i")
+        appMenu.addItem(withTitle: "Practice Lab…", action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
         appMenu.addItem(withTitle: "Setup & Permissions Guide…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -178,6 +220,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuOpenNotes() { openNotesWindow() }
     @objc private func menuOpenInspector() { openInspectorWindow() }
+    @objc private func menuOpenPracticeLab() { openPracticeLabWindow() }
     @objc private func menuOpenOnboarding() { openOnboardingWindow() }
 
     private func makeUtilityWindow<V: View>(title: String, rootView: V, size: NSSize) -> NSWindow {

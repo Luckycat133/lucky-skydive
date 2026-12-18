@@ -385,4 +385,430 @@ final class SkydiveCoreTests: XCTestCase {
         XCTAssertFalse(silent.isSpeaking)
         XCTAssertLessThan(silent.level, 0.05)
     }
+
+    // MARK: - PeriodSubstitutionGuard
+
+    private func makeGuard(
+        strategy: PeriodSubstitutionGuard.Strategy = .coalesce,
+        triggerWindow: TimeInterval = 0.5,
+        enabled: Bool = true,
+        clock: ManualTestClock = ManualTestClock()
+    ) -> PeriodSubstitutionGuard {
+        PeriodSubstitutionGuard(
+            strategy: strategy,
+            triggerWindow: triggerWindow,
+            substitutionEnabled: { enabled },
+            clock: { clock.now }
+        )
+    }
+
+    func testPeriodGuardCoalescesDoubleSpacesAfterWordCharacters() {
+        let guardian = makeGuard()
+
+        XCTAssertEqual(guardian.plan(for: "Hi  there"), [
+            .text("H"), .text("i"), .text("  "),
+            .text("t"), .text("h"), .text("e"), .text("r"), .text("e")
+        ])
+        // Digits are word characters too.
+        XCTAssertEqual(guardian.plan(for: "7  x"), [.text("7"), .text("  "), .text("x")])
+        // A lone space after a word is never altered.
+        XCTAssertEqual(guardian.plan(for: "a b"), [.text("a"), .text(" "), .text("b")])
+        // Spaces after punctuation cannot trigger the substitution, so they stay as single keystrokes.
+        XCTAssertEqual(guardian.plan(for: "a.  b"), [.text("a"), .text("."), .text(" "), .text(" "), .text("b")])
+        // Leading spaces have no preceding word character.
+        XCTAssertEqual(guardian.plan(for: "  z"), [.text(" "), .text(" "), .text("z")])
+
+        // Long runs are split into Unicode events no longer than maxUnicodeEventLength.
+        let longRun = guardian.plan(for: "x" + String(repeating: " ", count: 25))
+        XCTAssertEqual(longRun, [
+            .text("x"),
+            .text(String(repeating: " ", count: PeriodSubstitutionGuard.maxUnicodeEventLength)),
+            .text(String(repeating: " ", count: 25 - PeriodSubstitutionGuard.maxUnicodeEventLength))
+        ])
+
+        // Inside a session, each coalesced run counts as one guarded pair.
+        guardian.beginSession()
+        _ = guardian.plan(for: "one  two  three")
+        XCTAssertEqual(guardian.guardedPairs, 2)
+        guardian.endSession()
+    }
+
+    func testPeriodGuardCrossChunkTrailingSpaceFallsBackToPauseWithinTriggerWindow() {
+        let clock = ManualTestClock()
+        let guardian = makeGuard(triggerWindow: 0.5, clock: clock)
+        guardian.beginSession()
+        XCTAssertTrue(guardian.isSessionActive)
+
+        clock.now = 10.0
+        XCTAssertEqual(guardian.plan(for: "word "), [.text("w"), .text("o"), .text("r"), .text("d"), .text(" ")])
+        XCTAssertEqual(guardian.guardedPairs, 0)
+
+        clock.now = 10.3 // within the 0.5 s trigger window
+        XCTAssertEqual(guardian.plan(for: " next"), [
+            .pause(milliseconds: 500), .text(" "),
+            .text("n"), .text("e"), .text("x"), .text("t")
+        ])
+        XCTAssertEqual(guardian.guardedPairs, 1)
+
+        // Outside a session nothing is carried between chunks.
+        let detached = makeGuard(clock: clock)
+        _ = detached.plan(for: "word ")
+        XCTAssertEqual(detached.plan(for: " next").first, .text(" "))
+        XCTAssertFalse(detached.isSessionActive)
+    }
+
+    func testPeriodGuardIgnoresStaleTrailingSpaceBeyondTriggerWindow() {
+        let clock = ManualTestClock()
+        let guardian = makeGuard(triggerWindow: 0.5, clock: clock)
+        guardian.beginSession()
+
+        clock.now = 1.0
+        _ = guardian.plan(for: "word ")
+        clock.now = 1.8 // 0.8 s later, beyond the 0.5 s window
+        XCTAssertEqual(guardian.plan(for: " next"), [
+            .text(" "), .text("n"), .text("e"), .text("x"), .text("t")
+        ])
+        XCTAssertEqual(guardian.guardedPairs, 0)
+        guardian.endSession()
+    }
+
+    func testPeriodGuardSpacingDelayStrategy() {
+        let clock = ManualTestClock()
+        let guardian = makeGuard(strategy: .spacingDelay(milliseconds: 120), clock: clock)
+        guardian.beginSession()
+
+        XCTAssertEqual(guardian.plan(for: "a   b"), [
+            .text("a"),
+            .text(" "), .pause(milliseconds: 120),
+            .text(" "), .pause(milliseconds: 120),
+            .text(" "),
+            .text("b")
+        ])
+        XCTAssertEqual(guardian.guardedPairs, 2)
+
+        // Cross-chunk fallback pause uses the configured spacing delay rather than the trigger window.
+        _ = guardian.plan(for: "c ")
+        clock.now += 0.1
+        XCTAssertEqual(guardian.plan(for: " d"), [.pause(milliseconds: 120), .text(" "), .text("d")])
+        XCTAssertEqual(guardian.guardedPairs, 3)
+
+        // Negative delays clamp to zero.
+        let clamped = makeGuard(strategy: .spacingDelay(milliseconds: -50))
+        XCTAssertEqual(clamped.plan(for: "e  f"), [.text("e"), .text(" "), .pause(milliseconds: 0), .text(" "), .text("f")])
+        guardian.endSession()
+    }
+
+    func testPeriodGuardNewlinesAndTabsEmitNamedKeys() {
+        let guardian = makeGuard()
+
+        XCTAssertEqual(guardian.plan(for: "a\nb\tc\r\nd\re"), [
+            .text("a"), .key("return"),
+            .text("b"), .key("tab"),
+            .text("c"), .key("return"),
+            .text("d"), .key("return"),
+            .text("e")
+        ])
+
+        // Newlines and tabs flush pending spaces and reset the word context, so following spaces are safe.
+        XCTAssertEqual(guardian.plan(for: "a \n  b\t  c"), [
+            .text("a"), .text(" "), .key("return"),
+            .text(" "), .text(" "), .text("b"), .key("tab"),
+            .text(" "), .text(" "), .text("c")
+        ])
+
+        // A trailing space carried across a newline boundary does not trigger a pause.
+        let clock = ManualTestClock()
+        let session = makeGuard(clock: clock)
+        session.beginSession()
+        _ = session.plan(for: "word\n")
+        XCTAssertEqual(session.plan(for: " x"), [.text(" "), .text("x")])
+        session.endSession()
+    }
+
+    func testPeriodGuardIsNoOpWhenSubstitutionDisabled() throws {
+        let clock = ManualTestClock()
+        let guardian = makeGuard(enabled: false, clock: clock)
+        guardian.beginSession()
+
+        XCTAssertEqual(guardian.plan(for: "Hi  there"), [
+            .text("H"), .text("i"), .text(" "), .text(" "),
+            .text("t"), .text("h"), .text("e"), .text("r"), .text("e")
+        ])
+        _ = guardian.plan(for: "word ")
+        XCTAssertEqual(guardian.plan(for: " next").first, .text(" "))
+        XCTAssertEqual(guardian.plan(for: "a\tb"), [.text("a"), .key("tab"), .text("b")])
+        XCTAssertEqual(guardian.guardedPairs, 0)
+        guardian.endSession()
+
+        // The system probe reads (never writes) the defaults key; a missing key means enabled.
+        let suite = "SkydiveCoreTests.PeriodGuard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(PeriodSubstitutionGuard.systemSubstitutionEnabled(defaults: defaults))
+        defaults.set(false, forKey: "NSAutomaticPeriodSubstitutionEnabled")
+        XCTAssertFalse(PeriodSubstitutionGuard.systemSubstitutionEnabled(defaults: defaults))
+        defaults.set(true, forKey: "NSAutomaticPeriodSubstitutionEnabled")
+        XCTAssertTrue(PeriodSubstitutionGuard.systemSubstitutionEnabled(defaults: defaults))
+    }
+
+    func testPeriodGuardEndSessionClearsState() {
+        let clock = ManualTestClock()
+        let guardian = makeGuard(clock: clock)
+        XCTAssertFalse(guardian.isSessionActive)
+
+        guardian.beginSession()
+        _ = guardian.plan(for: "a  b")
+        _ = guardian.plan(for: "word ")
+        XCTAssertEqual(guardian.guardedPairs, 1)
+
+        guardian.endSession()
+        XCTAssertFalse(guardian.isSessionActive)
+        XCTAssertEqual(guardian.guardedPairs, 0)
+
+        // A fresh session at the same instant must not see the previous trailing space.
+        guardian.beginSession()
+        XCTAssertTrue(guardian.isSessionActive)
+        XCTAssertEqual(guardian.plan(for: " next"), [
+            .text(" "), .text("n"), .text("e"), .text("x"), .text("t")
+        ])
+        XCTAssertEqual(guardian.guardedPairs, 0)
+
+        // beginSession also resets an in-flight session.
+        _ = guardian.plan(for: "c  d")
+        _ = guardian.plan(for: "tail ")
+        XCTAssertEqual(guardian.guardedPairs, 1)
+        guardian.beginSession()
+        XCTAssertEqual(guardian.guardedPairs, 0)
+        XCTAssertEqual(guardian.plan(for: " e"), [.text(" "), .text("e")])
+        guardian.endSession()
+    }
+
+    // MARK: - PromptMetadata / PromptMetadataBuilder
+
+    private func renderedLine(_ metadata: PromptMetadata, prefix: String) -> String? {
+        metadata.renderForPrompt().components(separatedBy: "\n").first { $0.hasPrefix(prefix) }
+    }
+
+    func testPromptMetadataCanonicalizesAndDeduplicatesModifiers() {
+        let metadata = PromptMetadata(heldModifiers: [
+            "Command", "⇧", "alt", "cmd", " control ", "hyper", "Hyper", "", "  ", "⌥", "caps", "function"
+        ])
+        XCTAssertEqual(
+            renderedLine(metadata, prefix: "held_modifiers:"),
+            "held_modifiers: ctrl+opt+shift+cmd+fn+capslock+hyper"
+        )
+
+        XCTAssertEqual(
+            renderedLine(PromptMetadata(heldModifiers: ["SHIFT", "⌘", "shift"]), prefix: "held_modifiers:"),
+            "held_modifiers: shift+cmd"
+        )
+        XCTAssertEqual(
+            renderedLine(PromptMetadata(heldModifiers: []), prefix: "held_modifiers:"),
+            "held_modifiers: none"
+        )
+        XCTAssertEqual(
+            renderedLine(PromptMetadata(heldModifiers: ["", " "]), prefix: "held_modifiers:"),
+            "held_modifiers: none"
+        )
+    }
+
+    func testPromptMetadataTokenFormatting() {
+        let cases: [(Int, String)] = [
+            (0, "0"),
+            (500, "500"),
+            (999, "999"),
+            (1_000, "1.0k"),
+            (12_300, "12.3k"),
+            (999_900, "999.9k"),
+            (1_250_000, "1.25M"),
+            (-42, "0") // negative totals clamp to zero
+        ]
+        for (tokens, expected) in cases {
+            let metadata = PromptMetadata(sessionTurns: 3, totalTokens: tokens)
+            XCTAssertEqual(
+                renderedLine(metadata, prefix: "session:"),
+                "session: turn 3 · \(expected) tokens",
+                "tokens=\(tokens)"
+            )
+        }
+    }
+
+    func testPromptMetadataBuilderRollingWindowAndCounters() {
+        let builder = PromptMetadataBuilder(historyCapacity: 3)
+        builder.recordCommand("move 10,10")
+        builder.recordCommand("   \n ")           // whitespace-only commands are ignored
+        builder.recordCommand("  click left 1,1 ") // trimmed
+        builder.recordCommand("text a")
+        builder.recordCommand("text b")
+        builder.beginTurn()
+        builder.beginTurn()
+        builder.addTokens(1_500)
+        builder.addTokens(0)
+        builder.addTokens(-20)
+
+        let snapshot = builder.snapshot(
+            mousePosition: CGPoint(x: 5, y: 6),
+            heldModifiers: ["cmd"],
+            activeAnnotationCount: 1,
+            clickPacingMs: 0
+        )
+        XCTAssertEqual(snapshot.recentCommands, ["click left 1,1", "text a", "text b"])
+        XCTAssertEqual(snapshot.sessionTurns, 2)
+        XCTAssertEqual(snapshot.totalTokens, 1_500)
+        XCTAssertEqual(snapshot.mousePosition, CGPoint(x: 5, y: 6))
+        XCTAssertEqual(snapshot.heldModifiers, ["cmd"])
+        XCTAssertEqual(renderedLine(snapshot, prefix: "session:"), "session: turn 2 · 1.5k tokens")
+
+        // Capacity is clamped to at least one entry.
+        let tiny = PromptMetadataBuilder(historyCapacity: 0)
+        tiny.recordCommand("first")
+        tiny.recordCommand("second")
+        XCTAssertEqual(
+            tiny.snapshot(mousePosition: nil, heldModifiers: [], activeAnnotationCount: 0, clickPacingMs: 0).recentCommands,
+            ["second"]
+        )
+
+        builder.reset()
+        let cleared = builder.snapshot(mousePosition: nil, heldModifiers: [], activeAnnotationCount: 0, clickPacingMs: 0)
+        XCTAssertEqual(cleared.recentCommands, [])
+        XCTAssertEqual(cleared.sessionTurns, 0)
+        XCTAssertEqual(cleared.totalTokens, 0)
+    }
+
+    func testPromptMetadataRecentCommandsWindowAndSingleLineTruncation() {
+        let metadata = PromptMetadata(recentCommands: [
+            "first",
+            "click   left\n420,300",
+            "   \n\t ",
+            String(repeating: "x", count: 30)
+        ])
+        let rendered = metadata.renderForPrompt(limits: .init(maxRecentCommands: 2, maxCommandLength: 10))
+        XCTAssertTrue(rendered.contains("recent_commands:\n  1. click lef…\n  2. xxxxxxxxx…\n"), rendered)
+        XCTAssertFalse(rendered.contains("first"))
+
+        // Multiline commands collapse onto one line within the standard limits.
+        let multiline = PromptMetadata(recentCommands: ["type   hello\n\nworld\t!"]).renderForPrompt()
+        XCTAssertTrue(multiline.contains("  1. type hello world !\n"), multiline)
+
+        // Exactly-at-limit commands are not truncated.
+        let exact = PromptMetadata(recentCommands: ["abcdefghij"])
+            .renderForPrompt(limits: .init(maxRecentCommands: 5, maxCommandLength: 10))
+        XCTAssertTrue(exact.contains("  1. abcdefghij\n"), exact)
+
+        // Default limit keeps only the five most recent commands.
+        let many = PromptMetadata(recentCommands: (1...8).map { "cmd\($0)" }).renderForPrompt()
+        XCTAssertFalse(many.contains("cmd3"))
+        XCTAssertTrue(many.contains("  1. cmd4\n"))
+        XCTAssertTrue(many.contains("  5. cmd8\n"))
+
+        // Limits clamp: commands never shorter than 8 characters, recent count never negative.
+        let limits = PromptMetadata.RenderLimits(maxRecentCommands: -3, maxCommandLength: 2)
+        XCTAssertEqual(limits.maxRecentCommands, 0)
+        XCTAssertEqual(limits.maxCommandLength, 8)
+        XCTAssertTrue(metadata.renderForPrompt(limits: limits).contains("recent_commands: none"))
+    }
+
+    func testPromptMetadataRendersTurnMetadataBlock() throws {
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let epoch = Date(timeIntervalSince1970: 0)
+        let abbreviation = utc.abbreviation(for: epoch) ?? utc.identifier
+
+        let metadata = PromptMetadata(
+            displayTime: epoch,
+            timeZone: utc,
+            mousePosition: CGPoint(x: 100.6, y: 200.4),
+            heldModifiers: ["cmd", "shift"],
+            activeAnnotationCount: 2,
+            clickPacingMs: 1500,
+            recentCommands: ["move 420,300", "click left 420,300"],
+            sessionTurns: 3,
+            totalTokens: 500
+        )
+        XCTAssertEqual(metadata.renderForPrompt(), """
+        <turn_metadata>
+        time: Thu 1970-01-01 00:00:00 \(abbreviation)
+        mouse: (101, 200) screenshot px
+        held_modifiers: shift+cmd
+        annotations_on_screen: 2
+        click_pacing: 1500 ms review pause
+        recent_commands:
+          1. move 420,300
+          2. click left 420,300
+        session: turn 3 · 500 tokens
+        </turn_metadata>
+        """)
+
+        let empty = PromptMetadata(
+            displayTime: epoch,
+            timeZone: utc,
+            activeAnnotationCount: -4,
+            clickPacingMs: -10,
+            sessionTurns: -1
+        )
+        XCTAssertEqual(empty.activeAnnotationCount, 0)
+        XCTAssertEqual(empty.clickPacingMs, 0)
+        XCTAssertEqual(empty.sessionTurns, 0)
+        XCTAssertEqual(empty.renderForPrompt(), """
+        <turn_metadata>
+        time: Thu 1970-01-01 00:00:00 \(abbreviation)
+        mouse: unknown
+        held_modifiers: none
+        annotations_on_screen: 0
+        click_pacing: immediate
+        recent_commands: none
+        session: turn 0 · 0 tokens
+        </turn_metadata>
+        """)
+    }
+
+    func testSystemPromptIncludesTurnMetadataWhenProvided() throws {
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let metadata = PromptMetadata(
+            displayTime: Date(timeIntervalSince1970: 86_400),
+            timeZone: utc,
+            mousePosition: CGPoint(x: 42, y: 24),
+            heldModifiers: ["option"],
+            activeAnnotationCount: 1,
+            clickPacingMs: 800,
+            recentCommands: ["hotkey cmd+space"],
+            sessionTurns: 7,
+            totalTokens: 12_300
+        )
+
+        func build(_ turnMetadata: PromptMetadata?) -> String {
+            SkydiveSystemPrompt.build(
+                pictureSize: CGSize(width: 1440, height: 900),
+                displayBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                cursorSpeed: .balanced,
+                symbolicHotKeysEnabled: true,
+                customInstructions: "Be brief.",
+                memorySummary: "Prefers dark mode.",
+                activeTasksSummary: "#1: Demo",
+                turnMetadata: turnMetadata
+            )
+        }
+
+        let withMetadata = build(metadata)
+        XCTAssertTrue(withMetadata.contains(metadata.renderForPrompt()))
+        XCTAssertTrue(withMetadata.contains("mouse: (42, 24) screenshot px"))
+        XCTAssertTrue(withMetadata.contains("held_modifiers: opt"))
+        XCTAssertTrue(withMetadata.contains("session: turn 7 · 12.3k tokens"))
+        XCTAssertTrue(withMetadata.contains("Be brief."))
+
+        let withoutMetadata = build(nil)
+        XCTAssertFalse(withoutMetadata.contains("<turn_metadata>"))
+        XCTAssertFalse(withoutMetadata.contains("</turn_metadata>"))
+        XCTAssertTrue(withoutMetadata.contains("Be brief."))
+    }
+}
+
+/// Deterministic, manually advanced clock for `PeriodSubstitutionGuard` tests.
+private final class ManualTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval = 0
+
+    var now: TimeInterval {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
 }

@@ -72,6 +72,131 @@ public final class SkydiveCursorOverlay {
     }
 }
 
+/// Spring-driven agent cursor kinematics mirroring `Skydive.SkydiveCursorMotion`:
+/// critically damped position chase, velocity-derived heading tilt, speed stretch,
+/// a fading comet trail, and a damped click press-compression squash.
+struct SkydiveCursorMotion {
+    struct TrailNode {
+        let point: CGPoint
+        let createdAt: CFTimeInterval
+        let speed: CGFloat
+    }
+
+    // Tunables
+    static let stiffness: CGFloat = 460
+    static let damping: CGFloat = 38
+    static let headingStiffness: CGFloat = 240
+    static let headingDamping: CGFloat = 26
+    static let maxTilt: CGFloat = 0.42
+    static let maxStretch: CGFloat = 0.22
+    static let trailLifetime: CFTimeInterval = 0.34
+    static let trailSpacing: CGFloat = 3.5
+    static let trailCapacity = 28
+    static let pressDuration: CFTimeInterval = 0.42
+    /// Resting orientation of the dart: its tip points up-left in flipped view space.
+    static let restHeading: CGFloat = atan2(-1, -1)
+
+    var target: CGPoint = .zero
+    var position: CGPoint = .zero
+    var velocity: CGVector = .zero
+    /// Smoothed heading tilt in radians (positive = clockwise in flipped space).
+    var angle: CGFloat = 0
+    var angularVelocity: CGFloat = 0
+    var trail: [TrailNode] = []
+    var pressStartedAt: CFTimeInterval = -.infinity
+
+    var speed: CGFloat { hypot(velocity.dx, velocity.dy) }
+
+    /// Direction of travel (radians) — meaningful only while `speed` is non-trivial.
+    var motionAngle: CGFloat { atan2(velocity.dy, velocity.dx) }
+
+    /// 0…1 stretch amount along the direction of travel.
+    var stretch: CGFloat { min(Self.maxStretch, speed / 3200) }
+
+    mutating func reset(to point: CGPoint) {
+        target = point
+        position = point
+        velocity = .zero
+        angle = 0
+        angularVelocity = 0
+        trail.removeAll()
+    }
+
+    mutating func press(at now: CFTimeInterval) {
+        pressStartedAt = now
+    }
+
+    /// Snaps the residual sub-point spring error to rest once `isSettled` holds.
+    mutating func settle() {
+        position = target
+        velocity = .zero
+        angle = 0
+        angularVelocity = 0
+    }
+
+    /// Press envelope: snaps in over ~60ms, then rebounds with a damped overshoot.
+    /// Returns a signed amount (positive = compressed, negative = rebound bulge).
+    func pressAmount(at now: CFTimeInterval) -> CGFloat {
+        let t = now - pressStartedAt
+        guard t >= 0, t < Self.pressDuration else { return 0 }
+        let attack: CFTimeInterval = 0.06
+        if t < attack {
+            let p = t / attack
+            return CGFloat(1 - pow(1 - p, 2))
+        }
+        let r = t - attack
+        return CGFloat(exp(-r * 11) * cos(r * 26))
+    }
+
+    mutating func step(dt: CGFloat, now: CFTimeInterval) {
+        // 1. Critically damped spring chase towards the target.
+        let dx = target.x - position.x
+        let dy = target.y - position.y
+        velocity.dx += (dx * Self.stiffness - velocity.dx * Self.damping) * dt
+        velocity.dy += (dy * Self.stiffness - velocity.dy * Self.damping) * dt
+        position.x += velocity.dx * dt
+        position.y += velocity.dy * dt
+
+        // 2. Heading tilt: lean the dart into lateral motion. `sin` of the offset from the
+        //    rest heading is 0 when moving along the dart's axis and ±1 when moving across
+        //    it, so the tilt never flips sign when travelling straight backwards.
+        let speedFactor = min(1, speed / 1400)
+        var desired: CGFloat = 0
+        if speed > 8 {
+            desired = sin(motionAngle - Self.restHeading) * Self.maxTilt * speedFactor
+        }
+        angularVelocity += ((desired - angle) * Self.headingStiffness - angularVelocity * Self.headingDamping) * dt
+        angle += angularVelocity * dt
+
+        // 3. Comet trail: drop luminous nodes behind the dart while it is travelling.
+        trail.removeAll { now - $0.createdAt > Self.trailLifetime }
+        if speed > 60 {
+            let anchor = CGPoint(x: position.x + 6, y: position.y + 8)
+            if let last = trail.last {
+                let gap = hypot(anchor.x - last.point.x, anchor.y - last.point.y)
+                if gap >= Self.trailSpacing {
+                    trail.append(TrailNode(point: anchor, createdAt: now, speed: speed))
+                }
+            } else {
+                trail.append(TrailNode(point: anchor, createdAt: now, speed: speed))
+            }
+            if trail.count > Self.trailCapacity {
+                trail.removeFirst(trail.count - Self.trailCapacity)
+            }
+        }
+    }
+
+    func isSettled(at now: CFTimeInterval) -> Bool {
+        abs(target.x - position.x) <= 0.2
+            && abs(target.y - position.y) <= 0.2
+            && speed <= 2
+            && abs(angle) <= 0.002
+            && abs(angularVelocity) <= 0.01
+            && trail.isEmpty
+            && pressAmount(at: now) == 0
+    }
+}
+
 private final class AgentCursorCanvasView: NSView {
     struct Ripple {
         let point: CGPoint
@@ -80,81 +205,87 @@ private final class AgentCursorCanvasView: NSView {
     }
 
     var treatment: CursorTreatment = .skydive
-    private var targetPosition: CGPoint = .zero
-    private var renderedPosition: CGPoint = .zero
-    private var velocity: CGVector = .zero
+    private var motion = SkydiveCursorMotion()
     private var hasInitializedPosition = false
-    private var pressAmount: CGFloat = 0
-    private var pressTimestamp: CFTimeInterval = 0
     private var ripples: [Ripple] = []
     private var isActive = false
     private var timer: Timer?
     private var lastTick: CFTimeInterval = CACurrentMediaTime()
+
+    private static let rippleDuration: CFTimeInterval = 0.68
 
     override var isFlipped: Bool { true }
 
     func setActive(_ active: Bool) {
         isActive = active
         if active {
-            lastTick = CACurrentMediaTime()
-            if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                    Task { @MainActor in
-                        self?.tick()
-                    }
-                }
-            }
+            startTimerIfNeeded()
         } else {
-            timer?.invalidate()
-            timer = nil
+            stopTimer()
             hasInitializedPosition = false
+            motion.trail.removeAll()
             ripples.removeAll()
             needsDisplay = true
         }
     }
 
     func updatePosition(_ pt: CGPoint) {
-        targetPosition = pt
         if !hasInitializedPosition {
-            renderedPosition = pt
+            motion.reset(to: pt)
             hasInitializedPosition = true
+        } else {
+            motion.target = pt
         }
         needsDisplay = true
+        startTimerIfNeeded()
     }
 
     func triggerRipple(at pt: CGPoint, isSecondary: Bool) {
         let now = CACurrentMediaTime()
         ripples.append(Ripple(point: pt, startedAt: now, isSecondary: isSecondary))
-        pressTimestamp = now
-        pressAmount = 1.0
+        motion.press(at: now)
         needsDisplay = true
+        startTimerIfNeeded()
+    }
+
+    /// Runs the 60fps animation clock only while something is moving; registered in
+    /// `.common` mode so it keeps ticking during menu tracking and live resize.
+    private func startTimerIfNeeded() {
+        guard isActive, timer == nil else { return }
+        lastTick = CACurrentMediaTime()
+        let newTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            // Scheduled on `RunLoop.main`, so the callback always fires on the main thread.
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     private func tick() {
+        guard isActive else {
+            stopTimer()
+            return
+        }
         let now = CACurrentMediaTime()
         let dt = CGFloat(min(0.05, max(0.001, now - lastTick)))
         lastTick = now
 
-        // Critically damped spring chase (`SkydiveCursorMotion`)
-        let stiffness: CGFloat = 460
-        let damping: CGFloat = 38
-        let dx = targetPosition.x - renderedPosition.x
-        let dy = targetPosition.y - renderedPosition.y
-        let ax = dx * stiffness - velocity.dx * damping
-        let ay = dy * stiffness - velocity.dy * damping
-        velocity.dx += ax * dt
-        velocity.dy += ay * dt
-        renderedPosition.x += velocity.dx * dt
-        renderedPosition.y += velocity.dy * dt
+        motion.step(dt: dt, now: now)
+        ripples.removeAll { now - $0.startedAt > Self.rippleDuration }
 
-        // Click press recoil decay
-        let pressElapsed = now - pressTimestamp
-        pressAmount = pressElapsed < 0.22 ? CGFloat(max(0, 1.0 - pressElapsed / 0.22)) : 0
-
-        ripples.removeAll { now - $0.startedAt > 0.68 }
-
-        let isMoving = abs(dx) > 0.2 || abs(dy) > 0.2 || hypot(velocity.dx, velocity.dy) > 2.0
-        if isMoving || !ripples.isEmpty || pressAmount > 0.01 {
+        if motion.isSettled(at: now) && ripples.isEmpty {
+            // Land exactly on the target, draw one clean resting frame, then idle.
+            motion.settle()
+            needsDisplay = true
+            stopTimer()
+        } else {
             needsDisplay = true
         }
     }
@@ -167,9 +298,142 @@ private final class AgentCursorCanvasView: NSView {
         ctx.setShouldAntialias(true)
         let now = CACurrentMediaTime()
 
-        // 1. Authentic double-concentric frosted glass click ripple rings (matching Skydive welcome_extra_2)
+        drawRipples(in: ctx, now: now)
+
+        guard treatment != .clickEffects else { return }
+
+        let (fillColor, strokeColor, glowColor) = palette()
+
+        drawCometTrail(in: ctx, now: now, glow: glowColor)
+
+        let pointerPath = makeRoundedSkydivePointerPath()
+        let press = motion.pressAmount(at: now)
+        let stretch = motion.stretch
+        let travel = motion.motionAngle
+
+        // Motion smear: faint ghost darts trailing along the velocity vector at speed.
+        if stretch > 0.06 {
+            let smear = (stretch - 0.06) / (SkydiveCursorMotion.maxStretch - 0.06)
+            for i in 1...2 {
+                let back = CGFloat(i) * 5.5 * smear
+                ctx.saveGState()
+                ctx.translateBy(x: motion.position.x - cos(travel) * back, y: motion.position.y - sin(travel) * back)
+                applyPointerTransform(ctx, press: press, stretch: stretch, travel: travel)
+                ctx.addPath(pointerPath)
+                ctx.setFillColor(glowColor.withAlphaComponent(0.16 * smear / CGFloat(i)).cgColor)
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+        }
+
+        // Sculpted rounded-corner Skydive pointer dart (matching SkydiveMark & welcome_extra_0/2)
+        ctx.saveGState()
+        ctx.translateBy(x: motion.position.x, y: motion.position.y)
+        applyPointerTransform(ctx, press: press, stretch: stretch, travel: travel)
+
+        // Elevated shadow (tightens while pressed, as the dart "touches down")
+        let pressedDepth = max(0, press)
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 3 - 2 * pressedDepth),
+            blur: 8 - 4 * pressedDepth,
+            color: NSColor.black.withAlphaComponent(0.38).cgColor
+        )
+        ctx.addPath(pointerPath)
+        ctx.setFillColor(fillColor.cgColor)
+        ctx.fillPath()
+
+        // Crisp 2.2pt white silhouette rim
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        ctx.addPath(pointerPath)
+        ctx.setStrokeColor(strokeColor.cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    /// Heading tilt + velocity-aligned stretch + press squash, all pivoting on the hotspot.
+    private func applyPointerTransform(_ ctx: CGContext, press: CGFloat, stretch: CGFloat, travel: CGFloat) {
+        // Speed stretch along the direction of travel (area-preserving).
+        if stretch > 0.001 {
+            ctx.rotate(by: travel)
+            ctx.scaleBy(x: 1 + stretch, y: 1 / sqrt(1 + stretch))
+            ctx.rotate(by: -travel)
+        }
+        // Directional heading tilt.
+        ctx.rotate(by: motion.angle)
+        // Tactile press compression: squash vertically, bulge slightly sideways, then rebound.
+        ctx.scaleBy(x: 1 + 0.07 * press, y: 1 - 0.17 * press)
+    }
+
+    private func palette() -> (fill: NSColor, stroke: NSColor, glow: NSColor) {
+        switch treatment {
+        case .skydive, .black:
+            return (
+                NSColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.96),
+                NSColor.white,
+                NSColor(red: 0.55, green: 0.74, blue: 1.0, alpha: 1)
+            )
+        case .cua:
+            return (
+                NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.98),
+                NSColor.white,
+                NSColor(red: 0.36, green: 0.58, blue: 1.0, alpha: 1)
+            )
+        case .clickEffects, .system:
+            return (.clear, .clear, .clear)
+        }
+    }
+
+    /// Luminous fading comet trail: a tapered glowing ribbon plus soft nodes that shrink and fade with age.
+    private func drawCometTrail(in ctx: CGContext, now: CFTimeInterval, glow: NSColor) {
+        let nodes = motion.trail
+        guard nodes.count >= 2 else { return }
+        let lifetime = SkydiveCursorMotion.trailLifetime
+
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setBlendMode(.screen)
+
+        // Tapered ribbon segments (older = thinner + dimmer).
+        for i in 1..<nodes.count {
+            let a = nodes[i - 1]
+            let b = nodes[i]
+            let life = CGFloat(max(0, 1 - (now - b.createdAt) / lifetime))
+            let order = CGFloat(i) / CGFloat(nodes.count)
+            let intensity = life * order
+            guard intensity > 0.01 else { continue }
+            let speedBoost = min(1, b.speed / 1800)
+            ctx.setShadow(offset: .zero, blur: 6 * intensity, color: glow.withAlphaComponent(0.8 * intensity).cgColor)
+            ctx.setStrokeColor(glow.withAlphaComponent((0.30 + 0.25 * speedBoost) * intensity).cgColor)
+            ctx.setLineWidth(1 + 5 * intensity)
+            ctx.move(to: a.point)
+            ctx.addLine(to: b.point)
+            ctx.strokePath()
+        }
+
+        // Soft luminous nodes with white-hot cores near the head.
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        for (index, node) in nodes.enumerated() {
+            let life = CGFloat(max(0, 1 - (now - node.createdAt) / lifetime))
+            let order = CGFloat(index + 1) / CGFloat(nodes.count)
+            let intensity = life * order
+            guard intensity > 0.04 else { continue }
+            let r = 0.8 + 2.6 * intensity
+            ctx.setFillColor(glow.withAlphaComponent(0.22 * intensity).cgColor)
+            ctx.fillEllipse(in: CGRect(x: node.point.x - r * 1.8, y: node.point.y - r * 1.8, width: r * 3.6, height: r * 3.6))
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.55 * intensity * intensity).cgColor)
+            ctx.fillEllipse(in: CGRect(x: node.point.x - r * 0.5, y: node.point.y - r * 0.5, width: r, height: r))
+        }
+        ctx.restoreGState()
+    }
+
+    /// Authentic double-concentric frosted glass click ripple rings (matching Skydive welcome_extra_2).
+    private func drawRipples(in ctx: CGContext, now: CFTimeInterval) {
         for ripple in ripples {
-            let p = CGFloat((now - ripple.startedAt) / 0.68)
+            let p = CGFloat((now - ripple.startedAt) / Self.rippleDuration)
             guard p >= 0 && p <= 1 else { continue }
             let eased = 1.0 - pow(1.0 - p, 3.0)
             let fade = pow(1.0 - p, 1.45)
@@ -196,53 +460,6 @@ private final class AgentCursorCanvasView: NSView {
             ctx.setLineWidth(1.35)
             ctx.strokeEllipse(in: innerRect)
         }
-
-        guard treatment != .clickEffects else { return }
-
-        // 2. Sculpted rounded-corner Skydive pointer dart (matching SkydiveMark & welcome_extra_0/2)
-        ctx.saveGState()
-        ctx.translateBy(x: renderedPosition.x, y: renderedPosition.y)
-
-        // Subtle dynamic tilt & press compression from spring velocity
-        let speed = hypot(velocity.dx, velocity.dy)
-        let tilt = max(-0.18, min(0.18, velocity.dx / 2400.0))
-        let pressScale = 1.0 - 0.12 * pressAmount
-        let stretch = 1.0 + min(0.08, speed / 4500.0)
-        ctx.rotate(by: tilt)
-        ctx.scaleBy(x: pressScale * stretch, y: pressScale / sqrt(stretch))
-
-        let pointerPath = makeRoundedSkydivePointerPath()
-
-        let fillColor: NSColor
-        let strokeColor: NSColor
-        switch treatment {
-        case .skydive, .black:
-            fillColor = NSColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.96)
-            strokeColor = NSColor.white
-        case .cua:
-            fillColor = NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.98)
-            strokeColor = NSColor.white
-        case .clickEffects, .system:
-            fillColor = .clear
-            strokeColor = .clear
-        }
-
-        // Elevated shadow
-        ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 8, color: NSColor.black.withAlphaComponent(0.38).cgColor)
-        ctx.addPath(pointerPath)
-        ctx.setFillColor(fillColor.cgColor)
-        ctx.fillPath()
-
-        // Crisp 2.2pt white silhouette rim
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        ctx.addPath(pointerPath)
-        ctx.setStrokeColor(strokeColor.cgColor)
-        ctx.setLineWidth(2.2)
-        ctx.setLineJoin(.round)
-        ctx.setLineCap(.round)
-        ctx.strokePath()
-
-        ctx.restoreGState()
     }
 
     /// Bold, friendly, rounded-corner Skydive cursor silhouette (hotspot at 0,0).
