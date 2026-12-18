@@ -95,6 +95,12 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 model: "gemini-4-hydrogen"
             ),
             EngineProfile(
+                name: "OpenRouter Free Vision (Nemotron VL)",
+                provider: .openAICompatible,
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "nvidia/nemotron-3.5-super-vl:free"
+            ),
+            EngineProfile(
                 name: "OpenAI Vision (GPT-4o)",
                 provider: .openAICompatible,
                 baseURL: "https://api.openai.com/v1",

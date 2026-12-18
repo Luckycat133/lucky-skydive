@@ -94,6 +94,18 @@ public final class SkydivePreferences {
             loadedProfiles.insert(hydrogen, at: 0)
             migratedHydrogenID = hydrogen.id
         }
+        if !loadedProfiles.contains(where: { $0.baseURL.contains("openrouter.ai") }) {
+            let openRouterFree = EngineProfile(
+                name: "OpenRouter Free Vision (Nemotron VL)",
+                provider: .openAICompatible,
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "nvidia/nemotron-3.5-super-vl:free"
+            )
+            loadedProfiles.insert(openRouterFree, at: min(1, loadedProfiles.count))
+            if let data = try? JSONEncoder().encode(loadedProfiles) {
+                defaults.set(data, forKey: "skydive.profiles")
+            }
+        }
         self.profiles = loadedProfiles
 
         if let migratedHydrogenID {
