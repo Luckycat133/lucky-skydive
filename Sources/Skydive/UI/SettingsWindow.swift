@@ -145,10 +145,21 @@ private struct GeneralSettingsTab: View {
                         Text(level.displayName).tag(level)
                     }
                 }
+
+                Toggle("Semantic AI Decision Model (Layer 2 Guardian)", isOn: $session.preferences.guardianModel.enabled)
+                    .disabled(session.preferences.safetyStrictness == .off)
+
+                if session.preferences.guardianModel.enabled && session.preferences.safetyStrictness != .off {
+                    TextField("Guardian Endpoint", text: $session.preferences.guardianModel.baseURL)
+                        .font(.system(.body, design: .monospaced))
+                    TextField("Guardian Model", text: $session.preferences.guardianModel.model)
+                        .font(.system(.body, design: .monospaced))
+                    Toggle("Include screen frame for visual prompt-injection inspection", isOn: $session.preferences.guardianModel.inspectVisionFrame)
+                }
             } header: {
                 Label("Safety Guardian", systemImage: "shield.lefthalf.filled")
             } footer: {
-                Text("Moving your mouse or typing while Skydive is operating automatically pauses automation and returns control to you.")
+                Text("Layer 1 enforces 0ms deterministic rules; Layer 2 audits mutating actions with a fast decision model (default: local gemini-4-auto) for prompt injection and irreversible actions. Moving your mouse or typing always pauses Skydive immediately.")
             }
 
             Section {
@@ -172,6 +183,8 @@ private struct GeneralSettingsTab: View {
 private struct LocalMacSettingsTab: View {
     @Bindable var session: DesktopSession
     @State private var displays: [LocalDisplayInfo] = DisplaySelection.currentDisplays()
+    @State private var asrHealth: LocalQwenASRHealth?
+    @State private var checkingASR = false
 
     var body: some View {
         Form {
@@ -195,11 +208,74 @@ private struct LocalMacSettingsTab: View {
                     .help("Refresh displays")
                 }
 
+                Toggle("Multi-display thumbnail strip (with red active outline)", isOn: $session.preferences.captureSettings.includeMultiDisplayStrip)
                 Toggle("Include Accessibility Tree Context (AXUIElement)", isOn: $session.preferences.includeAccessibilityTree)
                 Toggle("Let the model see Skydive’s own UI", isOn: $session.preferences.captureSettings.includeSkydiveUI)
                 Toggle("Composite cursor into captured frames", isOn: $session.preferences.captureSettings.compositeCursor)
             } header: {
                 Label("Display & Capture", systemImage: "display")
+            }
+
+            Section {
+                Toggle("Use local Qwen3-ASR for voice with non-realtime models", isOn: $session.preferences.localVoiceASR.enabled)
+
+                if session.preferences.localVoiceASR.enabled {
+                    TextField("Qwen3-ASR Server URL", text: $session.preferences.localVoiceASR.baseURL)
+                        .font(.system(.body, design: .monospaced))
+
+                    Picker("Qwen3-ASR Model", selection: $session.preferences.localVoiceASR.model) {
+                        Text("0.6b (Fast · MLX 8-bit)").tag("0.6b")
+                        Text("1.7b (High Accuracy · MLX 8-bit)").tag("1.7b")
+                    }
+
+                    Picker("Recognition Language", selection: $session.preferences.localVoiceASR.language) {
+                        Text("Auto-detect").tag("auto")
+                        Text("Chinese (zh)").tag("zh")
+                        Text("English (en)").tag("en")
+                    }
+
+                    LabeledContent("Silence Commit Delay") {
+                        Stepper(
+                            "\(session.preferences.localVoiceASR.silenceCommitMilliseconds) ms",
+                            value: Binding(
+                                get: { session.preferences.localVoiceASR.silenceCommitMilliseconds },
+                                set: {
+                                    session.preferences.localVoiceASR.silenceCommitMilliseconds = max(300, min(3000, $0))
+                                    session.applyPreferencesToSubsystems()
+                                }
+                            ),
+                            in: 300...3000,
+                            step: 100
+                        )
+                    }
+
+                    Toggle("Auto-start local qwen-asr server when microphone is clicked", isOn: $session.preferences.localVoiceASR.autoStartLocalServer)
+                    Toggle("Speak replies locally (AVSpeechSynthesizer)", isOn: $session.preferences.localVoiceASR.speakReplies)
+
+                    HStack {
+                        Button(checkingASR ? "Checking…" : "Check Qwen3-ASR Status") {
+                            checkingASR = true
+                            Task {
+                                asrHealth = await session.checkLocalQwenASRHealth()
+                                checkingASR = false
+                            }
+                        }
+                        .disabled(checkingASR)
+                        Spacer()
+                        if let asrHealth {
+                            Label(
+                                asrHealth.detail,
+                                systemImage: asrHealth.isReachable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(asrHealth.isReachable ? .green : .orange)
+                        }
+                    }
+                }
+            } header: {
+                Label("Local Voice (Qwen3-ASR)", systemImage: "waveform")
+            } footer: {
+                Text("Pairs your local Qwen3-ASR server (`qwen-asr serve --port 8990`) with Gemini Web API (Hydrogen) or OpenRouter :free for 100% free voice control.")
             }
 
             Section {

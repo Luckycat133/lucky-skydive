@@ -41,12 +41,16 @@ public final class DesktopSession {
 
     // Live audio / Blossom surface reactive state
     public var isVoiceActive: Bool = false
+    public var isLocalVoiceMode: Bool = false
+    public var isTranscribingLocalVoice: Bool = false
     public var isMicrophoneMuted: Bool = false
     public var speechLevel: Float = 0
     public var isUserSpeaking: Bool = false
 
     // Live HUD activity state
     public var activeTask: SessionTaskRecord?
+    public var queuedTasks: [SessionTaskRecord] = []
+    public var pausedTasks: [SessionTaskRecord] = []
     public var recentTasks: [SessionTaskRecord] = []
     public var savedNotes: [NoteFileRecord] = []
     public var statusHeadline: String = "Ready"
@@ -68,14 +72,19 @@ public final class DesktopSession {
     private let cursorOverlay = SkydiveCursorOverlay()
     private let physicalMonitor = PhysicalInputMonitor()
     private let axInspector = UIElementTreeInspector()
+    private let guardianClient = GuardianDecisionClient()
+    private let localASRClient = LocalQwenASRClient()
+    private let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
+    private let localSpeaker = LocalVoiceSpeaker()
 
     private var taskStore: TaskStore?
     private var visionClient: VisionTurnClient?
     private var realtimeTransceiver: RealtimeVoiceTransceiver?
     private var activeRunTask: Task<Void, Never>?
     private var guardianContinuation: CheckedContinuation<Bool, Never>?
-    private var frameForwardTask: Task<Void, Never>?
     private var lastFrameSentAt: Date = .distantPast
+    private var currentGoalPrompt: String = ""
+    private var latestAXContext: String = ""
 
     public init(
         preferences: SkydivePreferences? = nil,
@@ -89,6 +98,13 @@ public final class DesktopSession {
         self.taskStore = try? TaskStore()
         wireSubsystems()
         Task {
+            if let recovered = try? await taskStore?.recoverInterruptedTasks(), recovered > 0 {
+                self.log.append(
+                    channel: .system,
+                    title: "Recovered \(recovered) interrupted task\(recovered == 1 ? "" : "s")",
+                    detail: "Marked as paused — resume anytime from Memory & Notes."
+                )
+            }
             await reloadTasksAndNotes()
         }
     }
@@ -106,6 +122,7 @@ public final class DesktopSession {
         drawingOverlay.rasterSpeedMultiplier = preferences.drawingSpeedMultiplier
         cursorOverlay.treatment = preferences.cursorTreatment
         audioEngine.meter.updatePreset(preferences.blossomTiming)
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
     }
 
     private func wireSubsystems() {
@@ -127,7 +144,7 @@ public final class DesktopSession {
         desktopInput.onInkCommand = { [weak self] stroke in
             Task { @MainActor in
                 guard let self else { return }
-                let pic = self.screenCapture.currentLatestFrame?.pictureSize ?? self.desktopInput.pictureSize
+                let pic = self.screenCapture.currentLatestFrame?.primaryViewportSize ?? self.desktopInput.pictureSize
                 self.drawingOverlay.addInkStroke(stroke, pictureSize: pic)
             }
         }
@@ -148,14 +165,26 @@ public final class DesktopSession {
 
         audioEngine.onMeterReading = { [weak self] reading in
             Task { @MainActor in
-                self?.speechLevel = reading.level
-                self?.isUserSpeaking = reading.isSpeaking
+                guard let self else { return }
+                self.speechLevel = reading.level
+                let wasSpeaking = self.isUserSpeaking
+                self.isUserSpeaking = reading.isSpeaking
+                if !wasSpeaking && reading.isSpeaking {
+                    self.localSpeaker.stop()
+                }
             }
         }
         audioEngine.onPCM16Chunk = { [weak self] chunk, rate in
             guard let self else { return }
-            Task {
-                await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
+            Task { @MainActor in
+                if self.isLocalVoiceMode {
+                    guard !self.isTranscribingLocalVoice else { return }
+                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: self.isUserSpeaking) {
+                        await self.handleLocalVoiceUtterance(completedPCM, sampleRate: rate)
+                    }
+                } else {
+                    await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
+                }
             }
         }
 
@@ -165,8 +194,8 @@ public final class DesktopSession {
         screenCapture.onFrame = { [weak self] frame in
             guard let self else { return }
             Task { @MainActor in
-                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.pictureSize)
-                if self.isVoiceActive, Date().timeIntervalSince(self.lastFrameSentAt) >= 1.0 {
+                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                if self.isVoiceActive, !self.isLocalVoiceMode, Date().timeIntervalSince(self.lastFrameSentAt) >= 1.0 {
                     self.lastFrameSentAt = Date()
                     self.statistics.sentFrames += 1
                     await self.realtimeTransceiver?.sendVideoFrame(frame)
@@ -192,7 +221,7 @@ public final class DesktopSession {
         }
     }
 
-    // MARK: - User Actions
+    // MARK: - User Actions & Multi-Task Queue
 
     public func submitPrompt(_ rawText: String? = nil) {
         let text = (rawText ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -209,8 +238,8 @@ public final class DesktopSession {
             promptHistory.append(text)
         }
 
-        // If realtime voice session is already connected, steer it directly
-        if isVoiceActive, let realtime = realtimeTransceiver {
+        // If native realtime voice session is already connected, steer it directly
+        if isVoiceActive && !isLocalVoiceMode, let realtime = realtimeTransceiver {
             log.append(channel: .user, title: text)
             statusHeadline = "Steering live session…"
             Task {
@@ -220,11 +249,48 @@ public final class DesktopSession {
             return
         }
 
-        startTextVisionTask(prompt: text)
+        // Multi-task priority queue: if a task is currently running, queue the new request cleanly
+        if runState == .working {
+            Task {
+                if let queued = try? await taskStore?.createTask(
+                    title: String(text.prefix(64)),
+                    request: text,
+                    state: .queued
+                ) {
+                    await reloadTasksAndNotes()
+                    log.append(channel: .system, title: "Queued task #\(queued.id)", detail: text)
+                    noticeMessage = "Queued next: \"\(queued.title)\""
+                }
+            }
+            return
+        }
+
+        startTextVisionTask(prompt: text, existingTask: nil)
+    }
+
+    public func resumeTask(_ task: SessionTaskRecord) {
+        guard runState != .working else {
+            noticeMessage = "Wait for the current task to finish or stop it before resuming."
+            return
+        }
+        startTextVisionTask(prompt: task.request, existingTask: task)
+    }
+
+    public func cancelQueuedTask(_ task: SessionTaskRecord) {
+        Task {
+            try? await taskStore?.deleteTask(id: task.id)
+            await reloadTasksAndNotes()
+            log.append(channel: .system, title: "Removed queued task #\(task.id)", detail: task.title)
+        }
     }
 
     public func toggleVoiceMode() {
         if isVoiceActive {
+            if isLocalVoiceMode, let buffered = utteranceAccumulator.flushIfSpeech() {
+                Task {
+                    await handleLocalVoiceUtterance(buffered, sampleRate: 16_000)
+                }
+            }
             stopVoiceMode()
         } else {
             startVoiceMode()
@@ -239,6 +305,43 @@ public final class DesktopSession {
     public func clearAnnotations() {
         drawingOverlay.clear(id: nil)
         log.append(channel: .system, title: "Cleared screen annotations")
+    }
+
+    /// Safe interactive sandbox demo for Onboarding & Practice (draws a native Liquid Glass platter,
+    /// glowing highlight ring, and animated ink stroke with hover-to-close support).
+    public func runOverlaySandboxDemo() {
+        let screenSize = NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
+        let cx = screenSize.width * 0.5
+        let cy = screenSize.height * 0.34
+        drawingOverlay.addDrawing(DesktopDrawing(
+            id: "sandbox-platter",
+            kind: .platter,
+            points: [CGPoint(x: cx - 170, y: cy - 34), CGPoint(x: cx + 170, y: cy + 34)],
+            fillColor: "#3566F0",
+            radius: 20,
+            text: "Hover any overlay to dismiss with ×",
+            pictureSize: screenSize
+        ))
+        drawingOverlay.addInkStroke(
+            InkStrokeCommand(
+                id: "sandbox-ink",
+                tool: .pen,
+                points: [
+                    CGPoint(x: cx - 150, y: cy + 56),
+                    CGPoint(x: cx - 40, y: cy + 44),
+                    CGPoint(x: cx + 60, y: cy + 62),
+                    CGPoint(x: cx + 150, y: cy + 48)
+                ],
+                color: "#3566F0",
+                size: 5.5
+            ),
+            pictureSize: screenSize
+        )
+        sounds.play(.confirm)
+    }
+
+    public func checkLocalQwenASRHealth() async -> LocalQwenASRHealth {
+        await localASRClient.checkHealth(baseURL: preferences.localVoiceASR.baseURL)
     }
 
     public func continuePendingClick() {
@@ -278,10 +381,18 @@ public final class DesktopSession {
 
         activeRunTask?.cancel()
         activeRunTask = nil
+
+        if let active = activeTask {
+            Task {
+                try? await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: "Paused: \(reason)")
+                await reloadTasksAndNotes()
+            }
+        }
     }
 
     public func stopEverything(reason: String = "Stopped by user") {
         sounds.play(.stop)
+        localSpeaker.stop()
         activeRunTask?.cancel()
         activeRunTask = nil
 
@@ -316,7 +427,7 @@ public final class DesktopSession {
 
     // MARK: - Vision + Tool Execution Loop
 
-    private func startTextVisionTask(prompt: String) {
+    private func startTextVisionTask(prompt: String, existingTask: SessionTaskRecord?) {
         activeRunTask?.cancel()
         applyPreferencesToSubsystems()
 
@@ -337,6 +448,7 @@ public final class DesktopSession {
 
         runState = .working
         glassForm = .collapsed
+        currentGoalPrompt = prompt
         statusHeadline = prompt
         lastAssistantReply = ""
         desktopInput.resetCancellation()
@@ -347,20 +459,31 @@ public final class DesktopSession {
 
         activeRunTask = Task { [weak self] in
             guard let self else { return }
-            await self.runVisionLoop(prompt: prompt, profile: profile, client: client)
+            await self.runVisionLoop(prompt: prompt, profile: profile, client: client, existingTask: existingTask)
         }
     }
 
-    private func runVisionLoop(prompt: String, profile: EngineProfile, client: VisionTurnClient) async {
+    private func runVisionLoop(
+        prompt: String,
+        profile: EngineProfile,
+        client: VisionTurnClient,
+        existingTask: SessionTaskRecord?
+    ) async {
         do {
-            let taskRec = try await taskStore?.createTask(
-                title: String(prompt.prefix(64)),
-                request: prompt,
-                state: .active
-            )
+            let taskRec: SessionTaskRecord?
+            if let existingTask {
+                try? await taskStore?.updateTask(id: existingTask.id, state: .active)
+                taskRec = existingTask
+            } else {
+                taskRec = try await taskStore?.createTask(
+                    title: String(prompt.prefix(64)),
+                    request: prompt,
+                    state: .active
+                )
+            }
             self.activeTask = taskRec
             await reloadTasksAndNotes()
-            await taskStore?.appendHistory(taskID: taskRec?.id, role: "user", channel: "text", text: prompt)
+            await taskStore?.appendHistory(taskID: taskRec?.id, role: "user", channel: isLocalVoiceMode ? "voice" : "text", text: prompt)
 
             // Start recording if enabled
             if preferences.recordingConfig.enabled {
@@ -383,22 +506,30 @@ public final class DesktopSession {
                 statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
                 let captureTs = SessionTimestamp()
                 let frame = try await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
-                desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.pictureSize)
+                desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
                 statistics.sentFrames += 1
 
                 let axPresentation = preferences.includeAccessibilityTree
                     ? axInspector.captureFrontmostPresentation()
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
+                latestAXContext = axPresentation.text
 
                 let memoryText = await taskStore?.memoryPromptSummary() ?? ""
+                let queuedLines = queuedTasks.map { "- Queued #\($0.id): \($0.title)" }.joined(separator: "\n")
+                let activeSummary = [
+                    taskRec.map { "- Active #\($0.id): \($0.title)" },
+                    queuedLines.isEmpty ? nil : queuedLines
+                ].compactMap { $0 }.joined(separator: "\n")
+
                 let systemPrompt = SkydiveSystemPrompt.build(
-                    pictureSize: frame.pictureSize,
+                    pictureSize: frame.primaryViewportSize,
                     displayBounds: frame.displayBounds,
                     cursorSpeed: preferences.inputSettings.cursorSpeed,
                     symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
                     customInstructions: profile.customInstructions,
                     memorySummary: memoryText,
-                    activeTasksSummary: taskRec.map { "#\($0.id): \($0.title)" } ?? ""
+                    activeTasksSummary: activeSummary,
+                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? ""
                 )
 
                 let turn = try await client.sendTurn(
@@ -445,6 +576,7 @@ public final class DesktopSession {
                             captureTs: captureTs,
                             readyTs: readyTs,
                             focus: axPresentation.focus,
+                            latestFrame: frame,
                             taskID: taskRec?.id
                         )
                         pendingToolFeedback.append((call.id, call.name, result.message))
@@ -463,6 +595,7 @@ public final class DesktopSession {
                             captureTs: captureTs,
                             readyTs: readyTs,
                             focus: axPresentation.focus,
+                            latestFrame: frame,
                             taskID: taskRec?.id
                         )
                         if result.didStop {
@@ -506,17 +639,36 @@ public final class DesktopSession {
 
         if let taskRec {
             try? await taskStore?.updateTask(id: taskRec.id, state: .done, completionSummary: summary)
-            await reloadTasksAndNotes()
         }
-        runState = .idle
-        statusHeadline = summary.isEmpty ? "Done" : String(summary.prefix(80))
+        activeTask = nil
+        await reloadTasksAndNotes()
+
+        // Optional local spoken summary when using Qwen ASR Voice Mode
+        if isLocalVoiceMode && preferences.localVoiceASR.speakReplies && !summary.isEmpty {
+            localSpeaker.speak(summary)
+        }
+
+        // Auto-promote the next queued task if present
+        if let nextTask = await taskStore?.nextQueuedTask() {
+            log.append(channel: .system, title: "Starting next queued task #\(nextTask.id)", detail: nextTask.title)
+            startTextVisionTask(prompt: nextTask.request, existingTask: nextTask)
+            return
+        }
+
+        if isLocalVoiceMode && isVoiceActive {
+            runState = .listening
+            statusHeadline = "Listening (Qwen3-ASR)…"
+        } else {
+            runState = .idle
+            statusHeadline = summary.isEmpty ? "Done" : String(summary.prefix(80))
+        }
         if !summary.isEmpty {
             lastAssistantReply = summary
         }
         sounds.play(.confirm)
     }
 
-    // MARK: - Guarded Single Action Execution
+    // MARK: - Guarded Single Action Execution (Layer 1 + Layer 2 LLM Guardian)
 
     private struct ActionOutcome {
         let message: String
@@ -530,6 +682,7 @@ public final class DesktopSession {
         captureTs: SessionTimestamp,
         readyTs: SessionTimestamp,
         focus: FocusedAppSnapshot?,
+        latestFrame: CapturedFrame?,
         taskID: Int?
     ) async -> ActionOutcome {
         if case .stop(let summary) = action {
@@ -542,15 +695,51 @@ public final class DesktopSession {
             return ActionOutcome(message: output, didStop: false, stopSummary: nil)
         }
 
-        // Evaluate with SafetyGuardian
-        let assessment = SafetyGuardian.evaluate(
+        if case .switchDisplay(let identifier) = action {
+            let msg = switchActiveDisplay(identifier: identifier)
+            log.append(channel: .command, title: action.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        // If click targets a bottom multi-display thumbnail slot, switch active display smoothly
+        if case .click(_, _, let maybePt) = action,
+           let pt = maybePt,
+           let slot = latestFrame?.multiDisplayLayout?.hitTestThumbnail(atPicturePoint: pt) {
+            let msg = switchActiveDisplay(identifier: slot.displayUUID)
+            log.append(channel: .command, title: "Switched display via thumbnail", detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        // Two-Layer Safety Guardian evaluation
+        let willCallLLMGuardian = preferences.safetyStrictness != .off
+            && preferences.guardianModel.enabled
+            && SafetyGuardian.isMutatingAction(action)
+        if willCallLLMGuardian {
+            statusHeadline = "Checking this action for safety…"
+        }
+
+        let guardianKey = preferences.apiKey(for: preferences.selectedProfileID)
+        let assessment = await guardianClient.assess(
             action: action,
+            userGoal: currentGoalPrompt,
             focus: focus,
-            strictness: preferences.safetyStrictness
+            accessibilityContext: latestAXContext,
+            latestFrame: latestFrame,
+            strictness: preferences.safetyStrictness,
+            config: preferences.guardianModel,
+            apiKey: guardianKey
         )
 
+        if assessment.source == .semanticLLM, let ms = assessment.latencyMs {
+            log.append(
+                channel: .safety,
+                title: "Guardian [\(assessment.verdict.rawValue)] (\(Int(ms))ms)",
+                detail: "\(assessment.actionSummary) — \(assessment.reason)"
+            )
+        }
+
         if assessment.verdict == .requiresApproval {
-            statusHeadline = "Checking action for safety…"
+            statusHeadline = "Safety check required…"
             log.append(channel: .safety, title: "Approval required: \(assessment.actionSummary)", detail: assessment.reason)
             let approved = await requestGuardianApproval(assessment)
             if !approved {
@@ -588,6 +777,33 @@ public final class DesktopSession {
             log.append(channel: .error, title: "Command failed: \(action.humanSummary)", detail: error.localizedDescription)
             return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
         }
+    }
+
+    private func switchActiveDisplay(identifier: String) -> String {
+        let displays = DisplaySelection.currentDisplays()
+        guard !displays.isEmpty else { return "No displays available." }
+
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched: LocalDisplayInfo?
+        if let idx = Int(trimmed), idx >= 1, idx <= displays.count {
+            matched = displays[idx - 1]
+        } else if let byUUID = displays.first(where: { $0.uuid.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            matched = byUUID
+        } else {
+            matched = displays.first(where: { $0.name.localizedCaseInsensitiveContains(trimmed) })
+        }
+
+        guard let target = matched else {
+            return "Display \"\(trimmed)\" not found. Available: \(displays.map(\.name).joined(separator: ", "))"
+        }
+
+        preferences.captureSettings.preferredDisplayUUID = target.uuid
+        if let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target.id
+        }) {
+            drawingOverlay.attach(to: screen)
+        }
+        return "Switched active display to \(target.name) (\(Int(target.bounds.width))×\(Int(target.bounds.height)))."
     }
 
     private func requestGuardianApproval(_ assessment: GuardianAssessment) async -> Bool {
@@ -645,21 +861,11 @@ public final class DesktopSession {
         }
     }
 
-    // MARK: - Live Voice + Video Realtime Mode
+    // MARK: - Live Voice Mode (Native Realtime WebSocket OR Local Qwen3-ASR + Hydrogen)
 
     public func startVoiceMode() {
         applyPreferencesToSubsystems()
         let profile = preferences.activeProfile
-        guard profile.provider.supportsNativeVoiceStream else {
-            noticeMessage = "Select OpenAI Realtime or Gemini Live in Settings → Providers for live voice streaming."
-            return
-        }
-
-        let apiKey = preferences.apiKey(for: profile.id)
-        guard !apiKey.isEmpty else {
-            noticeMessage = "Add an API key for \(profile.name) in Settings → Providers."
-            return
-        }
 
         guard permissions.snapshot.microphone else {
             permissions.request(.microphone)
@@ -673,8 +879,26 @@ public final class DesktopSession {
             return
         }
 
+        // Route 1: Local Qwen3-ASR Voice Mode for any non-realtime LLM (e.g. Gemini Hydrogen / OpenRouter Free)
+        if !profile.provider.supportsNativeVoiceStream {
+            guard preferences.localVoiceASR.enabled else {
+                noticeMessage = "Enable Local Qwen3-ASR Voice in Settings → Local Mac, or choose a Realtime voice model."
+                return
+            }
+            startLocalQwenVoiceMode()
+            return
+        }
+
+        // Route 2: Native Realtime WebSocket (OpenAI Realtime / Gemini Live)
+        let apiKey = preferences.apiKey(for: profile.id)
+        guard !apiKey.isEmpty else {
+            noticeMessage = "Add an API key for \(profile.name) in Settings → Providers."
+            return
+        }
+
         sounds.play(.voiceStart)
         isVoiceActive = true
+        isLocalVoiceMode = false
         runState = .connecting
         glassForm = .collapsed
         statusHeadline = "Starting voice…"
@@ -689,21 +913,22 @@ public final class DesktopSession {
             do {
                 try await self.screenCapture.start(settings: self.preferences.captureSettings)
                 let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
-                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.pictureSize)
+                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
 
                 let memoryText = await self.taskStore?.memoryPromptSummary() ?? ""
                 let systemPrompt = SkydiveSystemPrompt.build(
-                    pictureSize: frame.pictureSize,
+                    pictureSize: frame.primaryViewportSize,
                     displayBounds: frame.displayBounds,
                     cursorSpeed: self.preferences.inputSettings.cursorSpeed,
                     symbolicHotKeysEnabled: self.preferences.inputSettings.symbolicHotKeysEnabled,
                     customInstructions: profile.customInstructions,
                     memorySummary: memoryText,
-                    activeTasksSummary: ""
+                    activeTasksSummary: "",
+                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? ""
                 )
 
                 try self.audioEngine.start(targetSampleRate: profile.provider.audioSampleRate)
-                try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.pictureSize) { [weak self] event in
+                try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
                     Task { @MainActor in
                         self?.handleRealtimeEvent(event)
                     }
@@ -717,11 +942,73 @@ public final class DesktopSession {
         }
     }
 
+    private func startLocalQwenVoiceMode() {
+        sounds.play(.voiceStart)
+        utteranceAccumulator.reset()
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
+        isVoiceActive = true
+        isLocalVoiceMode = true
+        isTranscribingLocalVoice = false
+        runState = .listening
+        glassForm = .collapsed
+        statusHeadline = "Listening (Qwen3-ASR)…"
+        noticeMessage = nil
+        desktopInput.resetCancellation()
+
+        do {
+            try audioEngine.start(targetSampleRate: 16_000)
+            log.append(
+                channel: .system,
+                title: "Local Qwen3-ASR voice listening",
+                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)"
+            )
+        } catch {
+            stopVoiceMode(playSound: false)
+            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
+            runState = .error
+            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
+        }
+    }
+
+    private func handleLocalVoiceUtterance(_ pcm16Data: Data, sampleRate: Int) async {
+        guard !pcm16Data.isEmpty else { return }
+        isTranscribingLocalVoice = true
+        statusHeadline = "Transcribing voice (Qwen3-ASR)…"
+        defer { isTranscribingLocalVoice = false }
+
+        do {
+            let transcript = try await localASRClient.transcribe(
+                pcm16Data: pcm16Data,
+                sampleRate: sampleRate,
+                settings: preferences.localVoiceASR,
+                contextPrompt: preferences.activeProfile.name
+            )
+            guard !transcript.isEmpty else {
+                if isVoiceActive && runState != .working {
+                    statusHeadline = "Listening (Qwen3-ASR)…"
+                }
+                return
+            }
+            log.append(channel: .user, title: "🎙️ \(transcript)")
+            submitPrompt(transcript)
+        } catch {
+            noticeMessage = error.localizedDescription
+            log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
+            if isVoiceActive && runState != .working {
+                statusHeadline = "Listening (Qwen3-ASR)…"
+            }
+        }
+    }
+
     public func stopVoiceMode(playSound: Bool = true) {
         if playSound { sounds.play(.voiceEnd) }
         isVoiceActive = false
+        isLocalVoiceMode = false
+        isTranscribingLocalVoice = false
         speechLevel = 0
         isUserSpeaking = false
+        utteranceAccumulator.reset()
+        localSpeaker.stop()
         audioEngine.stop()
         cursorOverlay.hide()
         Task {
@@ -768,6 +1055,7 @@ public final class DesktopSession {
                     captureTs: now,
                     readyTs: now,
                     focus: focus,
+                    latestFrame: screenCapture.currentLatestFrame,
                     taskID: activeTask?.id
                 )
                 await realtimeTransceiver?.sendToolOutput(callID: call.id, name: call.name, output: outcome.message)
@@ -801,7 +1089,10 @@ public final class DesktopSession {
 
     public func reloadTasksAndNotes() async {
         guard let taskStore else { return }
-        recentTasks = await taskStore.listTasks(limit: 40)
+        let allTasks = await taskStore.listTasks(limit: 50)
+        recentTasks = allTasks
+        queuedTasks = allTasks.filter { $0.state == .queued }.reversed()
+        pausedTasks = allTasks.filter { $0.state == .paused }
         savedNotes = await taskStore.listNotes()
     }
 
@@ -813,6 +1104,6 @@ public final class DesktopSession {
     public func resetMemory() async {
         try? await taskStore?.resetMemoryAndCompletedTasks()
         await reloadTasksAndNotes()
-        log.append(channel: .system, title: "Reset Skydive's memory and completed tasks")
+        log.append(channel: .system, title: "Memory and completed tasks reset")
     }
 }

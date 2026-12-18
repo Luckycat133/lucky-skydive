@@ -24,6 +24,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     public var jpegQuality: Double
     public var includeSkydiveUI: Bool
     public var compositeCursor: Bool
+    public var includeMultiDisplayStrip: Bool
     public var codec: DesktopCodec
 
     public init(
@@ -33,6 +34,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         jpegQuality: Double = 0.72,
         includeSkydiveUI: Bool = false,
         compositeCursor: Bool = true,
+        includeMultiDisplayStrip: Bool = true,
         codec: DesktopCodec = .jpeg
     ) {
         self.preferredDisplayUUID = preferredDisplayUUID
@@ -41,6 +43,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         self.jpegQuality = jpegQuality
         self.includeSkydiveUI = includeSkydiveUI
         self.compositeCursor = compositeCursor
+        self.includeMultiDisplayStrip = includeMultiDisplayStrip
         self.codec = codec
     }
 }
@@ -53,6 +56,7 @@ public struct CapturedFrame: Sendable {
     public let displayUUID: String
     public let cursorLocation: CGPoint
     public let timestamp: SessionTimestamp
+    public let multiDisplayLayout: DisplayStripLayout?
 
     public init(
         jpegData: Data,
@@ -61,7 +65,8 @@ public struct CapturedFrame: Sendable {
         displayID: CGDirectDisplayID,
         displayUUID: String,
         cursorLocation: CGPoint,
-        timestamp: SessionTimestamp = SessionTimestamp()
+        timestamp: SessionTimestamp = SessionTimestamp(),
+        multiDisplayLayout: DisplayStripLayout? = nil
     ) {
         self.jpegData = jpegData
         self.pictureSize = pictureSize
@@ -70,19 +75,26 @@ public struct CapturedFrame: Sendable {
         self.displayUUID = displayUUID
         self.cursorLocation = cursorLocation
         self.timestamp = timestamp
+        self.multiDisplayLayout = multiDisplayLayout
     }
 
     public var base64JPEG: String {
         jpegData.base64EncodedString()
     }
 
+    /// The primary viewport size (excluding any bottom multi-display thumbnail strip).
+    public var primaryViewportSize: CGSize {
+        multiDisplayLayout?.primaryViewportSize ?? pictureSize
+    }
+
     /// Maps a point in encoded picture pixel coordinates to macOS global desktop points.
     public func desktopPoint(fromPicturePoint point: CGPoint) -> CGPoint {
-        guard pictureSize.width > 0, pictureSize.height > 0 else {
+        let vp = primaryViewportSize
+        guard vp.width > 0, vp.height > 0 else {
             return displayBounds.origin
         }
-        let nx = point.x / pictureSize.width
-        let ny = point.y / pictureSize.height
+        let nx = point.x / vp.width
+        let ny = point.y / vp.height
         return CGPoint(
             x: displayBounds.minX + nx * displayBounds.width,
             y: displayBounds.minY + ny * displayBounds.height
@@ -214,18 +226,51 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         config.showsCursor = settings.compositeCursor
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        guard let jpeg = encodeJPEG(cgImage: cgImage, quality: settings.jpegQuality) else {
+        var finalImage = cgImage
+        var stripLayout: DisplayStripLayout?
+
+        let allDisplays = DisplaySelection.currentDisplays()
+        if settings.includeMultiDisplayStrip && allDisplays.count > 1 {
+            var imagesByID: [CGDirectDisplayID: CGImage] = [targetInfo.id: cgImage]
+            for other in allDisplays where other.id != targetInfo.id {
+                if let scOther = content.displays.first(where: { $0.displayID == other.id }) {
+                    let otherFilter = SCContentFilter(display: scOther, excludingApplications: excludedApps, exceptingWindows: [])
+                    let thumbCfg = SCStreamConfiguration()
+                    let thumbSize = Self.scaledDimensions(source: other.bounds.size, maxDimension: 360)
+                    thumbCfg.width = Int(thumbSize.width)
+                    thumbCfg.height = Int(thumbSize.height)
+                    thumbCfg.showsCursor = false
+                    if let otherImg = try? await SCScreenshotManager.captureImage(contentFilter: otherFilter, configuration: thumbCfg) {
+                        imagesByID[other.id] = otherImg
+                    }
+                }
+            }
+            let pointerDisplayID = DisplaySelection.displayContainingPointer()?.id ?? targetInfo.id
+            if let composed = MultiDisplayComposer.compose(
+                primaryImage: cgImage,
+                primaryDisplay: targetInfo,
+                allDisplays: allDisplays,
+                imagesByDisplayID: imagesByID,
+                pointerDisplayID: pointerDisplayID
+            ) {
+                finalImage = composed.image
+                stripLayout = composed.layout
+            }
+        }
+
+        guard let jpeg = encodeJPEG(cgImage: finalImage, quality: settings.jpegQuality) else {
             throw SkydiveError.apple("JPEG encoder could not encode the screen.")
         }
 
         let cursor = CGEvent(source: nil)?.location ?? .zero
         let frame = CapturedFrame(
             jpegData: jpeg,
-            pictureSize: CGSize(width: cgImage.width, height: cgImage.height),
+            pictureSize: CGSize(width: finalImage.width, height: finalImage.height),
             displayBounds: targetInfo.bounds,
             displayID: targetInfo.id,
             displayUUID: targetInfo.uuid,
-            cursorLocation: cursor
+            cursorLocation: cursor,
+            multiDisplayLayout: stripLayout
         )
         lock.withLock {
             self.activeDisplay = targetInfo

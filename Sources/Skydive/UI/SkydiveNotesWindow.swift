@@ -62,6 +62,28 @@ struct SkydiveNotesWindowView: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
+                                Spacer(minLength: 4)
+                                if task.state == .paused {
+                                    Button {
+                                        session.resumeTask(task)
+                                    } label: {
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(Color(red: 53/255, green: 102/255, blue: 240/255))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Resume interrupted task")
+                                } else if task.state == .queued {
+                                    Button {
+                                        session.cancelQueuedTask(task)
+                                    } label: {
+                                        Image(systemName: "xmark.circle")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Remove from queue")
+                                }
                             }
                         }
                     }

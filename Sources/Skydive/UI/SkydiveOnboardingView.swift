@@ -160,6 +160,7 @@ struct SkydiveOnboardingView: View {
 
     @State private var step: Step = .welcome
     @State private var apiKeyInput: String = ""
+    @State private var receiptFold: Double = 0.18
 
     var body: some View {
         ZStack {
@@ -341,17 +342,41 @@ struct SkydiveOnboardingView: View {
             }
 
         case .ready:
-            VStack(spacing: 12) {
-                Text("Active Engine: \(session.preferences.activeProfile.name)")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text("Press \(session.preferences.launcherShortcut.displayString) anytime to summon the floating Liquid Glass capsule, or right-click it for quick settings & model switching.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.82))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 10) {
+                ReceiptPaperMetalView(
+                    foldProgress: Float(receiptFold),
+                    engineName: session.preferences.activeProfile.model,
+                    guardianModel: session.preferences.guardianModel.enabled ? session.preferences.guardianModel.model : "Rules Only",
+                    voiceEngine: session.preferences.localVoiceASR.enabled ? "Qwen3-ASR" : "Native Live"
+                )
+                .frame(width: 300, height: 186)
+                .shadow(color: Color.black.opacity(0.32), radius: 14, y: 6)
+
+                HStack(spacing: 10) {
+                    Text("Crease")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.72))
+                    Slider(value: $receiptFold, in: 0...0.85)
+                        .frame(width: 140)
+                    Spacer()
+                    Button {
+                        if session.annotationCount > 0 {
+                            session.clearAnnotations()
+                        } else {
+                            session.runOverlaySandboxDemo()
+                        }
+                    } label: {
+                        Label(
+                            session.annotationCount > 0 ? "Clear Overlay Demo" : "Try Live Overlay Demo",
+                            systemImage: session.annotationCount > 0 ? "xmark.circle" : "sparkles"
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
             }
-            .padding(20)
+            .padding(14)
             .frame(maxWidth: .infinity)
             .onboardingGlassCard()
         }

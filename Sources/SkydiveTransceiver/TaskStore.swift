@@ -193,6 +193,61 @@ public actor TaskStore {
         return out
     }
 
+    /// On startup, converts any leftover `.active` tasks (e.g. after crash/quit) into `.paused`
+    /// so the user can resume them cleanly.
+    @discardableResult
+    public func recoverInterruptedTasks() throws -> Int {
+        let now = Date().timeIntervalSince1970
+        let sql = """
+        UPDATE tasks
+        SET state = 'paused',
+            updated_at = ?,
+            completion_summary = COALESCE(completion_summary, 'Paused when Skydive closed — click Resume to continue')
+        WHERE state = 'active';
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastError("prepare recoverInterruptedTasks")
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, now)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastError("step recoverInterruptedTasks")
+        }
+        return Int(sqlite3_changes(db))
+    }
+
+    /// Returns the oldest `.queued` task in FIFO order so multi-task execution promotes cleanly.
+    public func nextQueuedTask() -> SessionTaskRecord? {
+        let sql = "SELECT id, title, request, state, created_at, updated_at, completion_summary FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return SessionTaskRecord(
+            id: Int(sqlite3_column_int64(stmt, 0)),
+            title: colText(stmt, 1),
+            request: colText(stmt, 2),
+            state: TaskLifecycleState(rawValue: colText(stmt, 3)) ?? .queued,
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
+            completionSummary: sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : colText(stmt, 6)
+        )
+    }
+
+    public func deleteTask(id: Int) throws {
+        let sql = "DELETE FROM tasks WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastError("prepare deleteTask")
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(id))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastError("step deleteTask")
+        }
+    }
+
     // MARK: - VFS Memory Notes
 
     public func listNotes() -> [NoteFileRecord] {

@@ -4,7 +4,9 @@ import Foundation
 import QuartzCore
 
 /// Full-screen click-through transparent annotation & raster ink overlay mirroring
-/// `DesktopControl.DesktopDrawingOverlay`, `NativePlatterGlass`, and `RasterInkView`.
+/// `DesktopControl.DesktopDrawingOverlay`, `NativePlatterGlass`, `RasterInkView`,
+/// `InkMotion` animated playback, ink selection copy/cut/paste, and per-annotation
+/// hover-revealed `GlassCloseSurface` (`InkClosePanel`).
 @MainActor
 public final class DesktopDrawingOverlay {
     public var onAnnotationsChanged: ((Int) -> Void)?
@@ -13,8 +15,13 @@ public final class DesktopDrawingOverlay {
 
     private var panel: NSPanel?
     private var canvasView: DrawingCanvasView?
+    private var closePanel: GlassClosePanel?
     private var activeScreen: NSScreen?
     private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+
+    private var hoverGlobalMonitor: Any?
+    private var hoverLocalMonitor: Any?
+    private var hoveredAnnotationID: String?
 
     public init() {}
 
@@ -55,11 +62,24 @@ public final class DesktopDrawingOverlay {
         win.contentView = view
         win.orderFrontRegardless()
 
+        let closer = GlassClosePanel()
+        closer.onCloseClicked = { [weak self] in
+            guard let self, let targetID = self.hoveredAnnotationID else { return }
+            self.clear(id: targetID)
+            self.hideHoverClose()
+        }
+
         self.panel = win
         self.canvasView = view
+        self.closePanel = closer
     }
 
     public func detach() {
+        stopHoverMonitoring()
+        closePanel?.orderOut(nil)
+        closePanel = nil
+        hoveredAnnotationID = nil
+        canvasView?.stopAnimations()
         panel?.orderOut(nil)
         panel = nil
         canvasView = nil
@@ -70,36 +90,210 @@ public final class DesktopDrawingOverlay {
         if panel == nil { attach() }
         guard let view = canvasView else { return }
         view.addOrUpdateDrawing(drawing, displayBounds: displayBounds)
-        onAnnotationsChanged?(view.totalItemCount)
+        syncMonitoringAndNotify()
     }
 
     public func addInkStroke(_ stroke: InkStrokeCommand, pictureSize: CGSize) {
         if panel == nil { attach() }
         guard let view = canvasView else { return }
-        view.addInkStroke(stroke, pictureSize: pictureSize, smoothing: smoothingEnabled)
-        onAnnotationsChanged?(view.totalItemCount)
+        view.addInkStroke(
+            stroke,
+            pictureSize: pictureSize,
+            smoothing: smoothingEnabled,
+            speedMultiplier: rasterSpeedMultiplier
+        )
+        syncMonitoringAndNotify()
     }
 
     public func clear(id: String? = nil) {
         guard let view = canvasView else { return }
         if let id {
-            view.removeDrawing(id: id)
+            view.removeItem(id: id)
+            if hoveredAnnotationID == id {
+                hideHoverClose()
+            }
         } else {
             view.clearAll()
+            hideHoverClose()
         }
-        onAnnotationsChanged?(view.totalItemCount)
+        syncMonitoringAndNotify()
+    }
+
+    // MARK: - Per-Annotation Hover Close (`GlassCloseSurface`)
+
+    private func syncMonitoringAndNotify() {
+        let count = canvasView?.totalItemCount ?? 0
+        if count > 0 {
+            startHoverMonitoringIfNeeded()
+        } else {
+            stopHoverMonitoring()
+            hideHoverClose()
+        }
+        onAnnotationsChanged?(count)
+    }
+
+    private func startHoverMonitoringIfNeeded() {
+        guard hoverGlobalMonitor == nil else { return }
+        hoverGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            Task { @MainActor in
+                self?.evaluateHoverAtCurrentPointer()
+            }
+        }
+        hoverLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            self?.evaluateHoverAtCurrentPointer()
+            return event
+        }
+    }
+
+    private func stopHoverMonitoring() {
+        if let m = hoverGlobalMonitor {
+            NSEvent.removeMonitor(m)
+            hoverGlobalMonitor = nil
+        }
+        if let m = hoverLocalMonitor {
+            NSEvent.removeMonitor(m)
+            hoverLocalMonitor = nil
+        }
+    }
+
+    private func evaluateHoverAtCurrentPointer() {
+        guard let panel, let view = canvasView, let closer = closePanel, view.totalItemCount > 0 else {
+            hideHoverClose()
+            return
+        }
+
+        let mouseScreen = NSEvent.mouseLocation
+        // Keep close button visible while pointer is over the close button itself
+        if closer.isVisible, closer.frame.insetBy(dx: -8, dy: -8).contains(mouseScreen) {
+            return
+        }
+
+        guard panel.frame.contains(mouseScreen) else {
+            hideHoverClose()
+            return
+        }
+
+        // Convert AppKit bottom-left screen coordinate into flipped canvas top-left coordinate
+        let localX = mouseScreen.x - panel.frame.minX
+        let localY = panel.frame.maxY - mouseScreen.y
+        let localPt = CGPoint(x: localX, y: localY)
+
+        if let hit = view.hitTestAnnotation(at: localPt) {
+            hoveredAnnotationID = hit.id
+            // Place 26x26 glass close button near top-right of the annotation bounds
+            let btnSize: CGFloat = 26
+            let screenX = min(panel.frame.maxX - btnSize - 6, max(panel.frame.minX + 6, panel.frame.minX + hit.bounds.maxX - btnSize * 0.45))
+            let screenY = min(panel.frame.maxY - btnSize - 6, max(panel.frame.minY + 6, panel.frame.maxY - hit.bounds.minY - btnSize * 0.55))
+            closer.setFrame(CGRect(x: screenX, y: screenY, width: btnSize, height: btnSize), display: true)
+            if !closer.isVisible {
+                closer.orderFrontRegardless()
+            }
+        } else {
+            hideHoverClose()
+        }
+    }
+
+    private func hideHoverClose() {
+        hoveredAnnotationID = nil
+        closePanel?.orderOut(nil)
     }
 }
 
+// MARK: - Clickable Floating Glass Close Button (`GlassCloseSurface` / `InkClosePanel`)
+
+private final class GlassClosePanel: NSPanel {
+    var onCloseClicked: (() -> Void)?
+
+    init() {
+        super.init(
+            contentRect: CGRect(x: 0, y: 0, width: 26, height: 26),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        ignoresMouseEvents = false
+        level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isReleasedWhenClosed = false
+
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: 26, height: 26))
+        container.wantsLayer = true
+
+        let bgView: NSView
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: container.bounds)
+            glass.cornerRadius = 13
+            glass.tintColor = NSColor(white: 0.12, alpha: 0.35)
+            bgView = glass
+        } else {
+            let effect = NSVisualEffectView(frame: container.bounds)
+            effect.material = .hudWindow
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = 13
+            effect.layer?.masksToBounds = true
+            effect.layer?.borderWidth = 0.8
+            effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+            bgView = effect
+        }
+        bgView.autoresizingMask = [.width, .height]
+        container.addSubview(bgView)
+
+        let button = NSButton(frame: container.bounds)
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.title = ""
+        let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss annotation")?
+            .withSymbolConfiguration(.init(pointSize: 10.5, weight: .bold))
+        button.image = img
+        button.contentTintColor = .white
+        button.target = self
+        button.action = #selector(handleClick)
+        container.addSubview(button)
+
+        self.contentView = container
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    @objc private func handleClick() {
+        onCloseClicked?()
+    }
+}
+
+// MARK: - Canvas Renderer with Animated `InkMotion`, Selection Copy/Cut/Paste, & Hit-Testing
+
 private final class DrawingCanvasView: NSView {
+    struct AnimatedInkEntry {
+        let id: String
+        var stroke: InkStrokeCommand
+        var mappedPoints: [CGPoint]
+        var progress: CGFloat      // 0...1 animated playback progress
+        var durationSeconds: Double
+        var startedAt: CFTimeInterval
+        var smoothed: Bool
+    }
+
     private var drawings: [DesktopDrawing] = []
-    private var inkStrokes: [(stroke: InkStrokeCommand, mappedPoints: [CGPoint])] = []
+    private var inkStrokes: [AnimatedInkEntry] = []
+    private var inkClipboard: [AnimatedInkEntry] = []
     private var platterViews: [String: NSView] = [:]
+    private var animationTimer: Timer?
 
     override var isFlipped: Bool { true }
 
     var totalItemCount: Int {
         drawings.count + inkStrokes.count
+    }
+
+    func stopAnimations() {
+        animationTimer?.invalidate()
+        animationTimer = nil
     }
 
     func addOrUpdateDrawing(_ drawing: DesktopDrawing, displayBounds: CGRect) {
@@ -112,15 +306,22 @@ private final class DrawingCanvasView: NSView {
         needsDisplay = true
     }
 
-    func removeDrawing(id: String) {
+    func removeItem(id: String) {
         drawings.removeAll { $0.id == id }
+        inkStrokes.removeAll { $0.id == id }
         platterViews[id]?.removeFromSuperview()
         platterViews.removeValue(forKey: id)
         needsDisplay = true
     }
 
-    func addInkStroke(_ stroke: InkStrokeCommand, pictureSize: CGSize, smoothing: Bool) {
+    func addInkStroke(
+        _ stroke: InkStrokeCommand,
+        pictureSize: CGSize,
+        smoothing: Bool,
+        speedMultiplier: Double
+    ) {
         let mapped = stroke.points.map { mapPoint($0, pictureSize: pictureSize) }
+
         if stroke.tool == .eraser {
             let eraserRadius = CGFloat(stroke.size ?? 24)
             inkStrokes.removeAll { entry in
@@ -128,13 +329,115 @@ private final class DrawingCanvasView: NSView {
                     mapped.contains { hypot($0.x - pt.x, $0.y - pt.y) <= eraserRadius }
                 }
             }
-        } else {
-            inkStrokes.append((stroke, mapped))
+            needsDisplay = true
+            return
+        }
+
+        if stroke.tool == .selection {
+            handleSelectionCommand(stroke, mapped: mapped, pictureSize: pictureSize)
+            needsDisplay = true
+            return
+        }
+
+        let pathLen = Self.polylineLength(mapped)
+        let effectiveSpeed = max(0.5, (stroke.speed ?? 1.0) * speedMultiplier)
+        // Natural pen playback speed ~420 pt/s * multiplier, clamped to [0.16s, 1.6s]
+        let duration = stroke.instant || mapped.count <= 1
+            ? 0.0
+            : min(1.6, max(0.16, Double(pathLen) / (420.0 * effectiveSpeed)))
+
+        let entry = AnimatedInkEntry(
+            id: stroke.id,
+            stroke: stroke,
+            mappedPoints: mapped,
+            progress: duration <= 0 ? 1.0 : 0.0,
+            durationSeconds: duration,
+            startedAt: CACurrentMediaTime(),
+            smoothed: smoothing
+        )
+        inkStrokes.append(entry)
+        if duration > 0 {
+            ensureAnimationTimer()
         }
         needsDisplay = true
     }
 
+    private func handleSelectionCommand(_ stroke: InkStrokeCommand, mapped: [CGPoint], pictureSize: CGSize) {
+        let op = stroke.selectionOperation ?? .copy
+        switch op {
+        case .copy, .cut:
+            guard let selRect = Self.boundingRect(of: mapped, padding: 8) else { return }
+            let matched = inkStrokes.filter { entry in
+                entry.mappedPoints.contains { selRect.contains($0) }
+            }
+            inkClipboard = matched
+            if op == .cut {
+                let ids = Set(matched.map(\.id))
+                inkStrokes.removeAll { ids.contains($0.id) }
+            }
+
+        case .paste:
+            guard !inkClipboard.isEmpty else { return }
+            let targetAnchor: CGPoint
+            if let off = stroke.pasteOffset {
+                targetAnchor = mapPoint(off, pictureSize: pictureSize)
+            } else if let first = mapped.first {
+                targetAnchor = first
+            } else {
+                targetAnchor = CGPoint(x: 32, y: 32)
+            }
+
+            let allPts = inkClipboard.flatMap(\.mappedPoints)
+            let sourceOrigin = Self.boundingRect(of: allPts, padding: 0)?.origin ?? .zero
+            let dx = targetAnchor.x - sourceOrigin.x
+            let dy = targetAnchor.y - sourceOrigin.y
+
+            for var item in inkClipboard {
+                let newID = UUID().uuidString
+                item.stroke.id = newID
+                let shifted = item.mappedPoints.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                inkStrokes.append(AnimatedInkEntry(
+                    id: newID,
+                    stroke: item.stroke,
+                    mappedPoints: shifted,
+                    progress: 1.0,
+                    durationSeconds: 0,
+                    startedAt: CACurrentMediaTime(),
+                    smoothed: item.smoothed
+                ))
+            }
+        }
+    }
+
+    private func ensureAnimationTimer() {
+        guard animationTimer == nil else { return }
+        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.stepInkAnimations()
+            }
+        }
+    }
+
+    private func stepInkAnimations() {
+        let now = CACurrentMediaTime()
+        var anyActive = false
+        for i in inkStrokes.indices {
+            guard inkStrokes[i].progress < 1.0, inkStrokes[i].durationSeconds > 0 else { continue }
+            let elapsed = now - inkStrokes[i].startedAt
+            let rawT = min(1.0, max(0.0, elapsed / inkStrokes[i].durationSeconds))
+            // Smooth ease-out cubic for natural pen deceleration
+            let eased = 1.0 - pow(1.0 - rawT, 2.4)
+            inkStrokes[i].progress = CGFloat(eased)
+            if rawT < 1.0 { anyActive = true }
+        }
+        needsDisplay = true
+        if !anyActive {
+            stopAnimations()
+        }
+    }
+
     func clearAll() {
+        stopAnimations()
         drawings.removeAll()
         inkStrokes.removeAll()
         for view in platterViews.values {
@@ -142,6 +445,90 @@ private final class DrawingCanvasView: NSView {
         }
         platterViews.removeAll()
         needsDisplay = true
+    }
+
+    func hitTestAnnotation(at pt: CGPoint) -> (id: String, bounds: CGRect)? {
+        // Check topmost ink strokes first, then drawings
+        for entry in inkStrokes.reversed() {
+            if let rect = Self.boundingRect(of: entry.mappedPoints, padding: 14), rect.contains(pt) {
+                return (entry.id, rect)
+            }
+        }
+        for drawing in drawings.reversed() {
+            if let rect = boundingRect(for: drawing), rect.insetBy(dx: -10, dy: -10).contains(pt) {
+                return (drawing.id, rect)
+            }
+        }
+        return nil
+    }
+
+    private func boundingRect(for drawing: DesktopDrawing) -> CGRect? {
+        let mapped = drawing.points.map { mapPoint($0, pictureSize: drawing.pictureSize) }
+        switch drawing.kind {
+        case .circle, .arc:
+            guard let center = mapped.first else { return nil }
+            let scaleX = (drawing.pictureSize?.width ?? bounds.width) > 0
+                ? bounds.width / (drawing.pictureSize?.width ?? bounds.width) : 1.0
+            let r = CGFloat(drawing.radius ?? 28.0) * scaleX
+            return CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        case .label:
+            guard let origin = mapped.first, let text = drawing.text else { return nil }
+            let style = drawing.textStyle ?? .headline
+            let fontSize = CGFloat(drawing.fontSize ?? Double(style.fontSize))
+            let sz = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)])
+            return CGRect(x: origin.x, y: origin.y, width: sz.width + 28, height: sz.height + 14)
+        default:
+            return Self.boundingRect(of: mapped, padding: 6)
+        }
+    }
+
+    private static func boundingRect(of points: [CGPoint], padding: CGFloat) -> CGRect? {
+        guard let first = points.first else { return nil }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points.dropFirst() {
+            minX = min(minX, p.x); maxX = max(maxX, p.x)
+            minY = min(minY, p.y); maxY = max(maxY, p.y)
+        }
+        return CGRect(
+            x: minX - padding,
+            y: minY - padding,
+            width: max(20, maxX - minX + padding * 2),
+            height: max(20, maxY - minY + padding * 2)
+        )
+    }
+
+    private static func polylineLength(_ points: [CGPoint]) -> CGFloat {
+        guard points.count >= 2 else { return 0 }
+        var total: CGFloat = 0
+        for i in 1..<points.count {
+            total += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        }
+        return total
+    }
+
+    private func partialPoints(_ points: [CGPoint], progress: CGFloat) -> [CGPoint] {
+        guard progress < 0.999, points.count >= 2 else { return points }
+        let total = Self.polylineLength(points)
+        guard total > 0 else { return points }
+        let target = total * max(0, min(1, progress))
+        var out: [CGPoint] = [points[0]]
+        var accum: CGFloat = 0
+        for i in 1..<points.count {
+            let seg = hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+            if accum + seg >= target {
+                let frac = seg > 0 ? (target - accum) / seg : 0
+                let interp = CGPoint(
+                    x: points[i - 1].x + (points[i].x - points[i - 1].x) * frac,
+                    y: points[i - 1].y + (points[i].y - points[i - 1].y) * frac
+                )
+                out.append(interp)
+                break
+            } else {
+                out.append(points[i])
+                accum += seg
+            }
+        }
+        return out
     }
 
     private func mapPoint(_ pt: CGPoint, pictureSize: CGSize?) -> CGPoint {
@@ -231,7 +618,8 @@ private final class DrawingCanvasView: NSView {
             drawPrimitive(drawing, in: ctx)
         }
         for entry in inkStrokes {
-            drawInk(entry.stroke, points: entry.mappedPoints, in: ctx)
+            let pts = partialPoints(entry.mappedPoints, progress: entry.progress)
+            drawInk(entry.stroke, points: pts, smoothed: entry.smoothed, showAnimatedNib: entry.progress < 0.999, in: ctx)
         }
     }
 
@@ -361,7 +749,13 @@ private final class DrawingCanvasView: NSView {
         }
     }
 
-    private func drawInk(_ stroke: InkStrokeCommand, points: [CGPoint], in ctx: CGContext) {
+    private func drawInk(
+        _ stroke: InkStrokeCommand,
+        points: [CGPoint],
+        smoothed: Bool,
+        showAnimatedNib: Bool,
+        in ctx: CGContext
+    ) {
         guard !points.isEmpty else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -393,8 +787,10 @@ private final class DrawingCanvasView: NSView {
 
         ctx.beginPath()
         ctx.move(to: points[0])
-        if points.count == 2 {
-            ctx.addLine(to: points[1])
+        if !smoothed || points.count == 2 {
+            for pt in points.dropFirst() {
+                ctx.addLine(to: pt)
+            }
         } else {
             for i in 1..<(points.count - 1) {
                 let mid = CGPoint(x: (points[i].x + points[i + 1].x) * 0.5, y: (points[i].y + points[i + 1].y) * 0.5)
@@ -405,5 +801,16 @@ private final class DrawingCanvasView: NSView {
             }
         }
         ctx.strokePath()
+
+        // Glowing InkCursor nib moving along the stroke tip during animated InkMotion playback
+        if showAnimatedNib, let tip = points.last {
+            let nibRadius = max(5.5, width * 1.15)
+            ctx.setShadow(offset: .zero, blur: 10, color: color.cgColor)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: CGRect(x: tip.x - nibRadius, y: tip.y - nibRadius, width: nibRadius * 2, height: nibRadius * 2))
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.strokeEllipse(in: CGRect(x: tip.x - nibRadius, y: tip.y - nibRadius, width: nibRadius * 2, height: nibRadius * 2))
+        }
     }
 }

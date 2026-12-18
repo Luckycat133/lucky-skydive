@@ -63,6 +63,16 @@ struct GlassComposerView: View {
         !session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var pillStatusLabel: String {
+        if session.isTranscribingLocalVoice { return "Transcribing…" }
+        if session.runState == .working { return session.statusHeadline }
+        if session.isVoiceActive {
+            if session.isMicrophoneMuted { return "Muted" }
+            return session.isLocalVoiceMode ? "Listening · Qwen ASR" : "Listening"
+        }
+        return session.statusHeadline
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             composerHeader
@@ -107,6 +117,14 @@ struct GlassComposerView: View {
                     onClear: { session.clearAnnotations() }
                 )
                 .transition(.opacity)
+            }
+
+            if !session.queuedTasks.isEmpty {
+                QueuedTasksPlatter(
+                    tasks: session.queuedTasks,
+                    onCancel: { session.cancelQueuedTask($0) }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             if !session.lastAssistantReply.isEmpty && session.glassForm != .orb {
@@ -191,7 +209,7 @@ struct GlassComposerView: View {
                         .frame(width: 16, height: 14)
                 }
 
-                Text(session.isVoiceActive ? (session.isMicrophoneMuted ? "Muted" : "Listening") : session.statusHeadline)
+                Text(pillStatusLabel)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -484,6 +502,18 @@ struct GuardianCardView: View {
                 Text("Safety Check Required")
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
+                Text(assessment.source == .semanticLLM ? "AI Guardian" : "Rule Guard")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(assessment.source == .semanticLLM ? .orange : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.orange.opacity(assessment.source == .semanticLLM ? 0.16 : 0.08), in: Capsule())
+            }
+
+            if let cat = assessment.riskCategory, !cat.isEmpty, cat != "safe" {
+                Text(cat.replacingOccurrences(of: "_", with: " ").capitalized)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.orange.opacity(0.9))
             }
 
             Text(assessment.reason)
@@ -593,6 +623,48 @@ struct AnnotationPillView: View {
         .padding(.vertical, 6)
         .skydiveGlass(in: Capsule())
         .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
+    }
+}
+
+struct QueuedTasksPlatter: View {
+    let tasks: [SessionTaskRecord]
+    let onCancel: (SessionTaskRecord) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                Text("Up Next (\(tasks.count))")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            ForEach(tasks.prefix(3)) { task in
+                HStack(spacing: 8) {
+                    Text(task.title)
+                        .font(.system(size: 12.5))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button {
+                        onCancel(task)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove from queue")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(width: 410, alignment: .leading)
+        .skydiveGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: Color.black.opacity(0.18), radius: 12, y: 5)
     }
 }
 

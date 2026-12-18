@@ -5,10 +5,16 @@ All notable changes to this project will be documented in this file.
 ## [0.1.0] - 2026-12-18
 
 ### Added
-- Initial standalone native macOS Swift/SwiftUI/AppKit/Metal recreation of Skydive across 8 modular SwiftPM targets (`SkydiveSupport`, `SkyPermissions`, `AccessibilitySupport`, `DesktopCapture`, `DesktopControl`, `SkydiveTransceiver`, `Skydive`, `SkydiveHelper`).
-- Metal Liquid-Glass Blossom shader (`BlossomSurface.metal`) reactive to real-time microphone speech envelopes and agent execution states.
-- Three-state floating Glass Composer (`orb`, `collapsed`, `expanded`), Activity Platter stack (`GuardianCard`, `ClickPausePill`, notices, assistant reply), Menu Bar, 5-tab Settings, Session Inspector with AVAS latency timings, SQLite3 Memory & Notes editor, and guided Onboarding.
-- `ScreenCaptureKit` live capture & snapshots, `AVAudioEngine` bidirectional PCM16 voice capture/playback, and optional local MP4 session recording.
-- `DesktopControl` CUA executor with 600pt logarithmic cursor speed presets, symbolic hotkeys, full-screen transparent vector/Liquid-Glass/ink overlays, animated agent cursor ripples, and global `PhysicalInputMonitor` (instant user takeover + double-`Escape` hard stop).
-- Multi-provider BYOK & local model support: OpenAI Realtime WebSocket, Google Gemini Live WebSocket, OpenAI-compatible Vision/Chat (OpenAI / OpenRouter / Ollama / LM Studio), and Anthropic Claude.
-- Packaging script (`scripts/bundle_app.sh`) and entitlements for `Skydive.app` + embedded `SkydiveHelper.app`.
+- Standalone native macOS Swift/SwiftUI/AppKit/Metal recreation of Skydive across 8 modular SwiftPM targets (`SkydiveSupport`, `SkyPermissions`, `AccessibilitySupport`, `DesktopCapture`, `DesktopControl`, `SkydiveTransceiver`, `Skydive`, `SkydiveHelper`).
+- Four runtime-compiled Apple Silicon Metal shaders:
+  - `BlossomSurface.metal`: 6-petal organic Liquid-Glass Blossom with Snell refraction, swirling cobalt/cyan pools, and centered rounded Skydive arrow reactive to speech & working states.
+  - `ParachuteCanopy.metal`: 7-cell 3D ram-air silk parachute canopy & suspension lines for Twilight-Sky Onboarding.
+  - `DockMotionBlur.metal`: 21-tap directional Gaussian shutter blur shader.
+  - `ReceiptPaper.metal`: 3D folding/creased thermal receipt mesh with serrated tear edges and ink texture projection for interactive Onboarding practice.
+- Three-state minimal macOS 26/27 Liquid Glass Composer (`orb`, `collapsed`, `expanded`) with top-anchored auto-height `LauncherPanel`, Activity Platter stack (`GuardianCard`, `ClickPausePill`, `QueuedTasksPlatter`, notices, assistant reply), Menu Bar, 5-tab native grouped Settings, Session Inspector with AVAS latency timings, SQLite3 Memory & Notes editor with one-click resume, and Twilight-Sky Onboarding.
+- **Local Qwen3-ASR Voice Mode** (`LocalQwenASRClient`, `WAVAudioEncoder`, `VoiceUtteranceAccumulator` with 350ms pre-roll & trailing silence commit, optional `LocalVoiceSpeaker` with barge-in interrupt) so non-realtime models like `gemini-4-hydrogen` and OpenRouter `:free` support 100% free local voice control.
+- **Two-Layer Safety Guardian**: 0ms deterministic Layer 1 (`SafetyGuardian`) + Layer 2 Semantic AI Decision Model (`GuardianDecisionClient`, default `gemini-4-auto` on local gateway) auditing mutating actions for prompt injection, irreversible side effects, credential exposure, and goal misalignment.
+- **Full-screen Overlay & Ink Upgrades**: native `NSGlassEffectView` platters, 60fps animated `InkMotion` playback with glowing `InkCursor` nib, ink `selection` copy/cut/paste, and per-annotation hover-revealed clickable `GlassCloseSurface` (`×`).
+- **Multi-Display Thumbnail Strip** (`MultiDisplayComposer`) compositing secondary display thumbnails along the bottom with a red active-mouse outline and `switch_display` / thumbnail-click switching.
+- **Multi-Task Priority Queue & Crash Recovery** in SQLite (`TaskStore`): queues new prompts while working, auto-promotes FIFO on completion, and recovers interrupted `.active` tasks to `.paused` on startup.
+- **Persistent Local Code Signing** (`scripts/setup_local_signing_cert.sh` + updated `scripts/bundle_app.sh --install`): certificate-anchored Designated Requirement eliminating macOS TCC permission resets across rebuilds, with atomic installation to `~/Applications/Skydive.app`.

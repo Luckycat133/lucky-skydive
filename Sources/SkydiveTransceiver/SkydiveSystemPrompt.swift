@@ -12,7 +12,8 @@ public enum SkydiveSystemPrompt {
         symbolicHotKeysEnabled: Bool,
         customInstructions: String,
         memorySummary: String,
-        activeTasksSummary: String
+        activeTasksSummary: String,
+        multiDisplaySummary: String = ""
     ) -> String {
         var sections: [String] = []
 
@@ -39,6 +40,10 @@ public enum SkydiveSystemPrompt {
         5. Keep spoken or written responses concise, natural, and directly actionable. When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
         6. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
         """)
+
+        if !multiDisplaySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append(multiDisplaySummary)
+        }
 
         if !memorySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append("## Persistent Memory & Preferences\n\(memorySummary)")
@@ -149,9 +154,9 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "ink_stroke",
-                "Draw a freehand ink pen or eraser stroke on the screen overlay.",
+                "Draw a freehand ink pen, eraser, or selection copy/cut/paste stroke on the screen overlay.",
                 [
-                    "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "text1"]],
+                    "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "selection", "text1"]],
                     "points": [
                         "type": "array",
                         "items": [
@@ -162,7 +167,10 @@ public enum SkydiveToolSchemas {
                     ],
                     "color": ["type": "string"],
                     "size": ["type": "number"],
-                    "text": ["type": "string"]
+                    "text": ["type": "string"],
+                    "selection_op": ["type": "string", "enum": ["copy", "cut", "paste"]],
+                    "paste_x": ["type": "number"],
+                    "paste_y": ["type": "number"]
                 ],
                 ["points"]
             ),
@@ -171,6 +179,12 @@ public enum SkydiveToolSchemas {
                 "Clear all screen annotations or a specific annotation by ID.",
                 ["id": ["type": "string"]],
                 []
+            ),
+            (
+                "switch_display",
+                "Switch the active captured display when multiple monitors are connected (pass display UUID, 1-based index, or display name).",
+                ["display": ["type": "string"]],
+                ["display"]
             ),
             (
                 "memory_note",

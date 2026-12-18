@@ -1,0 +1,352 @@
+import AVFoundation
+import Foundation
+import SkydiveSupport
+
+public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var baseURL: String
+    public var model: String
+    public var language: String
+    public var silenceCommitMilliseconds: Int
+    public var autoStartLocalServer: Bool
+    public var speakReplies: Bool
+
+    public init(
+        enabled: Bool = true,
+        baseURL: String = "http://127.0.0.1:8990",
+        model: String = "0.6b",
+        language: String = "auto",
+        silenceCommitMilliseconds: Int = 850,
+        autoStartLocalServer: Bool = false,
+        speakReplies: Bool = false
+    ) {
+        self.enabled = enabled
+        self.baseURL = baseURL
+        self.model = model
+        self.language = language
+        self.silenceCommitMilliseconds = silenceCommitMilliseconds
+        self.autoStartLocalServer = autoStartLocalServer
+        self.speakReplies = speakReplies
+    }
+}
+
+public struct LocalQwenASRHealth: Sendable, Equatable {
+    public let isReachable: Bool
+    public let detail: String
+
+    public init(isReachable: Bool, detail: String) {
+        self.isReachable = isReachable
+        self.detail = detail
+    }
+}
+
+/// Encodes mono 16-bit signed little-endian PCM into standard RIFF/WAVE bytes in memory.
+public enum WAVAudioEncoder {
+    public static func encodePCM16Mono(_ pcmData: Data, sampleRate: Int = 16_000) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign = numChannels * (bitsPerSample / 8)
+        let dataSize = UInt32(pcmData.count)
+        let riffChunkSize = UInt32(36) + dataSize
+
+        var wav = Data(capacity: 44 + pcmData.count)
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendLE(&wav, riffChunkSize)
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendLE(&wav, UInt32(16))                        // Subchunk1Size (PCM)
+        appendLE(&wav, UInt16(1))                         // AudioFormat (1 = PCM)
+        appendLE(&wav, numChannels)
+        appendLE(&wav, UInt32(sampleRate))
+        appendLE(&wav, byteRate)
+        appendLE(&wav, blockAlign)
+        appendLE(&wav, bitsPerSample)
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendLE(&wav, dataSize)
+        wav.append(pcmData)
+        return wav
+    }
+
+    private static func appendLE<T: FixedWidthInteger>(_ data: inout Data, _ value: T) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+}
+
+/// Voice Activity Detection utterance accumulator with 350ms pre-roll so leading syllables are preserved.
+public final class VoiceUtteranceAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sampleRate: Int
+    private let bytesPerMillisecond: Int
+    private var silenceCommitMs: Int
+    private let preRollLimitBytes: Int
+    private let minSpeechBytes: Int
+    private let maxUtteranceBytes: Int
+
+    private var preRoll = Data()
+    private var activeBuffer = Data()
+    private var inSpeech = false
+    private var silenceAccumulatedMs: Double = 0
+
+    public init(sampleRate: Int = 16_000, silenceCommitMs: Int = 850) {
+        self.sampleRate = sampleRate
+        self.bytesPerMillisecond = max(1, (sampleRate * 2) / 1000)
+        self.silenceCommitMs = max(300, min(3000, silenceCommitMs))
+        self.preRollLimitBytes = self.bytesPerMillisecond * 350
+        self.minSpeechBytes = self.bytesPerMillisecond * 280
+        self.maxUtteranceBytes = self.bytesPerMillisecond * 30_000
+    }
+
+    public func updateSilenceCommitMs(_ ms: Int) {
+        lock.withLock {
+            silenceCommitMs = max(300, min(3000, ms))
+        }
+    }
+
+    public func reset() {
+        lock.withLock {
+            preRoll.removeAll(keepingCapacity: true)
+            activeBuffer.removeAll(keepingCapacity: true)
+            inSpeech = false
+            silenceAccumulatedMs = 0
+        }
+    }
+
+    /// Feeds one PCM16 chunk and the current VAD speaking state.
+    /// Returns a completed PCM16 utterance when trailing silence exceeds `silenceCommitMs` or max duration is reached.
+    public func append(pcm16Chunk: Data, isSpeaking: Bool) -> Data? {
+        guard !pcm16Chunk.isEmpty else { return nil }
+        return lock.withLock {
+            let chunkMs = Double(pcm16Chunk.count) / Double(bytesPerMillisecond)
+
+            if isSpeaking {
+                if !inSpeech {
+                    inSpeech = true
+                    silenceAccumulatedMs = 0
+                    activeBuffer.removeAll(keepingCapacity: true)
+                    activeBuffer.append(preRoll)
+                    preRoll.removeAll(keepingCapacity: true)
+                } else {
+                    silenceAccumulatedMs = 0
+                }
+                activeBuffer.append(pcm16Chunk)
+                if activeBuffer.count >= maxUtteranceBytes {
+                    let completed = activeBuffer
+                    activeBuffer.removeAll(keepingCapacity: true)
+                    inSpeech = false
+                    silenceAccumulatedMs = 0
+                    return completed
+                }
+                return nil
+            }
+
+            if inSpeech {
+                activeBuffer.append(pcm16Chunk)
+                silenceAccumulatedMs += chunkMs
+                if silenceAccumulatedMs >= Double(silenceCommitMs) {
+                    let completed = activeBuffer
+                    activeBuffer.removeAll(keepingCapacity: true)
+                    inSpeech = false
+                    silenceAccumulatedMs = 0
+                    return completed.count >= minSpeechBytes ? completed : nil
+                }
+                return nil
+            } else {
+                preRoll.append(pcm16Chunk)
+                if preRoll.count > preRollLimitBytes {
+                    preRoll.removeFirst(preRoll.count - preRollLimitBytes)
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Immediately commits any buffered speech (e.g., when user taps the mic button to stop speaking).
+    public func flushIfSpeech() -> Data? {
+        lock.withLock {
+            defer {
+                activeBuffer.removeAll(keepingCapacity: true)
+                preRoll.removeAll(keepingCapacity: true)
+                inSpeech = false
+                silenceAccumulatedMs = 0
+            }
+            guard inSpeech, activeBuffer.count >= minSpeechBytes else { return nil }
+            return activeBuffer
+        }
+    }
+}
+
+/// Client for local Qwen3-ASR HTTP transcription server (`POST /v1/audio/transcriptions`),
+/// enabling 100% local & free voice control paired with Gemini Web API (Hydrogen) or OpenRouter `:free`.
+public actor LocalQwenASRClient {
+    private let session: URLSession
+
+    public init(timeoutSeconds: TimeInterval = 45) {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = timeoutSeconds
+        cfg.timeoutIntervalForResource = timeoutSeconds
+        self.session = URLSession(configuration: cfg)
+    }
+
+    public static func buildMultipartBody(
+        wavData: Data,
+        model: String,
+        language: String,
+        prompt: String,
+        boundary: String
+    ) -> Data {
+        var body = Data()
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+
+        appendField(name: "model", value: model)
+        appendField(name: "language", value: language.isEmpty ? "auto" : language)
+        appendField(name: "response_format", value: "json")
+        if !prompt.isEmpty {
+            appendField(name: "prompt", value: prompt)
+        }
+
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\n".utf8))
+        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        body.append(wavData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return body
+    }
+
+    public func checkHealth(baseURL: String) async -> LocalQwenASRHealth {
+        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(trimmed)/api/dictation/status") else {
+            return LocalQwenASRHealth(isReachable: false, detail: "Invalid Qwen ASR URL")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.8
+        do {
+            let (_, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                return LocalQwenASRHealth(isReachable: true, detail: "Qwen3-ASR online (\(trimmed))")
+            }
+            return LocalQwenASRHealth(isReachable: false, detail: "Unexpected status from \(trimmed)")
+        } catch {
+            return LocalQwenASRHealth(isReachable: false, detail: "Qwen3-ASR offline at \(trimmed)")
+        }
+    }
+
+    public func transcribe(
+        pcm16Data: Data,
+        sampleRate: Int = 16_000,
+        settings: LocalVoiceASRSettings,
+        contextPrompt: String = ""
+    ) async throws -> String {
+        let wavData = WAVAudioEncoder.encodePCM16Mono(pcm16Data, sampleRate: sampleRate)
+        do {
+            return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt)
+        } catch {
+            if settings.autoStartLocalServer, await tryStartLocalServer(baseURL: settings.baseURL) {
+                return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt)
+            }
+            throw error
+        }
+    }
+
+    private func uploadWAV(
+        wavData: Data,
+        settings: LocalVoiceASRSettings,
+        contextPrompt: String
+    ) async throws -> String {
+        let trimmed = settings.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(trimmed)/v1/audio/transcriptions") else {
+            throw SkydiveError.invalidCommand("Invalid Qwen ASR URL: \(settings.baseURL)")
+        }
+
+        let boundary = "SkydiveQwenASR-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.buildMultipartBody(
+            wavData: wavData,
+            model: settings.model,
+            language: settings.language,
+            prompt: contextPrompt,
+            boundary: boundary
+        )
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            throw SkydiveError.providerError(
+                "Local Qwen3-ASR is not reachable at \(trimmed). Start it with `qwen-asr serve --port 8990` or enable Auto-Start in Settings → Local Mac."
+            )
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw SkydiveError.providerError("Non-HTTP response from Qwen3-ASR")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw SkydiveError.providerError("Qwen3-ASR HTTP \(http.statusCode): \(body.prefix(240))")
+        }
+
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let text = json["text"] as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func tryStartLocalServer(baseURL: String) async -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appendingPathComponent(".local/share/qwen-asr/bin/qwen-asr").path,
+            home.appendingPathComponent(".local/bin/qwen-asr").path
+        ]
+        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return false
+        }
+
+        let port = URL(string: baseURL)?.port ?? 8990
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["serve", "--port", "\(port)"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return false }
+
+        // Poll briefly for server readiness (up to 6s)
+        for _ in 0..<12 {
+            try? await Task.sleep(for: .milliseconds(500))
+            let health = await checkHealth(baseURL: baseURL)
+            if health.isReachable { return true }
+        }
+        return false
+    }
+}
+
+/// Optional local spoken reply engine using macOS AVSpeechSynthesizer with instant barge-in interrupt.
+@MainActor
+public final class LocalVoiceSpeaker {
+    private let synthesizer = AVSpeechSynthesizer()
+
+    public init() {}
+
+    public func speak(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stop()
+        let utterance = AVSpeechUtterance(string: String(trimmed.prefix(400)))
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+        synthesizer.speak(utterance)
+    }
+
+    public func stop() {
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+    }
+}

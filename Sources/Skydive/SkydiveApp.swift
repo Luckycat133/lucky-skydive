@@ -25,6 +25,8 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
+
         let launcher = LauncherPanelController(
             session: session,
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
@@ -138,6 +140,45 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    // MARK: - Native App & Edit Menu (Cmd+C/V/X/A, Cmd+, Settings)
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Skydive")
+        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "Memory & Notes…", action: #selector(menuOpenNotes), keyEquivalent: "m")
+        appMenu.addItem(withTitle: "Session Inspector…", action: #selector(menuOpenInspector), keyEquivalent: "i")
+        appMenu.addItem(withTitle: "Setup & Permissions Guide…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        for item in appMenu.items where item.target == nil && item.action != #selector(NSApplication.terminate(_:)) {
+            item.target = self
+        }
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuOpenNotes() { openNotesWindow() }
+    @objc private func menuOpenInspector() { openInspectorWindow() }
+    @objc private func menuOpenOnboarding() { openOnboardingWindow() }
 
     private func makeUtilityWindow<V: View>(title: String, rootView: V, size: NSSize) -> NSWindow {
         let win = NSWindow(

@@ -34,6 +34,14 @@ public final class SkydivePreferences {
         didSet { defaults.set(safetyStrictness.rawValue, forKey: "skydive.safetyStrictness") }
     }
 
+    public var guardianModel: GuardianModelConfig {
+        didSet { saveCodable(guardianModel, key: "skydive.guardianModel") }
+    }
+
+    public var localVoiceASR: LocalVoiceASRSettings {
+        didSet { saveCodable(localVoiceASR, key: "skydive.localVoiceASR") }
+    }
+
     public var captureSettings: ScreenCaptureSettings {
         didSet { saveCodable(captureSettings, key: "skydive.captureSettings") }
     }
@@ -126,6 +134,8 @@ public final class SkydivePreferences {
         self.stopShortcut = Self.loadCodable(from: defaults, key: "skydive.stopShortcut") ?? .defaultStop
         self.opensWithVoice = defaults.bool(forKey: "skydive.opensWithVoice")
         self.safetyStrictness = defaults.string(forKey: "skydive.safetyStrictness").flatMap(SafetyStrictness.init(rawValue:)) ?? .balanced
+        self.guardianModel = Self.loadCodable(from: defaults, key: "skydive.guardianModel") ?? GuardianModelConfig()
+        self.localVoiceASR = Self.loadCodable(from: defaults, key: "skydive.localVoiceASR") ?? LocalVoiceASRSettings()
         self.captureSettings = Self.loadCodable(from: defaults, key: "skydive.captureSettings") ?? ScreenCaptureSettings()
         self.inputSettings = Self.loadCodable(from: defaults, key: "skydive.inputSettings") ?? DesktopInputSettings()
         self.recordingConfig = Self.loadCodable(from: defaults, key: "skydive.recordingConfig") ?? DesktopRecording.Configuration()

@@ -1,6 +1,6 @@
 # Skydive (macOS Native Open-Source Recreation)
 
-An open-source, bring-your-own-key (BYOK) native macOS Swift / SwiftUI / AppKit / Metal recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent.
+An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass.
 
 ## Architecture
 
@@ -9,40 +9,48 @@ Structured into eight Swift Package Manager targets mirroring the modular archit
 | Target | Responsibility |
 | --- | --- |
 | `SkydiveSupport` | Global `CarbonHotKey` registration, XPC shortcut agent/client protocols (`SkydiveShortcutAgent` / `SkydiveShortcutClient`), AVAS latency timestamps, shared types |
-| `SkyPermissions` | Screen Recording, Accessibility, and Microphone permission checks, System Settings deep-links, live polling, and setup guide UI |
+| `SkyPermissions` | Screen Recording, Accessibility, and Microphone permission checks, System Settings deep-links, live polling, and macOS 26+ Liquid Glass setup guide UI |
 | `AccessibilitySupport` | `AXUIElement` tree inspection, pruning/flattening transformations, focused window & selected text tracking, Secure Input detection |
-| `DesktopCapture` | `ScreenCaptureKit` live display streaming & snapshot encoding, multi-display discovery, `AVAudioEngine` microphone PCM16 streaming + voice envelope meter, local `AVAssetWriter` MP4 session recording |
-| `DesktopControl` | Skydive line-DSL & JSON tool parser, `CGEvent` smooth logarithmic cursor/keyboard/symbolic-hotkey executor, pre-click review pacing (`ClickPacing`), full-screen transparent vector/Liquid-Glass/ink overlay (`DesktopDrawingOverlay`), animated agent cursor & click ripples (`SkydiveCursorOverlay`) |
-| `SkydiveTransceiver` | Multi-provider transports (**OpenAI Realtime WebSocket**, **Google Gemini Live WebSocket**, **OpenAI-Compatible Vision/Chat** for OpenAI / OpenRouter / Ollama / LM Studio, **Anthropic Claude**), Keychain credential storage, Skydive system prompt, `SafetyGuardian` pre-execution checks, SQLite3 persistent task & VFS memory store (`memory.md`, `preferences.md`, `task<N>/notes.md`) |
-| `Skydive` | Main native macOS app: Metal Blossom Liquid-Glass shader (`BlossomSurface.metal`), three-state floating Glass Composer (`orb` / `collapsed` / `expanded`), Activity Platter stack (`GuardianCard`, `ClickPausePill`, notices), global `PhysicalInputMonitor` (instant mouse/keyboard revocation + double-`Escape` hard stop), Menu Bar, 5-tab Settings, Session Inspector & AVAS Timing Log, Memory & Notes Editor, Onboarding |
+| `DesktopCapture` | `ScreenCaptureKit` live display streaming & snapshot encoding, multi-display thumbnail strip composition (`MultiDisplayComposer`, red active mouse outline), `AVAudioEngine` PCM16 capture + VAD utterance accumulator + `LocalQwenASRClient` (`POST /v1/audio/transcriptions`) + optional local `AVSpeechSynthesizer` TTS, local `AVAssetWriter` MP4 session recording |
+| `DesktopControl` | Skydive line-DSL & JSON tool parser (14 tools including `switch_display` & ink `selection`), `CGEvent` smooth logarithmic cursor/keyboard/symbolic-hotkey executor, pre-click review pacing (`ClickPacing`), full-screen transparent overlay (`DesktopDrawingOverlay`) with native `NSGlassEffectView` platters, animated `InkMotion` playback + `InkCursor` nib, selection copy/cut/paste, per-annotation hover-revealed `GlassCloseSurface` (`×`), and animated agent cursor ripples (`SkydiveCursorOverlay`) |
+| `SkydiveTransceiver` | Multi-provider transports (**Gemini Web API `gemini-4-hydrogen`**, **OpenRouter `:free` Vision**, **OpenAI Realtime WebSocket**, **Google Gemini Live WebSocket**, **OpenAI-Compatible Vision/Chat**, **Anthropic Claude**, **Ollama**), Keychain credential storage, Skydive system prompt, Two-Layer Safety Guardian (0ms deterministic rules + Layer-2 semantic LLM decision model `GuardianDecisionClient`), SQLite3 persistent task queue, crash recovery, & VFS memory store (`memory.md`, `preferences.md`, `task<N>/notes.md`) |
+| `Skydive` | Main native macOS app: four runtime-compiled Metal shaders (`BlossomSurface.metal`, `ParachuteCanopy.metal`, `DockMotionBlur.metal`, `ReceiptPaper.metal`), three-state minimal Liquid Glass Composer (`orb` / `collapsed` / `expanded`), Activity Platter stack (`GuardianCard`, `ClickPausePill`, `QueuedTasksPlatter`, notices, assistant reply), global `PhysicalInputMonitor` (instant mouse/keyboard revocation + double-`Escape` hard stop), Menu Bar, 5-tab native grouped Settings, Session Inspector & AVAS Timing Log, Memory & Notes Editor with one-click task resume, and twilight-sky Onboarding with 3D Parachute + interactive 3D folding Receipt sandbox |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon holding global shortcut wake/launch registration |
 
 ## Safety & Control
 
 - **Double-press `Escape`** at any time to immediately halt active sessions and release all held keys and mouse buttons.
 - **Physical input takeover**: moving your physical mouse or typing while Skydive is operating instantly pauses automation and returns control to you.
-- **Safety Guardian**: inspects sensitive actions (Secure Input / password fields, destructive shell patterns, deletion hotkeys, sensitive apps) and surfaces a `GuardianCard` for explicit one-time approval or blocking.
+- **Two-Layer Safety Guardian**:
+  - **Layer 1 (0ms Deterministic)**: blocks/confirms Secure Input (password/keychain fields), destructive shell patterns, deletion hotkeys, sensitive apps, and risky click targets.
+  - **Layer 2 (Semantic AI Decision Model)**: audits mutating actions with a fast decision model (default: local `gemini-4-auto` on `http://127.0.0.1:18090/v1`, configurable in **Settings → General**) for prompt injection, irreversible external/financial actions, credential exposure, and goal misalignment, surfacing a clear `GuardianCard` for one-time approval or blocking.
 - **Pre-Click Review Pacing**: optional configurable countdown before clicks (`Tab` to continue immediately, `Esc` to cancel).
 
-## Build & Package
+## Persistent Code Signing (No Repeated macOS TCC Prompts)
 
-Requires macOS 15+ and Xcode / Swift 6 toolchain.
+Ad-hoc signed binaries (`codesign --sign -`) embed a per-build CDHash in their Designated Requirement, forcing macOS TCC to invalidate Screen Recording / Accessibility permissions on every rebuild.
+
+`scripts/bundle_app.sh` automatically signs `Skydive.app` and `SkydiveHelper.app` with a certificate-anchored Designated Requirement (`identifier "com.skydive.clone" and certificate leaf[subject.CN] = "<Local Cert>"`) and supports atomic installation to `~/Applications/Skydive.app`:
 
 ```bash
-# Build via SwiftPM
-swift build -c release
+# First time on a fresh Mac (optional if you already have a trusted local signing cert):
+./scripts/setup_local_signing_cert.sh
 
-# Or package a signed Skydive.app bundle (with embedded SkydiveHelper.app)
-chmod +x scripts/bundle_app.sh
-./scripts/bundle_app.sh
-open dist/Skydive.app
+# Build, sign with persistent certificate, verify DR, and install to ~/Applications/Skydive.app:
+./scripts/bundle_app.sh --install
+open ~/Applications/Skydive.app
 ```
 
-## Supported Model Providers
+Grant Screen Recording / Accessibility / Microphone to `~/Applications/Skydive.app` **once** — future rebuilds with `./scripts/bundle_app.sh --install` preserve those permissions permanently.
 
-Configure any provider in **Settings → Providers** (API keys are stored securely in macOS Keychain):
+## Supported Model & Voice Providers
 
-1. **OpenAI-Compatible Vision** (`https://api.openai.com/v1`, OpenRouter, or local Ollama / LM Studio / MLX servers)
-2. **OpenAI Realtime API** (`wss://api.openai.com/v1/realtime` — live bidirectional voice + tools)
-3. **Google Gemini Live API** (`BidiGenerateContent` WebSocket — live bidirectional voice + screen frames + tools)
-4. **Anthropic Claude** (`https://api.anthropic.com/v1/messages` — vision + computer-use tools)
+Configure any provider in **Settings → Providers** and **Settings → Local Mac** (cloud API keys are stored in macOS Keychain):
+
+1. **Gemini Web API (Hydrogen)** (`http://127.0.0.1:18090/v1`, model `gemini-4-hydrogen` — default, free & local gateway; paired with `gemini-4-auto` for Layer-2 Safety Guardian)
+2. **OpenRouter Free Vision** (`https://openrouter.ai/api/v1`, model `nvidia/nemotron-3.5-super-vl:free`)
+3. **Local Qwen3-ASR Voice** (`http://127.0.0.1:8990/v1/audio/transcriptions` — 100% free local VAD utterance capture + speech-to-text paired with any non-realtime LLM, plus optional local `AVSpeechSynthesizer` spoken replies)
+4. **OpenAI Realtime API** (`wss://api.openai.com/v1/realtime` — live bidirectional voice + tools)
+5. **Google Gemini Live API** (`BidiGenerateContent` WebSocket — live bidirectional voice + screen frames + tools)
+6. **Anthropic Claude** (`https://api.anthropic.com/v1/messages` — vision + computer-use tools)
+7. **Local Ollama / LM Studio / MLX** (`http://127.0.0.1:11434/v1`)

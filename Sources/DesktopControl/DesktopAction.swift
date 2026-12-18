@@ -153,11 +153,18 @@ public enum InkTool: String, Codable, CaseIterable, Sendable {
     case text1
 }
 
+public enum InkSelectionOperation: String, Codable, Sendable {
+    case copy
+    case cut
+    case paste
+}
+
 public struct InkStrokeCommand: Codable, Equatable, Sendable {
     public enum Phase: String, Codable, Sendable {
         case single, hold, lift, move, lower
     }
 
+    public var id: String
     public var tool: InkTool
     public var phase: Phase
     public var points: [CGPoint]
@@ -166,8 +173,11 @@ public struct InkStrokeCommand: Codable, Equatable, Sendable {
     public var speed: Double?
     public var text: String?
     public var instant: Bool
+    public var selectionOperation: InkSelectionOperation?
+    public var pasteOffset: CGPoint?
 
     public init(
+        id: String = UUID().uuidString,
         tool: InkTool = .pen,
         phase: Phase = .single,
         points: [CGPoint] = [],
@@ -175,8 +185,11 @@ public struct InkStrokeCommand: Codable, Equatable, Sendable {
         size: Double? = nil,
         speed: Double? = nil,
         text: String? = nil,
-        instant: Bool = false
+        instant: Bool = false,
+        selectionOperation: InkSelectionOperation? = nil,
+        pasteOffset: CGPoint? = nil
     ) {
+        self.id = id
         self.tool = tool
         self.phase = phase
         self.points = points
@@ -185,6 +198,8 @@ public struct InkStrokeCommand: Codable, Equatable, Sendable {
         self.speed = speed
         self.text = text
         self.instant = instant
+        self.selectionOperation = selectionOperation
+        self.pasteOffset = pasteOffset
     }
 }
 
@@ -221,6 +236,7 @@ public enum DesktopAction: Equatable, Sendable {
     case draw(DesktopDrawing)
     case ink(InkStrokeCommand)
     case clearAnnotations(id: String?)
+    case switchDisplay(identifier: String)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
     case stop(summary: String?)
@@ -248,6 +264,7 @@ public enum DesktopAction: Equatable, Sendable {
         case .draw(let d): return "draw.\(d.kind.rawValue)\(d.text.map { "(\"\($0.prefix(24))\")" } ?? "")"
         case .ink(let stroke): return "ink.\(stroke.tool.rawValue)[\(stroke.points.count)pts]"
         case .clearAnnotations(let id): return id.map { "clearAnnotation(\($0))" } ?? "clearAnnotations"
+        case .switchDisplay(let id): return "switchDisplay(\(id))"
         case .task(let t): return "task(\(t))"
         case .vfs(let v): return "vfs(\(v))"
         case .stop(let msg): return "stop\(msg.map { ": \($0)" } ?? "")"
@@ -368,6 +385,10 @@ public enum DesktopCommandParser {
 
         case "clear", "clearannotations", "clear_annotations":
             return .clearAnnotations(id: rest.isEmpty ? nil : rest)
+
+        case "display", "switchdisplay", "switch_display":
+            guard !rest.isEmpty else { return nil }
+            return .switchDisplay(identifier: rest)
 
         case "stop", "done":
             return .stop(summary: rest.isEmpty ? nil : rest)
@@ -505,6 +526,11 @@ public enum DesktopCommandParser {
                     }
                 }
             }
+            let selOp = (arguments["selection_op"] as? String).flatMap(InkSelectionOperation.init(rawValue:))
+            var pasteOff: CGPoint?
+            if let px = doubleVal(arguments["paste_x"]), let py = doubleVal(arguments["paste_y"]) {
+                pasteOff = CGPoint(x: px, y: py)
+            }
             return .ink(InkStrokeCommand(
                 tool: tool,
                 phase: .single,
@@ -512,8 +538,17 @@ public enum DesktopCommandParser {
                 color: arguments["color"] as? String,
                 size: doubleVal(arguments["size"]),
                 speed: doubleVal(arguments["speed"]),
-                text: arguments["text"] as? String
+                text: arguments["text"] as? String,
+                instant: (arguments["instant"] as? Bool) ?? false,
+                selectionOperation: selOp,
+                pasteOffset: pasteOff
             ))
+
+        case "switch_display":
+            guard let id = (arguments["display"] as? String) ?? (arguments["uuid"] as? String), !id.isEmpty else {
+                return nil
+            }
+            return .switchDisplay(identifier: id)
 
         case "memory_note":
             let op = (arguments["operation"] as? String)?.lowercased() ?? "read"

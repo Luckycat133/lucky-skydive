@@ -6,7 +6,28 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/Skydive.app"
 HELPER_BUNDLE="$APP_BUNDLE/Contents/SharedSupport/SkydiveHelper.app"
 
-echo "Building Skydive and SkydiveHelper (release)..."
+SIGN_IDENTITY="${SKYDIVE_SIGN_IDENTITY:-auto}"
+INSTALL_TO_USER_APPS="false"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sign)
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
+    --install)
+      INSTALL_TO_USER_APPS="true"
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--sign <identity>] [--install]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "==> Building Skydive and SkydiveHelper (release)..."
 cd "$ROOT_DIR"
 swift build -c release
 
@@ -109,7 +130,70 @@ cat > "$APP_BUNDLE/Contents/Library/LaunchAgents/SkydiveHelper.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - --entitlements "$ROOT_DIR/Entitlements/SkydiveHelper.entitlements" "$HELPER_BUNDLE"
-codesign --force --sign - --entitlements "$ROOT_DIR/Entitlements/Skydive.entitlements" "$APP_BUNDLE"
+plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
+plutil -lint "$HELPER_BUNDLE/Contents/Info.plist" >/dev/null
 
-echo "Bundled successfully at: $APP_BUNDLE"
+# Auto-discover a persistent signing identity so TCC permissions survive rebuilds.
+if [[ "$SIGN_IDENTITY" == "auto" ]]; then
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if echo "$IDENTITIES" | grep -Fq '"Skydive Local Signing"'; then
+    SIGN_IDENTITY="Skydive Local Signing"
+  elif DEV_ID="$(echo "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)" && [[ -n "$DEV_ID" ]]; then
+    SIGN_IDENTITY="$DEV_ID"
+  elif APPLE_DEV="$(echo "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)" && [[ -n "$APPLE_DEV" ]]; then
+    SIGN_IDENTITY="$APPLE_DEV"
+  elif LOCAL_CERT="$(echo "$IDENTITIES" | sed -n 's/.*"\([^"]*Local Signing[^"]*\)".*/\1/p' | head -n 1)" && [[ -n "$LOCAL_CERT" ]]; then
+    SIGN_IDENTITY="$LOCAL_CERT"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+sign_target() {
+  local target="$1"
+  local entitlements="$2"
+  local bundle_id="$3"
+
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - --entitlements "$entitlements" "$target"
+  else
+    # Explicit certificate-anchored Designated Requirement (no cdhash) so macOS TCC
+    # permissions (Screen Recording, Accessibility, Microphone) persist across rebuilds.
+    local req="designated => identifier \"$bundle_id\" and certificate leaf[subject.CN] = \"$SIGN_IDENTITY\""
+    codesign --force --options runtime --timestamp=none \
+      --entitlements "$entitlements" \
+      --requirements "=$req" \
+      --sign "$SIGN_IDENTITY" "$target" 2>/dev/null \
+    || codesign --force --timestamp=none \
+      --entitlements "$entitlements" \
+      --requirements "=$req" \
+      --sign "$SIGN_IDENTITY" "$target"
+  fi
+}
+
+echo "==> Codesigning with identity: $SIGN_IDENTITY"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "    ⚠️  Ad-hoc signing in use! Run ./scripts/setup_local_signing_cert.sh once"
+  echo "       so macOS TCC permissions survive rebuilds without re-approval."
+fi
+
+sign_target "$HELPER_BUNDLE" "$ROOT_DIR/Entitlements/SkydiveHelper.entitlements" "com.skydive.clone.helper"
+sign_target "$APP_BUNDLE" "$ROOT_DIR/Entitlements/Skydive.entitlements" "com.skydive.clone"
+
+codesign --verify --deep --strict --verbose=1 "$APP_BUNDLE"
+echo "==> Designated Requirement:"
+codesign -dr - "$APP_BUNDLE" 2>&1 || true
+
+echo "==> Bundled successfully at: $APP_BUNDLE"
+
+if [[ "$INSTALL_TO_USER_APPS" == "true" ]]; then
+  DEST="$HOME/Applications/Skydive.app"
+  mkdir -p "$HOME/Applications"
+  STAGING="$HOME/Applications/.Skydive.staging.app"
+  rm -rf "$STAGING"
+  ditto "$APP_BUNDLE" "$STAGING"
+  rm -rf "$DEST"
+  mv "$STAGING" "$DEST"
+  codesign --verify --deep --strict --verbose=1 "$DEST"
+  echo "==> Installed atomically to: $DEST"
+fi
