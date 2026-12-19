@@ -494,6 +494,16 @@ private struct LocalMacSettingsTab: View {
                             }
                         }
                         .disabled(checkingASR)
+                        if asrHealth?.isReachable == false {
+                            Button("Start Server") {
+                                checkingASR = true
+                                Task {
+                                    asrHealth = await session.ensureLocalQwenASRReady()
+                                    checkingASR = false
+                                }
+                            }
+                            .disabled(checkingASR)
+                        }
                         Spacer()
                         if let asrHealth {
                             Label(

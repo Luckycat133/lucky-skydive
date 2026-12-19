@@ -17,7 +17,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         model: String = "0.6b",
         language: String = "auto",
         silenceCommitMilliseconds: Int = 850,
-        autoStartLocalServer: Bool = false,
+        autoStartLocalServer: Bool = true,
         speakReplies: Bool = false
     ) {
         self.enabled = enabled
@@ -178,9 +178,10 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
 }
 
 /// Client for local Qwen3-ASR HTTP transcription server (`POST /v1/audio/transcriptions`),
-/// enabling 100% local & free voice control paired with Gemini Web API (Hydrogen) or OpenRouter `:free`.
+/// enabling 100% local & free voice control paired with any text/vision LLM.
 public actor LocalQwenASRClient {
     private let session: URLSession
+    private var inFlightStartup: Task<Bool, Never>?
 
     public init(timeoutSeconds: TimeInterval = 45) {
         let cfg = URLSessionConfiguration.default
@@ -220,20 +221,40 @@ public actor LocalQwenASRClient {
 
     public func checkHealth(baseURL: String) async -> LocalQwenASRHealth {
         let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(trimmed)/api/dictation/status") else {
-            return LocalQwenASRHealth(isReachable: false, detail: "Invalid Qwen ASR URL")
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.8
-        do {
-            let (_, resp) = try await session.data(for: req)
-            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+        let probePaths = ["/api/dictation/status", "/health", "/v1/models"]
+        var validURL = false
+        for path in probePaths {
+            guard let url = URL(string: "\(trimmed)\(path)") else { continue }
+            validURL = true
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 1.8
+            if let (_, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
                 return LocalQwenASRHealth(isReachable: true, detail: "Qwen3-ASR online (\(trimmed))")
             }
-            return LocalQwenASRHealth(isReachable: false, detail: "Unexpected status from \(trimmed)")
-        } catch {
-            return LocalQwenASRHealth(isReachable: false, detail: "Qwen3-ASR offline at \(trimmed)")
         }
+        guard validURL else {
+            return LocalQwenASRHealth(isReachable: false, detail: "Invalid Qwen ASR URL")
+        }
+        return LocalQwenASRHealth(isReachable: false, detail: "Qwen3-ASR offline at \(trimmed)")
+    }
+
+    /// Checks whether the local Qwen3-ASR server is online, and if offline + `autoStartLocalServer`
+    /// is enabled, launches `qwen-asr serve --port <port> --idle-unload-minutes 10` on demand.
+    public func ensureServerReady(settings: LocalVoiceASRSettings) async -> LocalQwenASRHealth {
+        let initial = await checkHealth(baseURL: settings.baseURL)
+        if initial.isReachable || !settings.autoStartLocalServer {
+            return initial
+        }
+        let started = await tryStartLocalServer(baseURL: settings.baseURL)
+        if started {
+            return await checkHealth(baseURL: settings.baseURL)
+        }
+        return LocalQwenASRHealth(
+            isReachable: false,
+            detail: "Could not start local qwen-asr server at \(settings.baseURL). Run `qwen-asr serve --port 8990`."
+        )
     }
 
     public func transcribe(
@@ -301,30 +322,57 @@ public actor LocalQwenASRClient {
     }
 
     private func tryStartLocalServer(baseURL: String) async -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            home.appendingPathComponent(".local/share/qwen-asr/bin/qwen-asr").path,
-            home.appendingPathComponent(".local/bin/qwen-asr").path
-        ]
-        guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        if let existing = inFlightStartup {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let candidates = [
+                home.appendingPathComponent(".local/bin/qwen-asr").path,
+                home.appendingPathComponent(".local/share/qwen-asr/bin/qwen-asr").path,
+                "/opt/homebrew/bin/qwen-asr",
+                "/usr/local/bin/qwen-asr"
+            ]
+            guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return false
+            }
+
+            let port = URL(string: baseURL)?.port ?? 8990
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.arguments = ["serve", "--port", "\(port)", "--idle-unload-minutes", "10"]
+
+            // GUI apps launched from Finder/Dock receive a minimal PATH; prepend user & Homebrew bins
+            // so `qwen-asr` can locate `ffmpeg` and helper tools reliably.
+            var env = ProcessInfo.processInfo.environment
+            let extraPaths = [
+                home.appendingPathComponent(".local/bin").path,
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin"
+            ]
+            let existingPath = env["PATH"] ?? ""
+            env["PATH"] = (extraPaths + (existingPath.isEmpty ? [] : [existingPath])).joined(separator: ":")
+            proc.environment = env
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            guard (try? proc.run()) != nil else { return false }
+
+            // Poll for HTTP readiness (cold Python/MLX startup can take several seconds)
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .milliseconds(500))
+                let health = await self.checkHealth(baseURL: baseURL)
+                if health.isReachable { return true }
+                if !proc.isRunning { return false }
+            }
             return false
         }
-
-        let port = URL(string: baseURL)?.port ?? 8990
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: bin)
-        proc.arguments = ["serve", "--port", "\(port)"]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return false }
-
-        // Poll briefly for server readiness (up to 6s)
-        for _ in 0..<12 {
-            try? await Task.sleep(for: .milliseconds(500))
-            let health = await checkHealth(baseURL: baseURL)
-            if health.isReachable { return true }
-        }
-        return false
+        inFlightStartup = task
+        let result = await task.value
+        inFlightStartup = nil
+        return result
     }
 }
 

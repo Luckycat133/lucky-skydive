@@ -36,10 +36,47 @@ public final class ComposerMenuBarController: NSObject {
 
     private func configureStatusItem() {
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Skydive")
+            button.image = Self.makeSkydiveMenuBarTemplateImage()
             button.image?.isTemplate = true
         }
         rebuildMenu()
+    }
+
+    /// Renders a crisp 18×18pt monochrome template icon of Skydive's 6-petal cloud Blossom
+    /// with a knocked-out diving dart, adapting natively to macOS Light and Dark menu bars.
+    public static func makeSkydiveMenuBarTemplateImage(pointSize: CGFloat = 18) -> NSImage {
+        let image = NSImage(size: NSSize(width: pointSize, height: pointSize), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let radius = min(rect.width, rect.height) * 0.44
+            let blossom = SixPetalBlossomArtwork.makePetalMaskPath(center: center, radius: radius)
+
+            // Soft-cornered diving dart matching `BlossomSurface.metal`
+            let p0 = CGPoint(x: center.x - 0.17 * radius, y: center.y + 0.21 * radius)
+            let p1 = CGPoint(x: center.x + 0.27 * radius, y: center.y + 0.02 * radius)
+            let p2 = CGPoint(x: center.x - 0.05 * radius, y: center.y - 0.23 * radius)
+            let dart = CGMutablePath()
+            let cornerR = radius * 0.075
+            let mid01 = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            dart.move(to: mid01)
+            dart.addArc(tangent1End: p1, tangent2End: p2, radius: cornerR)
+            dart.addArc(tangent1End: p2, tangent2End: p0, radius: cornerR)
+            dart.addArc(tangent1End: p0, tangent2End: p1, radius: cornerR)
+            dart.closeSubpath()
+
+            let combined = CGMutablePath()
+            combined.addPath(blossom)
+            combined.addPath(dart)
+            ctx.addPath(combined)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillPath(using: .evenOdd)
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Skydive"
+        return image
     }
 
     public func rebuildMenu() {

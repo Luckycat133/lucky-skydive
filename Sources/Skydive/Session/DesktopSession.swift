@@ -1,5 +1,6 @@
 import AccessibilitySupport
 import AppKit
+import AVFoundation
 import DesktopCapture
 import DesktopControl
 import Foundation
@@ -251,12 +252,12 @@ public final class DesktopSession {
                 }
             }
         }
-        audioEngine.onPCM16Chunk = { [weak self] chunk, rate in
+        audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking in
             guard let self else { return }
             Task { @MainActor in
                 if self.isLocalVoiceMode {
                     guard !self.isTranscribingLocalVoice else { return }
-                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: self.isUserSpeaking) {
+                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: isSpeaking) {
                         await self.handleLocalVoiceUtterance(completedPCM, sampleRate: rate)
                     }
                 } else {
@@ -634,6 +635,12 @@ public final class DesktopSession {
 
     public func checkLocalQwenASRHealth() async -> LocalQwenASRHealth {
         await localASRClient.checkHealth(baseURL: preferences.localVoiceASR.baseURL)
+    }
+
+    public func ensureLocalQwenASRReady() async -> LocalQwenASRHealth {
+        var settings = preferences.localVoiceASR
+        settings.autoStartLocalServer = true
+        return await localASRClient.ensureServerReady(settings: settings)
     }
 
     public func continuePendingClick() {
@@ -1424,8 +1431,25 @@ public final class DesktopSession {
         let profile = preferences.activeProfile
 
         guard permissions.snapshot.microphone else {
-            permissions.request(.microphone)
-            noticeMessage = "Allow microphone access to use voice."
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.permissions.refresh()
+                        if granted {
+                            self.noticeMessage = nil
+                            self.startVoiceMode()
+                        } else {
+                            self.noticeMessage = "Allow microphone access in System Settings to use voice."
+                        }
+                    }
+                }
+                noticeMessage = "Confirm macOS microphone access to start speaking…"
+            } else {
+                permissions.request(.microphone)
+                noticeMessage = "Allow microphone access to use voice."
+            }
             return
         }
 
@@ -1507,7 +1531,7 @@ public final class DesktopSession {
     }
 
     private func startLocalQwenVoiceMode() {
-        _ = teardownGuard.advance()
+        let generation = teardownGuard.advance()
         sounds.play(.voiceStart)
         utteranceAccumulator.reset()
         utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
@@ -1521,7 +1545,7 @@ public final class DesktopSession {
         desktopInput.resetCancellation()
 
         do {
-            try audioEngine.start(targetSampleRate: 16_000)
+            try audioEngine.start(targetSampleRate: 16_000, enablePlayback: false)
             log.append(
                 channel: .system,
                 title: "Local Qwen3-ASR voice listening",
@@ -1532,6 +1556,34 @@ public final class DesktopSession {
             noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
             runState = .error
             log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
+            return
+        }
+
+        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
+        let asrSettings = preferences.localVoiceASR
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
+            guard !quickHealth.isReachable else { return }
+            guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: generation), self.isVoiceActive, self.isLocalVoiceMode else { return }
+
+            if asrSettings.autoStartLocalServer {
+                self.statusHeadline = "Starting Qwen3-ASR…"
+                let warmed = await self.localASRClient.ensureServerReady(settings: asrSettings)
+                guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: generation), self.isVoiceActive, self.isLocalVoiceMode else { return }
+                if warmed.isReachable {
+                    if self.runState != .working && !self.isTranscribingLocalVoice {
+                        self.statusHeadline = "Listening (Qwen3-ASR)…"
+                    }
+                    self.log.append(channel: .system, title: "Qwen3-ASR ready", detail: warmed.detail)
+                } else {
+                    self.noticeMessage = warmed.detail
+                    self.log.append(channel: .error, title: "Qwen3-ASR unavailable", detail: warmed.detail)
+                }
+            } else {
+                self.noticeMessage = "\(quickHealth.detail) — enable Auto-Start in Settings → Local Mac or run `qwen-asr serve --port 8990`."
+                self.log.append(channel: .error, title: "Qwen3-ASR offline", detail: quickHealth.detail)
+            }
         }
     }
 

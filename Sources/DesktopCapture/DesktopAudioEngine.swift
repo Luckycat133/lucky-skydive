@@ -108,6 +108,9 @@ public final class MicrophoneMeter: @unchecked Sendable {
 public final class DesktopAudioEngine: @unchecked Sendable {
     public var onMeterReading: ((MicrophoneReading) -> Void)?
     public var onPCM16Chunk: ((Data, Int) -> Void)?
+    /// Synchronized audio + VAD callback emitted directly from the capture tap so speech state
+    /// and PCM chunks never reorder across async MainActor tasks.
+    public var onPCM16ChunkWithVAD: ((Data, Int, Bool) -> Void)?
     public var onRawBuffer: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
 
     public let meter = MicrophoneMeter()
@@ -141,7 +144,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         return isMuted
     }
 
-    public func start(targetSampleRate: Double = 24_000) throws {
+    public func start(targetSampleRate: Double = 24_000, enablePlayback: Bool = true) throws {
         stop()
 
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
@@ -164,22 +167,28 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
         }
 
-        guard let playFmt = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: targetSampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw SkydiveError.apple("Cannot initialize playback audio format.")
-        }
-
         self.outputFormat = targetFmt
-        self.playbackFormat = playFmt
         self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
 
-        if !engine.attachedNodes.contains(playerNode) {
-            engine.attach(playerNode)
+        if enablePlayback {
+            guard let playFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: targetSampleRate,
+                channels: 1,
+                interleaved: false
+            ) else {
+                throw SkydiveError.apple("Cannot initialize playback audio format.")
+            }
+            self.playbackFormat = playFmt
+            if !engine.attachedNodes.contains(playerNode) {
+                engine.attach(playerNode)
+            }
+            engine.disconnectNodeOutput(playerNode)
             engine.connect(playerNode, to: engine.mainMixerNode, format: playFmt)
+        } else if engine.attachedNodes.contains(playerNode) {
+            playerNode.stop()
+            engine.disconnectNodeOutput(playerNode)
+            engine.detach(playerNode)
         }
 
         inputNode.removeTap(onBus: 0)
@@ -189,7 +198,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
 
         engine.prepare()
         try engine.start()
-        if !playerNode.isPlaying {
+        if enablePlayback, !playerNode.isPlaying {
             playerNode.play()
         }
 
@@ -287,6 +296,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
             let chunk = Data(bytes: int16Ptr, count: byteCount)
             onPCM16Chunk?(chunk, rate)
+            onPCM16ChunkWithVAD?(chunk, rate, reading.isSpeaking)
         }
     }
 }
