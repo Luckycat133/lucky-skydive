@@ -639,10 +639,9 @@ private struct ProvidersSettingsTab: View {
                         let custom = EngineProfile(
                             name: "Custom Profile",
                             provider: .openAICompatible,
-                            baseURL: "http://127.0.0.1:18090/v1",
-                            model: "gemini-4-helium",
-                            reasoningEffort: .medium,
-                            supportedEffortLevels: [.low, .medium, .high]
+                            baseURL: "https://api.openai.com/v1",
+                            model: "gpt-4o",
+                            reasoningEffort: .none
                         )
                         session.preferences.profiles.append(custom)
                         session.preferences.selectedProfileID = custom.id

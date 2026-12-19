@@ -98,6 +98,11 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
         case "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon":
             return [.low, .medium, .high]
         default:
+            if slug.hasPrefix("claude-3.5") || slug.hasPrefix("claude-3-5")
+                || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku")
+                || slug.hasPrefix("gpt-4o") || slug.hasPrefix("gpt-4.1") || slug.hasPrefix("gpt-4-turbo") {
+                return [.none]
+            }
             return [ReasoningEffort.none] + ReasoningEffort.crouterCanonicalOrder
         }
     }
@@ -116,12 +121,28 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
     public static func defaultProfiles() -> [EngineProfile] {
         [
             EngineProfile(
-                name: "Gemini Web API (Helium)",
+                name: "OpenAI Compatible (GPT-4o)",
                 provider: .openAICompatible,
-                baseURL: "http://127.0.0.1:18090/v1",
-                model: "gemini-4-helium",
+                baseURL: "https://api.openai.com/v1",
+                model: "gpt-4o",
+                reasoningEffort: .none,
+                supportedEffortLevels: [.none]
+            ),
+            EngineProfile(
+                name: "Anthropic Compatible (Claude Sonnet 4)",
+                provider: .anthropic,
+                baseURL: "https://api.anthropic.com/v1",
+                model: "claude-sonnet-4-20250514",
                 reasoningEffort: .medium,
-                supportedEffortLevels: [.low, .medium, .high]
+                supportedEffortLevels: [.none, .low, .medium, .high]
+            ),
+            EngineProfile(
+                name: "OpenRouter (Claude 3.5 Sonnet)",
+                provider: .openAICompatible,
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "anthropic/claude-3.5-sonnet",
+                reasoningEffort: .none,
+                supportedEffortLevels: [.none]
             ),
             EngineProfile(
                 name: "OpenRouter Free Vision (Nemotron VL)",
@@ -130,10 +151,10 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 model: "nvidia/nemotron-3.5-super-vl:free"
             ),
             EngineProfile(
-                name: "OpenAI Vision (GPT-4o)",
+                name: "Local OpenAI-Compatible (Splash / Ollama / LM Studio)",
                 provider: .openAICompatible,
-                baseURL: "https://api.openai.com/v1",
-                model: "gpt-4o"
+                baseURL: "http://127.0.0.1:11434/v1",
+                model: "qwen2.5vl:7b"
             ),
             EngineProfile(
                 name: "OpenAI Realtime Voice",
@@ -148,18 +169,6 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 baseURL: EngineProviderKind.geminiLive.defaultBaseURL,
                 model: "models/gemini-2.0-flash-exp",
                 voiceName: "Aoede"
-            ),
-            EngineProfile(
-                name: "Anthropic Claude",
-                provider: .anthropic,
-                baseURL: "https://api.anthropic.com/v1",
-                model: "claude-sonnet-4-20250514"
-            ),
-            EngineProfile(
-                name: "Local OpenAI-Compatible (Ollama / LM Studio)",
-                provider: .openAICompatible,
-                baseURL: "http://127.0.0.1:11434/v1",
-                model: "qwen2.5vl:7b"
             )
         ]
     }

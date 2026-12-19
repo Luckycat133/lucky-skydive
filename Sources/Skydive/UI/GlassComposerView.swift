@@ -556,15 +556,6 @@ struct GlassComposerView: View {
         if let discovered = session.preferences.discoveredModelsByProfile[active.id], !discovered.isEmpty {
             return discovered
         }
-        let isLocal18090 = active.baseURL.contains("127.0.0.1:18090") || active.baseURL.contains("localhost:18090")
-        if isLocal18090 {
-            return [
-                DiscoveredCatalogModel(id: "gemini-4-helium", displayName: "gemini-4-helium (Balanced)", effortLevels: [.low, .medium, .high]),
-                DiscoveredCatalogModel(id: "gemini-4-auto", displayName: "gemini-4-auto (Fast)", effortLevels: [.low]),
-                DiscoveredCatalogModel(id: "gemini-4-neon", displayName: "gemini-4-neon", effortLevels: [.low, .medium, .high]),
-                DiscoveredCatalogModel(id: "gemini-4-carbon", displayName: "gemini-4-carbon", effortLevels: [.low, .medium, .high])
-            ]
-        }
         return [
             DiscoveredCatalogModel(id: active.model, displayName: active.model, effortLevels: active.availableEffortLevels)
         ]
@@ -576,15 +567,33 @@ struct GlassComposerView: View {
         let availableEfforts = active.availableEffortLevels
         let models = quickModelChoices
         return Menu {
-            Section("Reasoning Effort") {
-                ForEach(availableEfforts) { effort in
+            if availableEfforts.count > 1 || availableEfforts != [.none] {
+                Section("Reasoning Effort") {
+                    ForEach(availableEfforts) { effort in
+                        Button {
+                            setReasoningEffort(effort)
+                        } label: {
+                            if effort == currentReasoningEffort {
+                                Label(effort.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(effort.displayName)
+                            }
+                        }
+                    }
+                }
+                Divider()
+            }
+
+            Section("Provider Profile") {
+                ForEach(session.preferences.profiles) { profile in
                     Button {
-                        setReasoningEffort(effort)
+                        session.preferences.selectedProfileID = profile.id
+                        Task { await session.preferences.refreshModelsForActiveProfile() }
                     } label: {
-                        if effort == currentReasoningEffort {
-                            Label(effort.displayName, systemImage: "checkmark")
+                        if profile.id == active.id {
+                            Label("\(profile.name) (\(profile.model))", systemImage: "checkmark")
                         } else {
-                            Text(effort.displayName)
+                            Text("\(profile.name) (\(profile.model))")
                         }
                     }
                 }
@@ -592,7 +601,7 @@ struct GlassComposerView: View {
 
             Divider()
 
-            Section("Model") {
+            Section("Model (\(active.name))") {
                 ForEach(models) { item in
                     Button {
                         session.preferences.applyDiscoveredModel(item, toProfileID: active.id)
@@ -617,7 +626,7 @@ struct GlassComposerView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("\(active.model) · Effort: \(currentReasoningEffort.displayName)")
+        .help("\(active.name) · \(active.model) · Effort: \(currentReasoningEffort.displayName)")
         .accessibilityLabel("Reasoning Effort: \(currentReasoningEffort.displayName)")
     }
 

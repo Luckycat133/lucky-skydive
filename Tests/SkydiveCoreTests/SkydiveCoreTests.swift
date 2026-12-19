@@ -3121,14 +3121,15 @@ final class ModelCatalogAndEffortTests: XCTestCase {
     }
 
     func testEngineProfileHeliumDefaultAvailableEffortLevelsAndClamping() throws {
+        // Public repo defaults expose clean universal OpenAI / Anthropic / OpenRouter / Local standards
         let defaults = EngineProfile.defaultProfiles()
         let first = try XCTUnwrap(defaults.first)
-        XCTAssertEqual(first.name, "Gemini Web API (Helium)")
-        XCTAssertEqual(first.model, "gemini-4-helium")
-        XCTAssertEqual(first.baseURL, "http://127.0.0.1:18090/v1")
-        XCTAssertEqual(first.reasoningEffort, .medium)
-        XCTAssertEqual(first.availableEffortLevels, [.low, .medium, .high])
-        XCTAssertEqual(first.effectiveReasoningEffort, .medium)
+        XCTAssertEqual(first.provider, .openAICompatible)
+        XCTAssertEqual(first.baseURL, "https://api.openai.com/v1")
+        XCTAssertEqual(first.model, "gpt-4o")
+        XCTAssertEqual(first.availableEffortLevels, [.none])
+        XCTAssertTrue(defaults.contains(where: { $0.provider == .anthropic }))
+        XCTAssertTrue(defaults.contains(where: { $0.model == "anthropic/claude-3.5-sonnet" && $0.baseURL.contains("openrouter.ai") }))
 
         // Legacy profile JSON without `supportedEffortLevels` decodes seamlessly and infers smart defaults
         let legacyJSON = Data(#"""
@@ -3281,6 +3282,93 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         VisionTurnClient.pruneHistoricalImages(in: &anthropicMsgs, imageBlockType: "image", maxRetainedImageTurns: 0)
         let aBlocks = (anthropicMsgs[0]["content"] as? [[String: Any]]) ?? []
         XCTAssertFalse(aBlocks.contains(where: { ($0["type"] as? String) == "image" }))
+    }
+
+    func testOpenRouterClaude35SonnetAnthropicAndLocalQwen4Compatibility() throws {
+        // 1. OpenRouter Claude 3.5 Sonnet attaches attribution headers and NEVER sends invalid `reasoning_effort`
+        let orSonnet = EngineProfile(
+            name: "OpenRouter (Claude 3.5 Sonnet)",
+            provider: .openAICompatible,
+            baseURL: "https://openrouter.ai/api/v1",
+            model: "anthropic/claude-3.5-sonnet",
+            reasoningEffort: .high
+        )
+        XCTAssertEqual(orSonnet.availableEffortLevels, [.none])
+        XCTAssertFalse(VisionTurnClient.supportsOpenAIReasoningEffort(model: orSonnet.model, baseURL: orSonnet.baseURL))
+        let orReq = try VisionTurnClient.buildOpenAIChatRequest(
+            profile: orSonnet,
+            apiKey: "sk-or-test",
+            messages: [["role": "user", "content": "hi"]]
+        )
+        XCTAssertEqual(orReq.value(forHTTPHeaderField: "HTTP-Referer"), "https://skydive.local")
+        XCTAssertEqual(orReq.value(forHTTPHeaderField: "X-Title"), "Skydive")
+        let orBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(orReq.httpBody)) as? [String: Any])
+        XCTAssertNil(orBody["reasoning_effort"])
+
+        // 2. Anthropic Claude 3.5 Sonnet omits unsupported `thinking`; Claude Sonnet 4 includes it
+        let claude35 = EngineProfile(
+            name: "Anthropic 3.5",
+            provider: .anthropic,
+            baseURL: "https://api.anthropic.com/v1",
+            model: "claude-3-5-sonnet-20241022",
+            reasoningEffort: .high
+        )
+        XCTAssertNil(VisionTurnClient.anthropicThinkingPayload(for: claude35)["thinking"])
+        let claude4 = EngineProfile(
+            name: "Anthropic 4",
+            provider: .anthropic,
+            baseURL: "https://api.anthropic.com/v1",
+            model: "claude-sonnet-4-20250514",
+            reasoningEffort: .medium
+        )
+        XCTAssertNotNil(VisionTurnClient.anthropicThinkingPayload(for: claude4)["thinking"])
+
+        // 3. Local Splash Qwen-4 (`qwen4-35b-a3b`) supports reasoning effort, `<think>` separation, and `<tool_call>` parsing
+        let qwen4 = EngineProfile(
+            name: "Local Splash (Qwen-4 35B)",
+            provider: .openAICompatible,
+            baseURL: "http://127.0.0.1:7613/v1",
+            model: "qwen4-35b-a3b",
+            reasoningEffort: .medium,
+            supportedEffortLevels: [.none, .low, .medium, .high]
+        )
+        XCTAssertTrue(VisionTurnClient.supportsOpenAIReasoningEffort(model: qwen4.model, baseURL: qwen4.baseURL))
+        let qwenResponseJSON = Data(#"""
+        {
+          "model": "qwen4-35b-a3b",
+          "choices": [{
+            "message": {
+              "role": "assistant",
+              "content": "<think>Locating the Sunrise row at 780,300</think>\n<tool_call>{\"name\":\"click_mouse\",\"arguments\":{\"x\":780,\"y\":300,\"button\":\"left\"}}</tool_call>"
+            }
+          }],
+          "usage": {"prompt_tokens": 900, "completion_tokens": 42}
+        }
+        """#.utf8)
+        let parsed = try VisionTurnClient.parseOpenAIChatCompletionResponse(
+            data: qwenResponseJSON,
+            pictureSize: CGSize(width: 1280, height: 720)
+        )
+        XCTAssertEqual(parsed.response.reasoningText, "Locating the Sunrise row at 780,300")
+        XCTAssertFalse(parsed.response.assistantText.contains("<think>"))
+        XCTAssertEqual(parsed.response.inlineActions.count, 1)
+        if case .click(let btn, _, let pt) = parsed.response.inlineActions.first {
+            XCTAssertEqual(btn, .left)
+            XCTAssertEqual(pt?.x ?? -1, 780, accuracy: 0.5)
+            XCTAssertEqual(pt?.y ?? -1, 300, accuracy: 0.5)
+        } else {
+            XCTFail("Expected parsed Qwen <tool_call> click action")
+        }
+
+        // 4. Auto-retry detection when a third-party server rejects `reasoning_effort`
+        XCTAssertTrue(VisionTurnClient.shouldRetryWithoutReasoningEffort(
+            statusCode: 400,
+            responseBody: Data(#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#.utf8)
+        ))
+        XCTAssertFalse(VisionTurnClient.shouldRetryWithoutReasoningEffort(
+            statusCode: 401,
+            responseBody: Data(#"{"error":{"message":"Invalid API key"}}"#.utf8)
+        ))
     }
 }
 

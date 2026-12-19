@@ -100,57 +100,15 @@ public final class SkydivePreferences {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
-        var loadedProfiles: [EngineProfile] = Self.loadCodable(from: defaults, key: "skydive.profiles")
-            ?? EngineProfile.defaultProfiles()
-        var didMutateProfiles = false
-        var insertedHeliumID: UUID?
-
-        for idx in loadedProfiles.indices {
-            let p = loadedProfiles[idx]
-            let isGateway18090 = p.baseURL.contains("127.0.0.1:18090") || p.baseURL.contains("localhost:18090")
-            if isGateway18090 && p.model == "gemini-4-hydrogen" {
-                loadedProfiles[idx].model = "gemini-4-helium"
-                if loadedProfiles[idx].name == "Gemini Web API (Hydrogen)" {
-                    loadedProfiles[idx].name = "Gemini Web API (Helium)"
-                }
-                loadedProfiles[idx].supportedEffortLevels = [.low, .medium, .high]
-                loadedProfiles[idx].reasoningEffort = loadedProfiles[idx].reasoningEffort.clamped(to: [.low, .medium, .high])
-                didMutateProfiles = true
-            }
-        }
-
-        if !loadedProfiles.contains(where: { $0.model == "gemini-4-helium" || $0.baseURL.contains("127.0.0.1:18090") }) {
-            let helium = EngineProfile(
-                name: "Gemini Web API (Helium)",
-                provider: .openAICompatible,
-                baseURL: "http://127.0.0.1:18090/v1",
-                model: "gemini-4-helium",
-                reasoningEffort: .medium,
-                supportedEffortLevels: [.low, .medium, .high]
-            )
-            loadedProfiles.insert(helium, at: 0)
-            insertedHeliumID = helium.id
-            didMutateProfiles = true
-        }
-        if !loadedProfiles.contains(where: { $0.baseURL.contains("openrouter.ai") }) {
-            let openRouterFree = EngineProfile(
-                name: "OpenRouter Free Vision (Nemotron VL)",
-                provider: .openAICompatible,
-                baseURL: "https://openrouter.ai/api/v1",
-                model: "nvidia/nemotron-3.5-super-vl:free"
-            )
-            loadedProfiles.insert(openRouterFree, at: min(1, loadedProfiles.count))
-            didMutateProfiles = true
-        }
-        if didMutateProfiles, let data = try? JSONEncoder().encode(loadedProfiles) {
-            defaults.set(data, forKey: "skydive.profiles")
+        let loadedProfiles: [EngineProfile]
+        if let saved: [EngineProfile] = Self.loadCodable(from: defaults, key: "skydive.profiles"), !saved.isEmpty {
+            loadedProfiles = saved
+        } else {
+            loadedProfiles = EngineProfile.defaultProfiles()
         }
         self.profiles = loadedProfiles
 
-        if let insertedHeliumID {
-            self.selectedProfileID = insertedHeliumID
-            defaults.set(insertedHeliumID.uuidString, forKey: "skydive.selectedProfileID")
-        } else if let rawID = defaults.string(forKey: "skydive.selectedProfileID"),
+        if let rawID = defaults.string(forKey: "skydive.selectedProfileID"),
            let parsed = UUID(uuidString: rawID),
            loadedProfiles.contains(where: { $0.id == parsed }) {
             self.selectedProfileID = parsed

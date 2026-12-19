@@ -169,6 +169,22 @@ public actor VisionTurnClient {
         }
 
         if !(200...299).contains(http.statusCode),
+           Self.shouldRetryWithoutReasoningEffort(statusCode: http.statusCode, responseBody: data) {
+            let noEffortRequest = try Self.buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: apiKey,
+                messages: openAIMessages,
+                modelOverride: activeModel,
+                omitReasoningEffort: true
+            )
+            let (retryData, retryResponse) = try await session.data(for: noEffortRequest)
+            if let retryHTTP = retryResponse as? HTTPURLResponse {
+                data = retryData
+                http = retryHTTP
+            }
+        }
+
+        if !(200...299).contains(http.statusCode),
            let fallbackModel = Self.localVisionFallbackModel(
                statusCode: http.statusCode,
                responseBody: data,
@@ -220,9 +236,8 @@ public actor VisionTurnClient {
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local")
     }
 
-    /// On the local Gemini Web gateway (`127.0.0.1:18090`), `gemini-4-helium` supports multimodal
-    /// `image_url` + `tools` natively; this fallback handles any loopback model that returns a
-    /// capability error by retrying with `gemini-4-auto`.
+    /// Fallback handler when a local loopback OpenAI-compatible gateway returns a model
+    /// capability-unavailable error for multimodal `image_url` requests.
     public static func localVisionFallbackModel(
         statusCode: Int,
         responseBody: Data,
@@ -243,25 +258,48 @@ public actor VisionTurnClient {
         return isCapabilityMismatch ? "gemini-4-auto" : nil
     }
 
+    public static func shouldRetryWithoutReasoningEffort(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 422 else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        return lower.contains("reasoning_effort")
+            || lower.contains("reasoning effort")
+            || (lower.contains("extra_forbidden") && lower.contains("reasoning"))
+            || (lower.contains("unrecognized") && lower.contains("reasoning"))
+            || (lower.contains("unknown") && lower.contains("reasoning"))
+    }
+
     public static func supportsOpenAIReasoningEffort(model: String, baseURL: String) -> Bool {
         let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowerModel.isEmpty else { return false }
+        let slug = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+
+        // Explicitly exclude non-reasoning models (e.g., Claude 3.5 Sonnet, GPT-4o, GPT-4.1)
+        if slug.hasPrefix("claude-3.5") || slug.hasPrefix("claude-3-5")
+            || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku")
+            || slug.hasPrefix("gpt-4o") || slug.hasPrefix("gpt-4.1") || slug.hasPrefix("gpt-4-turbo") {
+            return false
+        }
 
         let supportedPrefixes = [
             "o1", "o3", "o4", "gpt-5",
-            "gemini-", "deepseek-r", "qwq", "qwen3", "claude-"
+            "gemini-", "deepseek-r", "qwq", "qwen3", "qwen4",
+            "claude-3.7", "claude-3-7", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+            "claude-sonnet-5", "claude-opus-5", "claude-4", "claude-5"
         ]
-        if supportedPrefixes.contains(where: { lowerModel.hasPrefix($0) }) || lowerModel == "deepseek-reasoner" {
+        if supportedPrefixes.contains(where: { slug.hasPrefix($0) }) || slug == "deepseek-reasoner" {
             return true
         }
-        if let slashIndex = lowerModel.lastIndex(of: "/") {
-            let slug = String(lowerModel[lowerModel.index(after: slashIndex)...])
-            if supportedPrefixes.contains(where: { slug.hasPrefix($0) }) || slug == "deepseek-reasoner" {
-                return true
-            }
+        return slug.contains("gpt-5") || slug.contains("reasoner")
+    }
+
+    public static func supportsAnthropicExtendedThinking(model: String) -> Bool {
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let slug = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+        if slug.hasPrefix("claude-3.5") || slug.hasPrefix("claude-3-5")
+            || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku") {
+            return false
         }
-        // Local 127.0.0.1:18090 gateway accepts `reasoning_effort` on gemini-* models (verified HTTP 200 OK).
-        return lowerModel.contains("gpt-5") || lowerModel.contains("reasoner")
+        return true
     }
 
     public static func reasoningEffortPayload(
@@ -306,7 +344,10 @@ public actor VisionTurnClient {
         for profile: EngineProfile,
         maxTokens: Int = 1200
     ) -> [String: Any] {
-        anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
+        guard supportsAnthropicExtendedThinking(model: profile.model) else {
+            return ["max_tokens": maxTokens]
+        }
+        return anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
     }
 
     public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -> String {
@@ -447,7 +488,10 @@ public actor VisionTurnClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        request.setValue(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-api-key")
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            request.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
@@ -456,7 +500,8 @@ public actor VisionTurnClient {
         profile: EngineProfile,
         apiKey: String,
         messages: [[String: Any]],
-        modelOverride: String? = nil
+        modelOverride: String? = nil,
+        omitReasoningEffort: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -472,8 +517,10 @@ public actor VisionTurnClient {
             "tool_choice": "auto",
             "max_tokens": 1200
         ]
-        for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
-            body[key] = value
+        if !omitReasoningEffort {
+            for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
+                body[key] = value
+            }
         }
 
         var request = URLRequest(url: url)
@@ -482,6 +529,10 @@ public actor VisionTurnClient {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedKey.isEmpty {
             request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
+        if base.lowercased().contains("openrouter.ai") {
+            request.setValue("https://skydive.local", forHTTPHeaderField: "HTTP-Referer")
+            request.setValue("Skydive", forHTTPHeaderField: "X-Title")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
@@ -504,8 +555,15 @@ public actor VisionTurnClient {
             message["role"] = "assistant"
         }
 
-        let assistantText = extractMessageText(from: message["content"])
-        let reasoningText = message["reasoning_content"] as? String ?? message["reasoning"] as? String
+        let rawAssistantText = extractMessageText(from: message["content"])
+        let (assistantText, extractedThink) = splitInlineThinkBlocks(from: rawAssistantText)
+        let explicitReasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String)
+        let reasoningText: String? = {
+            let parts = [explicitReasoning, extractedThink]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }()
 
         var proposedCalls: [ProposedToolCall] = []
         var unparsedCalls: [UnparsedToolCall] = []
@@ -612,8 +670,14 @@ public actor VisionTurnClient {
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP error"
-            throw SkydiveError.providerError("Anthropic error: \(errText.prefix(400))")
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if let errJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errObj = errJSON["error"] as? [String: Any],
+               let errMsg = errObj["message"] as? String, !errMsg.isEmpty {
+                throw SkydiveError.providerError("Anthropic HTTP \(status) (\(profile.model)): \(errMsg)")
+            }
+            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+            throw SkydiveError.providerError("Anthropic HTTP \(status) (\(profile.model)): \(errText.prefix(400))")
         }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -765,12 +829,43 @@ public actor VisionTurnClient {
     /// 3. ` ```json ... ``` ` fenced blocks containing `{"name":..., "arguments":...}` or tool arrays
     /// 4. Unambiguous function-call lines (`draw_on_screen(...)`, `click(...)`, `task_complete(...)`)
     ///    or coordinate-bearing DSL lines in mixed prose (without false-matching English sentences).
+    /// Separates inline `<think>...</think>` blocks emitted by Qwen/DeepSeek local models
+    /// so reasoning appears in Session Inspector rather than polluting the visible reply.
+    public static func splitInlineThinkBlocks(from raw: String) -> (visible: String, thinking: String?) {
+        guard raw.contains("<think>") else { return (raw, nil) }
+        var remaining = raw
+        var thinkParts: [String] = []
+        while let open = remaining.range(of: "<think>") {
+            if let close = remaining.range(of: "</think>", range: open.upperBound..<remaining.endIndex) {
+                let inner = String(remaining[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { thinkParts.append(inner) }
+                remaining.removeSubrange(open.lowerBound..<close.upperBound)
+            } else {
+                let inner = String(remaining[open.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { thinkParts.append(inner) }
+                remaining.removeSubrange(open.lowerBound..<remaining.endIndex)
+            }
+        }
+        let cleaned = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, thinkParts.isEmpty ? nil : thinkParts.joined(separator: "\n"))
+    }
+
     public static func extractInlineActions(from text: String, pictureSize: CGSize) -> [DesktopAction] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         var actions: [DesktopAction] = []
         var fencedRanges: [Range<String.Index>] = []
+
+        // Parse Qwen/Hermes `<tool_call>{...}</tool_call>` XML blocks first when present
+        var xmlSearch = trimmed.startIndex
+        while let openTag = trimmed.range(of: "<tool_call>", range: xmlSearch..<trimmed.endIndex),
+              let closeTag = trimmed.range(of: "</tool_call>", range: openTag.upperBound..<trimmed.endIndex) {
+            fencedRanges.append(openTag.lowerBound..<closeTag.upperBound)
+            let payload = String(trimmed[openTag.upperBound..<closeTag.lowerBound])
+            actions.append(contentsOf: parseJSONToolCallsBlock(payload, pictureSize: pictureSize))
+            xmlSearch = closeTag.upperBound
+        }
 
         // Parse fenced code blocks first
         var searchStart = trimmed.startIndex

@@ -61,8 +61,8 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
 
     public init(
         enabled: Bool = true,
-        baseURL: String = "http://127.0.0.1:18090/v1",
-        model: String = "gemini-4-auto",
+        baseURL: String = "https://api.openai.com/v1",
+        model: String = "gpt-4o-mini",
         timeoutSeconds: Double = 20.0,
         inspectVisionFrame: Bool = false,
         failClosed: Bool = true,
