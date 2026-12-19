@@ -317,20 +317,21 @@ public enum SixPetalBlossomArtwork {
         ctx.strokePath()
         ctx.restoreGState()
 
-        // 2. Deep recessed frosted glass well fill.
+        // 2. Luminous frosted sky-glass well fill (matches the bright twilight/icy-cyan identity;
+        // never turns dark grey or black at 48pt Dock size).
         ctx.saveGState()
         ctx.addPath(petalPath)
         ctx.clip()
 
         let cavityTop = isRunning
-            ? rgba(0.015, 0.040, 0.12, 0.94)
-            : rgba(0.012, 0.025, 0.075, 0.92)
+            ? rgba(0.18, 0.52, 0.96, 0.76)
+            : rgba(0.16, 0.42, 0.84, 0.68)
         let cavityMid = isRunning
-            ? rgba(0.035, 0.095 + 0.04 * breath, 0.24, 0.90)
-            : rgba(0.030, 0.062, 0.155, 0.88)
+            ? rgba(0.28, 0.72 + 0.08 * breath, 1.00, 0.74)
+            : rgba(0.24, 0.58, 0.94, 0.64)
         let cavityBot = isRunning
-            ? rgba(0.070, 0.19 + 0.07 * breath, 0.40, 0.86)
-            : rgba(0.068, 0.135, 0.275, 0.84)
+            ? rgba(0.50, 0.88 + 0.06 * breath, 1.00, 0.78)
+            : rgba(0.42, 0.78, 0.98, 0.68)
         if let wellGrad = CGGradient(
             colorsSpace: colorSpace,
             colors: [cavityTop, cavityMid, cavityBot] as CFArray,
@@ -344,13 +345,13 @@ public enum SixPetalBlossomArtwork {
             )
         }
 
-        // Subtle frosted glass floor veil so the recessed slot reads as translucent satin glass.
+        // Luminous frosted glass floor veil so the recessed slot reads as bright satin Liquid Glass.
         if let frostVeil = CGGradient(
             colorsSpace: colorSpace,
             colors: [
-                rgba(0.62, 0.84, 1.0, isRunning ? (0.22 + 0.14 * breath) : 0.14),
-                rgba(0.32, 0.60, 0.95, isRunning ? (0.10 + 0.06 * breath) : 0.05),
-                rgba(0.10, 0.24, 0.55, 0.0)
+                rgba(0.84, 0.96, 1.0, isRunning ? (0.42 + 0.16 * breath) : 0.32),
+                rgba(0.46, 0.80, 1.0, isRunning ? (0.20 + 0.08 * breath) : 0.14),
+                rgba(0.20, 0.48, 0.92, 0.0)
             ] as CFArray,
             locations: [0.0, 0.55, 1.0]
         ) {
@@ -364,7 +365,7 @@ public enum SixPetalBlossomArtwork {
             )
         }
 
-        // 3. Carved physical inner shadow via inverted even-odd path.
+        // 3. Soft sapphire glass inner depth (subtle translucent blue bevel, never pitch black).
         let pad = radius * 1.4
         let outerRect = petalPath.boundingBox.insetBy(dx: -pad, dy: -pad)
         let inverted = CGMutablePath()
@@ -373,25 +374,27 @@ public enum SixPetalBlossomArtwork {
 
         ctx.saveGState()
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -radius * 0.10),
-            blur: radius * 0.18,
-            color: rgba(0.0, 0.008, 0.04, 0.88)
+            offset: CGSize(width: 0, height: -radius * 0.06),
+            blur: radius * 0.12,
+            color: rgba(0.05, 0.16, 0.48, 0.42)
         )
         ctx.addPath(inverted)
-        ctx.setFillColor(rgba(0.0, 0.01, 0.05, 1.0))
+        ctx.setFillColor(rgba(0.08, 0.22, 0.56, 0.85))
         ctx.fillPath(using: .evenOdd)
         ctx.restoreGState()
 
-        // Tight secondary contact shadow along the milled edge for crisp depth.
+        // Crisp white-ice specular inner lip along the top-left contour.
         ctx.saveGState()
         ctx.setShadow(
-            offset: CGSize(width: 0, height: -radius * 0.032),
-            blur: radius * 0.06,
-            color: rgba(0.0, 0.015, 0.06, 0.72)
+            offset: CGSize(width: 0, height: -radius * 0.024),
+            blur: radius * 0.045,
+            color: rgba(0.76, 0.94, 1.0, 0.55)
         )
-        ctx.addPath(inverted)
-        ctx.setFillColor(rgba(0.0, 0.01, 0.05, 1.0))
-        ctx.fillPath(using: .evenOdd)
+        ctx.addPath(petalPath)
+        ctx.setStrokeColor(rgba(0.86, 0.96, 1.0, isRunning ? (0.58 + 0.22 * breath) : 0.48))
+        ctx.setLineWidth(max(1.5, radius * 0.032))
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
         ctx.restoreGState()
 
         // 4. Living cyan/cobalt inner halo pulse when running (working or voice while Blossom is away).
@@ -1010,11 +1013,12 @@ public final class GlassDockTileController {
         let squircle = CGPath(roundedRect: body, cornerWidth: corner, cornerHeight: corner, transform: nil)
         let center = CGPoint(x: body.midX, y: body.midY)
 
-        // 1. Elevated drop shadow + deep navy glass base.
+        // 1. Elevated drop shadow + luminous twilight-sky squircle matching `generate_app_icon.swift`
+        // so the Dock icon never turns dark/grey when Skydive launches or runs.
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.012), blur: side * 0.03, color: color(0, 0, 0, 0.38))
+        ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.012), blur: side * 0.03, color: color(0.02, 0.06, 0.20, 0.34))
         ctx.addPath(squircle)
-        ctx.setFillColor(color(0.03, 0.05, 0.13))
+        ctx.setFillColor(color(0.06, 0.10, 0.26))
         ctx.fillPath()
         ctx.restoreGState()
 
@@ -1024,22 +1028,36 @@ public final class GlassDockTileController {
 
         if let base = CGGradient(
             colorsSpace: colorSpace,
-            colors: [color(0.07, 0.11, 0.27), color(0.02, 0.03, 0.09)] as CFArray,
-            locations: [0, 1]
+            colors: [
+                color(0.05, 0.09, 0.26),
+                color(0.15, 0.25, 0.56),
+                color(0.34, 0.46, 0.78)
+            ] as CFArray,
+            locations: [0.0, 0.56, 1.0]
         ) {
             ctx.drawLinearGradient(base, start: CGPoint(x: center.x, y: body.maxY), end: CGPoint(x: center.x, y: body.minY), options: [])
         }
 
-        // Central twilight / cyan ambient bloom inside the glass squircle.
+        // Subtle warm sunset blush near the bottom horizon matching the static .icns icon.
+        if let blush = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [color(0.95, 0.72, 0.60, 0.26), color(0.95, 0.72, 0.60, 0.0)] as CFArray,
+            locations: [0, 1]
+        ) {
+            let blushCenter = CGPoint(x: center.x + bodySize * 0.12, y: body.minY - bodySize * 0.14)
+            ctx.drawRadialGradient(blush, startCenter: blushCenter, startRadius: 0, endCenter: blushCenter, endRadius: bodySize * 0.64, options: [])
+        }
+
+        // Airy icy-cyan ambient bloom inside the glass squircle.
         let pulseWave = 0.5 + 0.5 * sin(pulse * .pi * 2)
         let bloomScale: CGFloat
         switch (flightState, state) {
         case (.away, .idle):
-            bloomScale = 0.24
+            bloomScale = 0.78
         case (.away, .working), (.away, .voice):
-            bloomScale = 0.58 + 0.22 * pulseWave
+            bloomScale = 0.92 + 0.18 * pulseWave
         case (.landing, _):
-            bloomScale = 0.72
+            bloomScale = 0.90
         case (.seated, _):
             bloomScale = 1.0
         }
@@ -1047,23 +1065,21 @@ public final class GlassDockTileController {
         let bloomColor: CGColor
         switch state {
         case .idle:
-            bloomStrength = 0.40 * bloomScale
-            bloomColor = color(0.20, 0.65, 1.0, bloomStrength)
+            bloomStrength = 0.50 * bloomScale
+            bloomColor = color(0.26, 0.76, 1.0, bloomStrength)
         case .working:
-            bloomStrength = 0.62 * bloomScale
-            bloomColor = flightState == .away
-                ? color(0.22, 0.74, 1.0, bloomStrength)
-                : color(cobalt.r, cobalt.g, cobalt.b, bloomStrength)
+            bloomStrength = 0.68 * bloomScale
+            bloomColor = color(0.28, 0.82, 1.0, bloomStrength)
         case .voice:
-            bloomStrength = (0.48 + 0.18 * pulseWave) * bloomScale
-            bloomColor = color(0.30, 0.84, 1.0, bloomStrength)
+            bloomStrength = (0.58 + 0.18 * pulseWave) * bloomScale
+            bloomColor = color(0.36, 0.90, 1.0, bloomStrength)
         }
         if let bloom = CGGradient(
             colorsSpace: colorSpace,
-            colors: [bloomColor, color(cobalt.r, cobalt.g, cobalt.b, 0)] as CFArray,
+            colors: [bloomColor, color(0.26, 0.76, 1.0, 0)] as CFArray,
             locations: [0, 1]
         ) {
-            ctx.drawRadialGradient(bloom, startCenter: center, startRadius: 0, endCenter: center, endRadius: bodySize * 0.52, options: [])
+            ctx.drawRadialGradient(bloom, startCenter: center, startRadius: 0, endCenter: center, endRadius: bodySize * 0.50, options: [])
         }
 
         // 2. State rings (when seated or landing).
@@ -1107,11 +1123,11 @@ public final class GlassDockTileController {
         }
 
         // 3. 3-State Dock slot artwork (`closed` / `open` / `running`) + landing transition.
-        let slotRadius = bodySize * 0.33
+        let slotRadius = bodySize * 0.375
         switch flightState {
         case .away:
-            // `open` (idle): recessed frosted translucent 6-petal cavity showing the Blossom flew out.
-            // `running` (working/voice): recessed 6-petal cavity with a living cyan/cobalt inner halo pulse.
+            // Keep the Dock icon unmistakably bright icy-cyan & luminous in BOTH open and running states:
+            // render the translucent frosted glass recess plus a crisp glowing Blossom silhouette.
             let isRunning = (state == .working || state == .voice)
             SixPetalBlossomArtwork.drawPetalCavity(
                 in: ctx,
@@ -1121,6 +1137,16 @@ public final class GlassDockTileController {
                 isRunning: isRunning,
                 pulse: pulse,
                 voiceActive: state == .voice
+            )
+            SixPetalBlossomArtwork.drawBlossom(
+                in: ctx,
+                center: center,
+                radius: slotRadius * (isRunning ? 0.96 : 0.90),
+                colorSpace: colorSpace,
+                opacity: isRunning ? 0.94 : 0.78,
+                voiceBoost: state == .voice ? 0.92 : 0.28,
+                workingBoost: state == .working ? (0.65 + 0.25 * pulseWave) : 0.0,
+                showDart: true
             )
 
         case .landing:
@@ -1137,11 +1163,11 @@ public final class GlassDockTileController {
             SixPetalBlossomArtwork.drawBlossom(
                 in: ctx,
                 center: center,
-                radius: bodySize * 0.315,
+                radius: slotRadius * 0.95,
                 colorSpace: colorSpace,
-                opacity: 0.48,
-                voiceBoost: state == .voice ? 0.65 : 0.15,
-                workingBoost: state == .working ? 0.55 : 0.0,
+                opacity: 0.88,
+                voiceBoost: state == .voice ? 0.75 : 0.20,
+                workingBoost: state == .working ? 0.60 : 0.0,
                 showDart: true
             )
 
