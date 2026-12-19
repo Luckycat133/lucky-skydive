@@ -121,12 +121,16 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     /// Serializes `AVAudioConverter` creation, teardown, and `convert(...)` across CoreAudio's tap thread
     /// and caller lifecycle (`start`/`stop`), preventing data races on converter internal state.
     private let converterLock = NSLock()
+    /// Serializes `AVAudioEngine` / `AVAudioPlayerNode` lifecycle (`start`, `stop`, `enqueuePlaybackPCM16`,
+    /// `interruptPlayback`) without ever being acquired on the CoreAudio capture tap thread.
+    private let engineLock = NSLock()
 
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
     private var playbackFormat: AVAudioFormat?
     private var cachedPlaybackFormat: AVAudioFormat?
     private var isCapturing = false
+    private var isPlaybackEnabled = false
     private var isMuted = false
     private var targetSampleRate: Double = 24_000
     private var captureGeneration: UInt64 = 0
@@ -159,150 +163,182 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             throw SkydiveError.permissionDenied("Allow microphone access to use voice.")
         }
 
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            throw SkydiveError.apple("No active microphone input device is available.")
-        }
+        try engineLock.withLock {
+            let inputNode = engine.inputNode
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+                throw SkydiveError.apple("No active microphone input device is available.")
+            }
 
-        guard let targetFmt = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: targetSampleRate,
-            channels: 1,
-            interleaved: true
-        ) else {
-            throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
-        }
-
-        converterLock.withLock {
-            self.outputFormat = targetFmt
-            self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
-        }
-
-        if enablePlayback {
-            guard let playFmt = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
+            guard let targetFmt = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
                 sampleRate: targetSampleRate,
                 channels: 1,
-                interleaved: false
+                interleaved: true
             ) else {
-                throw SkydiveError.apple("Cannot initialize playback audio format.")
+                throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
             }
-            lock.withLock {
-                self.playbackFormat = playFmt
-                self.cachedPlaybackFormat = playFmt
-            }
-            if !engine.attachedNodes.contains(playerNode) {
-                engine.attach(playerNode)
-            }
-            engine.disconnectNodeOutput(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: playFmt)
-        } else if engine.attachedNodes.contains(playerNode) {
-            playerNode.stop()
-            engine.disconnectNodeOutput(playerNode)
-            engine.detach(playerNode)
-        }
 
-        let startGen = lock.withLock { () -> UInt64 in
-            self.targetSampleRate = targetSampleRate
-            self.captureGeneration &+= 1
-            self.isCapturing = true
-            return self.captureGeneration
-        }
-
-        inputNode.removeTap(onBus: 0)
-        // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
-        // always deliver their live native format without sample-rate mismatch stalls.
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
-            self?.handleInputBuffer(buffer, time: time, generation: startGen)
-        }
-
-        do {
-            engine.prepare()
-            try engine.start()
-            if enablePlayback, !playerNode.isPlaying {
-                playerNode.play()
+            converterLock.withLock {
+                self.outputFormat = targetFmt
+                self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
             }
-        } catch {
+
+            if enablePlayback {
+                guard let playFmt = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: targetSampleRate,
+                    channels: 1,
+                    interleaved: false
+                ) else {
+                    throw SkydiveError.apple("Cannot initialize playback audio format.")
+                }
+                lock.withLock {
+                    self.playbackFormat = playFmt
+                    self.cachedPlaybackFormat = playFmt
+                    self.isPlaybackEnabled = true
+                }
+                if !engine.attachedNodes.contains(playerNode) {
+                    engine.attach(playerNode)
+                }
+                engine.disconnectNodeOutput(playerNode)
+                engine.connect(playerNode, to: engine.mainMixerNode, format: playFmt)
+            } else {
+                lock.withLock {
+                    self.isPlaybackEnabled = false
+                }
+                if engine.attachedNodes.contains(playerNode) {
+                    playerNode.stop()
+                    engine.disconnectNodeOutput(playerNode)
+                    engine.detach(playerNode)
+                }
+            }
+
+            let startGen = lock.withLock { () -> UInt64 in
+                self.targetSampleRate = targetSampleRate
+                self.captureGeneration &+= 1
+                self.isCapturing = true
+                return self.captureGeneration
+            }
+
             inputNode.removeTap(onBus: 0)
-            lock.withLock {
-                isCapturing = false
-                captureGeneration &+= 1
+            // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
+            // always deliver their live native format without sample-rate mismatch stalls.
+            inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
+                self?.handleInputBuffer(buffer, time: time, generation: startGen)
             }
-            throw error
+
+            do {
+                engine.prepare()
+                try engine.start()
+                if enablePlayback, !playerNode.isPlaying {
+                    playerNode.play()
+                }
+            } catch {
+                inputNode.removeTap(onBus: 0)
+                lock.withLock {
+                    isCapturing = false
+                    isPlaybackEnabled = false
+                    captureGeneration &+= 1
+                }
+                throw error
+            }
         }
     }
 
     public func stop() {
-        let wasCapturing = lock.withLock { () -> Bool in
-            let prev = isCapturing
-            isCapturing = false
-            captureGeneration &+= 1
-            return prev
+        let shouldResetMeter = engineLock.withLock { () -> Bool in
+            let wasCapturing = lock.withLock { () -> Bool in
+                let prev = isCapturing
+                isCapturing = false
+                isPlaybackEnabled = false
+                captureGeneration &+= 1
+                return prev
+            }
+            guard wasCapturing else { return false }
+            engine.inputNode.removeTap(onBus: 0)
+            playerNode.stop()
+            engine.stop()
+            converterLock.withLock {
+                converter = nil
+                outputFormat = nil
+            }
+            return true
         }
-
-        guard wasCapturing else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        playerNode.stop()
-        engine.stop()
-        converterLock.withLock {
-            converter = nil
-            outputFormat = nil
-        }
+        guard shouldResetMeter else { return }
         meter.reset()
         onMeterReading?(MicrophoneReading())
     }
 
     /// Plays incoming model PCM16 mono audio (e.g. from OpenAI Realtime / Gemini Live).
+    /// Serialized under `engineLock` and ignored if capture/playback has been stopped so late
+    /// network audio frames never resurrect a stopped `AVAudioEngine`.
     public func enqueuePlaybackPCM16(_ data: Data, sampleRate: Double = 24_000) {
         let sampleCount = data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return }
 
-        let fmt: AVAudioFormat? = lock.withLock {
-            if let cached = cachedPlaybackFormat, cached.sampleRate == sampleRate {
-                return cached
-            }
-            let created = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: sampleRate,
-                channels: 1,
-                interleaved: false
-            )
-            cachedPlaybackFormat = created
-            return created
-        }
+        var startFailure: Error?
+        engineLock.withLock {
+            let canPlay = lock.withLock { isCapturing && isPlaybackEnabled }
+            guard canPlay else { return }
 
-        guard let fmt,
-              let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(sampleCount)),
-              let dst = buffer.floatChannelData?[0] else { return }
-
-        buffer.frameLength = AVAudioFrameCount(sampleCount)
-        data.withUnsafeBytes { raw in
-            let samples = raw.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                dst[i] = Float(samples[i]) / Float(Int16.max)
+            let fmt: AVAudioFormat? = lock.withLock {
+                if let cached = cachedPlaybackFormat, cached.sampleRate == sampleRate {
+                    return cached
+                }
+                let created = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: sampleRate,
+                    channels: 1,
+                    interleaved: false
+                )
+                cachedPlaybackFormat = created
+                return created
             }
-        }
 
-        if !engine.isRunning {
-            do {
-                try engine.start()
-            } catch {
-                onAudioError?(error)
-                return
+            guard let fmt,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(sampleCount)),
+                  let dst = buffer.floatChannelData?[0] else { return }
+
+            buffer.frameLength = AVAudioFrameCount(sampleCount)
+            data.withUnsafeBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for i in 0..<sampleCount {
+                    dst[i] = Float(samples[i]) / Float(Int16.max)
+                }
             }
+
+            if !engine.isRunning {
+                do {
+                    try engine.start()
+                } catch {
+                    startFailure = error
+                    return
+                }
+            }
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
+            playerNode.scheduleBuffer(buffer)
         }
-        if !playerNode.isPlaying {
-            playerNode.play()
+        if let startFailure {
+            onAudioError?(startFailure)
         }
-        playerNode.scheduleBuffer(buffer)
     }
 
     public func interruptPlayback() {
-        playerNode.stop()
-        if engine.isRunning {
-            playerNode.play()
+        engineLock.withLock {
+            let canPlay = lock.withLock { isCapturing && isPlaybackEnabled }
+            playerNode.stop()
+            if canPlay && engine.isRunning {
+                playerNode.play()
+            }
         }
+    }
+
+    /// Exposed for lifecycle verification tests without touching private CoreAudio internals.
+    public var isAudioEngineRunning: Bool {
+        engineLock.withLock { engine.isRunning }
     }
 
     private func handleInputBuffer(_ buffer: AVAudioPCMBuffer, time: AVAudioTime, generation: UInt64) {

@@ -40,6 +40,37 @@ public struct LocalQwenASRHealth: Sendable, Equatable {
     }
 }
 
+/// Pure, testable decision rules for local Qwen3-ASR voice mode:
+/// - Generation-guarded transcript commit authorization (blocks ghost runs after stop while allowing manual flush)
+/// - Explicit short spoken stop-phrase detection while a task is actively running
+public enum LocalVoiceCommitPolicy {
+    public static func shouldCommitTranscript(
+        isVoiceActive: Bool,
+        isLocalVoiceMode: Bool,
+        currentVoiceGeneration: UInt64,
+        capturedVoiceGeneration: UInt64,
+        isManualFlush: Bool,
+        teardownStillValid: Bool
+    ) -> Bool {
+        if isManualFlush {
+            return teardownStillValid
+        }
+        return isVoiceActive && isLocalVoiceMode && currentVoiceGeneration == capturedVoiceGeneration
+    }
+
+    public static func isVoiceStopCommand(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
+        let stopPhrases: Set<String> = [
+            "停", "停下", "停止", "先停", "先停下", "暂停", "别动", "取消", "算了",
+            "stop", "stop it", "halt", "pause", "cancel", "never mind"
+        ]
+        return stopPhrases.contains(trimmed)
+    }
+}
+
 /// Encodes mono 16-bit signed little-endian PCM into standard RIFF/WAVE bytes in memory.
 public enum WAVAudioEncoder {
     public static func encodePCM16Mono(_ pcmData: Data, sampleRate: Int = 16_000) -> Data {

@@ -230,10 +230,14 @@ extension DesktopSession {
         isManualFlush: Bool,
         teardownStillValid: Bool
     ) -> Bool {
-        if isManualFlush {
-            return teardownStillValid
-        }
-        return isVoiceActive && isLocalVoiceMode && currentVoiceGeneration == capturedVoiceGeneration
+        LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: isVoiceActive,
+            isLocalVoiceMode: isLocalVoiceMode,
+            currentVoiceGeneration: currentVoiceGeneration,
+            capturedVoiceGeneration: capturedVoiceGeneration,
+            isManualFlush: isManualFlush,
+            teardownStillValid: teardownStillValid
+        )
     }
 
     func handleLocalVoiceUtterance(

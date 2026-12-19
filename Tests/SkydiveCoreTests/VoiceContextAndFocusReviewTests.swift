@@ -274,4 +274,166 @@ final class VoiceContextAndFocusReviewTests: XCTestCase {
         XCTAssertTrue(prompt.contains("ChatGPT (com.openai.codex)"))
         XCTAssertTrue(prompt.contains("</running_apps_untrusted_data>"))
     }
+
+    func testAnthropic429CancellationAndThinkingFallbackRollback() async throws {
+        let profile = EngineProfile(
+            name: "Mock Claude 4",
+            provider: .anthropic,
+            baseURL: "https://mock.anthropic.local/v1",
+            model: "claude-sonnet-4-20250514",
+            reasoningEffort: .medium
+        )
+        let client = VisionTurnClient(
+            profile: profile,
+            apiKey: "test-key",
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        let frame = makeDummyFrame()
+
+        // Turn 1 succeeds with a `tool_use` block so we also verify deferred tool results survive 429 cancel
+        ReviewMockURLProtocol.reset { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let body = #"{"content":[{"type":"tool_use","id":"toolu_a1","name":"finish_task","input":{"summary":"Done"}}],"usage":{"input_tokens":10,"output_tokens":5}}"#
+            return (resp, Data(body.utf8))
+        }
+        _ = try await client.sendTurn(
+            systemPrompt: "sys",
+            input: ConversationStepInput(userPrompt: "Turn 1", frame: frame, accessibilityText: "ax")
+        )
+        await client.recordPendingToolResults([(callID: "toolu_a1", name: "finish_task", result: "Task finished.")])
+        let baselineCount = await client.currentHistoryCount()
+        XCTAssertEqual(baselineCount, 2)
+
+        // 1. Cancellation during Anthropic 429 retry-sleep rolls back message AND preserves pendingAnthropicToolResults
+        ReviewMockURLProtocol.reset { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"error":{"message":"rate limited"}}"#.utf8))
+        }
+        let cancelledTask = Task {
+            try await client.sendTurn(
+                systemPrompt: "sys",
+                input: ConversationStepInput(userPrompt: "Cancelled on 429", frame: frame, accessibilityText: "ax")
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        cancelledTask.cancel()
+        _ = try? await cancelledTask.value
+        let afterCancelCount = await client.currentHistoryCount()
+        XCTAssertEqual(afterCancelCount, baselineCount, "Anthropic 429 cancellation must roll back uncommitted user message")
+
+        // 2. HTTP 400 rejecting `thinking` retries with omitThinking and if retry ALSO fails (502), rolls back cleanly
+        var callNumber = 0
+        ReviewMockURLProtocol.reset { req in
+            callNumber += 1
+            if callNumber == 1 {
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"error":{"message":"thinking parameter is not supported for this model"}}"#.utf8))
+            }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 502, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"error":{"message":"upstream gateway error"}}"#.utf8))
+        }
+        do {
+            _ = try await client.sendTurn(
+                systemPrompt: "sys",
+                input: ConversationStepInput(userPrompt: "Thinking fallback fails", frame: frame, accessibilityText: "ax")
+            )
+            XCTFail("Expected fallback 502 error")
+        } catch {}
+        XCTAssertEqual(callNumber, 2, "Expected initial request + omitThinking retry")
+        let afterFallbackFail = await client.currentHistoryCount()
+        XCTAssertEqual(afterFallbackFail, baselineCount, "Failed omitThinking fallback must roll back cleanly")
+
+        // 3. Subsequent Turn 2 succeeds and STILL includes the preserved `toolu_a1` deferred tool_result
+        ReviewMockURLProtocol.reset { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"content":[{"type":"text","text":"Recovered OK"}],"usage":{"input_tokens":12,"output_tokens":4}}"#.utf8))
+        }
+        let recovered = try await client.sendTurn(
+            systemPrompt: "sys",
+            input: ConversationStepInput(userPrompt: "Recover", frame: frame, accessibilityText: "ax")
+        )
+        XCTAssertEqual(recovered.assistantText, "Recovered OK")
+        let lastBody = try XCTUnwrap(ReviewMockURLProtocol.lock.withLock { ReviewMockURLProtocol.capturedRequests.last?.body })
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
+        let msgs = try XCTUnwrap(payload["messages"] as? [[String: Any]])
+        XCTAssertEqual(msgs.compactMap { $0["role"] as? String }, ["user", "assistant", "user"])
+        let blocks = try XCTUnwrap(msgs[2]["content"] as? [[String: Any]])
+        XCTAssertTrue(blocks.contains(where: { ($0["tool_use_id"] as? String) == "toolu_a1" }))
+    }
+
+    func testLocalVoiceCommitPolicyStopRaceGuardsAndAudioEngineLifecycleSafety() {
+        // Live VAD utterance: committed only when voice is still active on the exact same generation
+        XCTAssertTrue(LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: true,
+            isLocalVoiceMode: true,
+            currentVoiceGeneration: 4,
+            capturedVoiceGeneration: 4,
+            isManualFlush: false,
+            teardownStillValid: true
+        ))
+        // Stopped while ASR was in flight -> must NOT ghost-submit
+        XCTAssertFalse(LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: false,
+            isLocalVoiceMode: false,
+            currentVoiceGeneration: 5,
+            capturedVoiceGeneration: 4,
+            isManualFlush: false,
+            teardownStillValid: true
+        ))
+        // Restarted new voice session while stale ASR returned -> must NOT ghost-submit
+        XCTAssertFalse(LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: true,
+            isLocalVoiceMode: true,
+            currentVoiceGeneration: 6,
+            capturedVoiceGeneration: 4,
+            isManualFlush: false,
+            teardownStillValid: true
+        ))
+        // Manual mic-tap flush commits final phrase if stopEverything did NOT advance teardownGuard
+        XCTAssertTrue(LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: false,
+            isLocalVoiceMode: false,
+            currentVoiceGeneration: 5,
+            capturedVoiceGeneration: 4,
+            isManualFlush: true,
+            teardownStillValid: true
+        ))
+        // Manual mic-tap flush cancelled by stopEverything -> must NOT submit
+        XCTAssertFalse(LocalVoiceCommitPolicy.shouldCommitTranscript(
+            isVoiceActive: false,
+            isLocalVoiceMode: false,
+            currentVoiceGeneration: 5,
+            capturedVoiceGeneration: 4,
+            isManualFlush: true,
+            teardownStillValid: false
+        ))
+
+        // Spoken stop-command recognition
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceStopCommand("停下。"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceStopCommand("Stop!"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceStopCommand("别动"))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isVoiceStopCommand("把 Codex 放到最前台"))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isVoiceStopCommand("帮我把那个停止按钮点一下"))
+
+        // DesktopAudioEngine mute/stop & late playback safety:
+        // setMuted(true) emits zeroed meter reading; late enqueuePlaybackPCM16 after stop never starts AVAudioEngine.
+        let engine = DesktopAudioEngine()
+        var readings: [MicrophoneReading] = []
+        engine.onMeterReading = { readings.append($0) }
+        engine.setMuted(true)
+        XCTAssertTrue(engine.muted)
+        XCTAssertEqual(readings.count, 1)
+        XCTAssertEqual(readings.last?.level, 0)
+        XCTAssertEqual(readings.last?.isSpeaking, false)
+        engine.setMuted(false)
+        XCTAssertFalse(engine.muted)
+
+        // Late playback PCM16 arriving while stopped must be ignored cleanly without starting AVAudioEngine
+        let fakePCM = Data(repeating: 0x01, count: 640)
+        engine.enqueuePlaybackPCM16(fakePCM, sampleRate: 24_000)
+        XCTAssertFalse(engine.isAudioEngineRunning, "Stopped DesktopAudioEngine must ignore late playback frames")
+        engine.interruptPlayback()
+        engine.stop()
+        XCTAssertFalse(engine.isAudioEngineRunning)
+    }
 }

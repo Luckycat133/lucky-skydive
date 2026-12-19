@@ -475,15 +475,7 @@ public final class DesktopSession {
     /// Recognizes short explicit spoken stop/cancel phrases so users can halt an active run by voice
     /// while keeping local Qwen3-ASR listening for the next instruction.
     public static func isVoiceStopCommand(_ raw: String) -> Bool {
-        let trimmed = raw
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            .lowercased()
-        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
-        let stopPhrases: Set<String> = [
-            "停", "停下", "停止", "先停", "先停下", "暂停", "别动", "取消", "算了",
-            "stop", "stop it", "halt", "pause", "cancel", "never mind"
-        ]
-        return stopPhrases.contains(trimmed)
+        LocalVoiceCommitPolicy.isVoiceStopCommand(raw)
     }
 
     public func startNewConversation() {
