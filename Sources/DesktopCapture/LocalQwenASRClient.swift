@@ -18,7 +18,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         language: String = "auto",
         silenceCommitMilliseconds: Int = 850,
         autoStartLocalServer: Bool = true,
-        speakReplies: Bool = false
+        speakReplies: Bool = true
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -407,25 +407,133 @@ public actor LocalQwenASRClient {
     }
 }
 
-/// Optional local spoken reply engine using macOS AVSpeechSynthesizer with instant barge-in interrupt.
+/// Language-aware local spoken reply engine using macOS `AVSpeechSynthesizer` with instant barge-in
+/// interrupt and speaking-state notifications for simulated full-duplex voice mode.
 @MainActor
-public final class LocalVoiceSpeaker {
+public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
+    public private(set) var isSpeaking: Bool = false
+    public var onSpeakingStateChanged: ((Bool) -> Void)?
 
-    public init() {}
+    public override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
+    /// Detects the primary script of `text` so Chinese/Japanese/Korean replies are spoken by a
+    /// matching macOS voice instead of an English voice attempting to read CJK characters.
+    nonisolated public static func preferredLanguageCode(for text: String) -> String {
+        var cjkCount = 0
+        var kanaCount = 0
+        var hangulCount = 0
+        var latinCount = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x30FF).contains(v) {
+                kanaCount += 1
+            } else if (0xAC00...0xD7AF).contains(v) {
+                hangulCount += 1
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                cjkCount += 1
+            } else if (0x0041...0x007A).contains(v) {
+                latinCount += 1
+            }
+        }
+        if kanaCount >= 2 { return "ja-JP" }
+        if hangulCount >= 2 { return "ko-KR" }
+        if cjkCount >= 2 || (cjkCount > 0 && cjkCount >= latinCount) { return "zh-CN" }
+        return "en-US"
+    }
+
+    /// Picks the highest-quality installed voice matching `languageCode` (`.premium` > `.enhanced` > default).
+    private static func bestInstalledVoice(for languageCode: String) -> AVSpeechSynthesisVoice? {
+        let prefix = languageCode.prefix(2).lowercased()
+        let candidates = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased() == languageCode.lowercased() ||
+            $0.language.lowercased().hasPrefix("\(prefix)-")
+        }
+        if let best = candidates.max(by: { lhs, rhs in
+            if lhs.quality.rawValue != rhs.quality.rawValue {
+                return lhs.quality.rawValue < rhs.quality.rawValue
+            }
+            let lExact = lhs.language.caseInsensitiveCompare(languageCode) == .orderedSame
+            let rExact = rhs.language.caseInsensitiveCompare(languageCode) == .orderedSame
+            return !lExact && rExact
+        }) {
+            return best
+        }
+        return AVSpeechSynthesisVoice(language: languageCode)
+    }
+
+    /// Speaks immediately (cancelling any prior utterance).
     public func speak(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
         stop()
-        let utterance = AVSpeechUtterance(string: String(trimmed.prefix(400)))
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+        let utterance = makeUtterance(for: trimmed)
+        setSpeakingState(true)
+        synthesizer.speak(utterance)
+    }
+
+    /// Queues a short status/reply utterance without cutting off an in-progress phrase.
+    public func enqueue(_ text: String) {
+        let trimmed = sanitizeForSpeech(text)
+        guard !trimmed.isEmpty else { return }
+        let utterance = makeUtterance(for: trimmed)
+        setSpeakingState(true)
         synthesizer.speak(utterance)
     }
 
     public func stop() {
-        if synthesizer.isSpeaking {
+        if synthesizer.isSpeaking || isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
+            setSpeakingState(false)
+        }
+    }
+
+    private func makeUtterance(for text: String) -> AVSpeechUtterance {
+        let lang = Self.preferredLanguageCode(for: text)
+        let utterance = AVSpeechUtterance(string: String(text.prefix(400)))
+        utterance.voice = Self.bestInstalledVoice(for: lang)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * (lang == "zh-CN" ? 1.04 : 1.06)
+        utterance.preUtteranceDelay = 0.02
+        return utterance
+    }
+
+    private func sanitizeForSpeech(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func setSpeakingState(_ speaking: Bool) {
+        guard isSpeaking != speaking else { return }
+        isSpeaking = speaking
+        onSpeakingStateChanged?(speaking)
+    }
+
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.setSpeakingState(true)
+        }
+    }
+
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.synthesizer.isSpeaking {
+                self.setSpeakingState(false)
+            }
+        }
+    }
+
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.synthesizer.isSpeaking {
+                self.setSpeakingState(false)
+            }
         }
     }
 }

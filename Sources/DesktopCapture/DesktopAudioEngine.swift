@@ -49,6 +49,7 @@ public final class MicrophoneMeter: @unchecked Sendable {
     private var envelope: Float = 0
     private var noiseFloor: Float = 0.004
     private var speaking: Bool = false
+    private var assistantSpeaking: Bool = false
 
     public init(preset: BlossomTimingPreset = .standard) {
         self.preset = preset
@@ -57,6 +58,17 @@ public final class MicrophoneMeter: @unchecked Sendable {
     public func updatePreset(_ preset: BlossomTimingPreset) {
         lock.withLock {
             self.preset = preset
+        }
+    }
+
+    /// Raises the barge-in speech threshold while local TTS is playing so speaker output does not
+    /// self-trigger fake voice utterances, while real human speech still interrupts immediately.
+    public func setAssistantSpeaking(_ speaking: Bool) {
+        lock.withLock {
+            self.assistantSpeaking = speaking
+            if speaking {
+                self.speaking = false
+            }
         }
     }
 
@@ -84,10 +96,17 @@ public final class MicrophoneMeter: @unchecked Sendable {
                 envelope += (normalized - envelope) * preset.meterRelease
             }
 
+            let effectiveStartThreshold = assistantSpeaking
+                ? min(0.85, preset.speakingThreshold * 2.4)
+                : preset.speakingThreshold
+            let effectiveIdleThreshold = assistantSpeaking
+                ? min(0.5, preset.idleThreshold * 2.0)
+                : preset.idleThreshold
+
             if speaking {
-                if envelope < preset.idleThreshold { speaking = false }
+                if envelope < effectiveIdleThreshold { speaking = false }
             } else {
-                if envelope > preset.speakingThreshold { speaking = true }
+                if envelope > effectiveStartThreshold { speaking = true }
             }
 
             return MicrophoneReading(level: envelope, isSpeaking: speaking, noiseFloor: noiseFloor)

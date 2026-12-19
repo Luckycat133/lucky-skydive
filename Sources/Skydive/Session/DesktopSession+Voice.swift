@@ -102,6 +102,7 @@ extension DesktopSession {
         }
 
         let startGeneration = teardownGuard.advance()
+        log.configureConnectionThresholds(isRealtime: true)
         sounds.play(.voiceStart)
         isVoiceActive = true
         isLocalVoiceMode = false
@@ -315,6 +316,9 @@ extension DesktopSession {
         let isTaskRunning = (runState == .working)
         let teardownGeneration: UInt64? = (isTaskRunning || preserveTeardownGeneration) ? nil : teardownGuard.advance()
         if playSound { sounds.play(.voiceEnd) }
+        localSpeaker.stop()
+        isAssistantSpeaking = false
+        audioEngine.meter.setAssistantSpeaking(false)
         isVoiceActive = false
         isLocalVoiceMode = false
         isTranscribingLocalVoice = false

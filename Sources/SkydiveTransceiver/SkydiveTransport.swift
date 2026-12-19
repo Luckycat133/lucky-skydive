@@ -103,6 +103,8 @@ public actor VisionTurnClient {
     private var anthropicMessages: [[String: Any]] = []
     private var pendingAnthropicToolResults: [(callID: String, name: String, result: String)] = []
     private var resolvedOpenAIModel: String?
+    private var usesPromptToolEmulation: Bool = false
+    private var omitWireReasoningEffort: Bool = false
 
     public init(
         profile: EngineProfile,
@@ -124,6 +126,8 @@ public actor VisionTurnClient {
         anthropicMessages.removeAll()
         pendingAnthropicToolResults.removeAll()
         resolvedOpenAIModel = nil
+        usesPromptToolEmulation = false
+        omitWireReasoningEffort = false
     }
 
     /// Returns true when this client already targets the same endpoint, provider, model, and key,
@@ -196,22 +200,51 @@ public actor VisionTurnClient {
     private func sendOpenAICompatibleTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
+        var activeModel = resolvedOpenAIModel ?? profile.model
+
+        let wireReasoningSupported = !omitWireReasoningEffort
+            && Self.supportsOpenAIReasoningEffort(model: activeModel, baseURL: profile.baseURL)
+        var effectiveSystemPrompt = systemPrompt
+        if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
+            for: profile.effectiveReasoningEffort,
+            wireSupported: wireReasoningSupported
+        ) {
+            effectiveSystemPrompt += "\n\n" + emulatedReasoning
+        }
+        if usesPromptToolEmulation {
+            effectiveSystemPrompt += "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
+        }
 
         if openAIMessages.isEmpty {
-            openAIMessages.append(["role": "system", "content": systemPrompt])
+            openAIMessages.append(["role": "system", "content": effectiveSystemPrompt])
         } else {
-            openAIMessages[0] = ["role": "system", "content": systemPrompt]
+            openAIMessages[0] = ["role": "system", "content": effectiveSystemPrompt]
         }
 
-        // Attach prior tool call results and auto-close any dangling tool_calls from an ended/interrupted run
-        for fb in input.toolFeedback {
-            openAIMessages.append([
-                "role": "tool",
-                "tool_call_id": fb.callID,
-                "content": fb.result
-            ])
+        // Attach prior tool results (using native `role: "tool"` normally, or user-turn text in prompt-tool emulation mode)
+        var effectiveInput = input
+        if usesPromptToolEmulation {
+            if !input.toolFeedback.isEmpty {
+                let fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(input.toolFeedback)
+                let combinedPrompt = [fbText, input.userPrompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+                effectiveInput = ConversationStepInput(
+                    userPrompt: combinedPrompt,
+                    frame: input.frame,
+                    accessibilityText: input.accessibilityText,
+                    toolFeedback: [],
+                    attachments: input.attachments
+                )
+            }
+        } else {
+            for fb in input.toolFeedback {
+                openAIMessages.append([
+                    "role": "tool",
+                    "tool_call_id": fb.callID,
+                    "content": fb.result
+                ])
+            }
+            ConversationHistoryManager.repairDanglingOpenAIToolCalls(in: &openAIMessages, incomingFeedback: input.toolFeedback)
         }
-        ConversationHistoryManager.repairDanglingOpenAIToolCalls(in: &openAIMessages, incomingFeedback: input.toolFeedback)
 
         // Strip older base64 screenshots before appending the fresh live frame so each turn
         // carries a single current desktop screenshot (cuts Turn 2+ input tokens by ~50–65%).
@@ -219,7 +252,7 @@ public actor VisionTurnClient {
         ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
 
         let postTrimRollback = openAIMessages.count
-        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: input)
+        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: effectiveInput)
         openAIMessages.append(["role": "user", "content": contentBlocks])
 
         // Guaranteed rollback on ANY error or cancellation (initial request, 429 sleep, retry, fallback, or JSON parse).
@@ -230,12 +263,13 @@ public actor VisionTurnClient {
             }
         }
 
-        var activeModel = resolvedOpenAIModel ?? profile.model
         let primaryRequest = try Self.buildOpenAIChatRequest(
             profile: profile,
             apiKey: apiKey,
             messages: openAIMessages,
-            modelOverride: activeModel
+            modelOverride: activeModel,
+            omitReasoningEffort: omitWireReasoningEffort,
+            omitTools: usesPromptToolEmulation
         )
 
         var (data, response) = try await session.data(for: primaryRequest)
@@ -255,15 +289,41 @@ public actor VisionTurnClient {
 
         if !(200...299).contains(http.statusCode),
            Self.shouldRetryWithoutReasoningEffort(statusCode: http.statusCode, responseBody: data) {
+            omitWireReasoningEffort = true
             let noEffortRequest = try Self.buildOpenAIChatRequest(
                 profile: profile,
                 apiKey: apiKey,
                 messages: openAIMessages,
                 modelOverride: activeModel,
-                omitReasoningEffort: true
+                omitReasoningEffort: true,
+                omitTools: usesPromptToolEmulation
             )
             let (retryData, retryResponse) = try await session.data(for: noEffortRequest)
             if let retryHTTP = retryResponse as? HTTPURLResponse {
+                data = retryData
+                http = retryHTTP
+            }
+        }
+
+        // Software-emulated tool-calling fallback for models/endpoints that reject native `tools` (400/404/422).
+        if !(200...299).contains(http.statusCode),
+           !usesPromptToolEmulation,
+           ModelCapabilityEmulator.shouldFallbackToPromptTools(statusCode: http.statusCode, responseBody: data) {
+            let emulatedSys = effectiveSystemPrompt + "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
+            var emulatedMessages = openAIMessages
+            emulatedMessages[0] = ["role": "system", "content": emulatedSys]
+            let noToolsRequest = try Self.buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: apiKey,
+                messages: emulatedMessages,
+                modelOverride: activeModel,
+                omitReasoningEffort: omitWireReasoningEffort,
+                omitTools: true
+            )
+            let (retryData, retryResponse) = try await session.data(for: noToolsRequest)
+            if let retryHTTP = retryResponse as? HTTPURLResponse, (200...299).contains(retryHTTP.statusCode) {
+                usesPromptToolEmulation = true
+                openAIMessages[0] = ["role": "system", "content": emulatedSys]
                 data = retryData
                 http = retryHTTP
             }
@@ -282,7 +342,9 @@ public actor VisionTurnClient {
                     profile: profile,
                     apiKey: apiKey,
                     messages: openAIMessages,
-                    modelOverride: candidate
+                    modelOverride: candidate,
+                    omitReasoningEffort: omitWireReasoningEffort,
+                    omitTools: usesPromptToolEmulation
                 )
                 let (candData, candResp) = try await session.data(for: candidateReq)
                 if let candHTTP = candResp as? HTTPURLResponse {
@@ -666,7 +728,8 @@ public actor VisionTurnClient {
         apiKey: String,
         messages: [[String: Any]],
         modelOverride: String? = nil,
-        omitReasoningEffort: Bool = false
+        omitReasoningEffort: Bool = false,
+        omitTools: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -678,10 +741,12 @@ public actor VisionTurnClient {
         var body: [String: Any] = [
             "model": model,
             "messages": messages,
-            "tools": SkydiveToolSchemas.openAITools(forRealtime: false),
-            "tool_choice": "auto",
             "max_tokens": 1200
         ]
+        if !omitTools {
+            body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false)
+            body["tool_choice"] = "auto"
+        }
         if !omitReasoningEffort {
             for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
                 body[key] = value
@@ -741,7 +806,8 @@ public actor VisionTurnClient {
                     continue
                 }
                 let (argDict, rawArgStr) = decodeToolArguments(fn["arguments"])
-                if let action = parseToolCallCompatible(name: name, arguments: argDict, pictureSize: pictureSize) {
+                if let rawAction = parseToolCallCompatible(name: name, arguments: argDict, pictureSize: pictureSize) {
+                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: pictureSize)
                     proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawArgStr))
                 } else {
                     unparsedCalls.append(UnparsedToolCall(
@@ -753,8 +819,10 @@ public actor VisionTurnClient {
             }
         }
 
-        let inlineActions = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
-            ? extractInlineActions(from: assistantText, pictureSize: pictureSize)
+        let inlineActions: [DesktopAction] = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
+            ? extractInlineActions(from: assistantText, pictureSize: pictureSize).map {
+                ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: pictureSize)
+            }
             : []
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["prompt_tokens"] as? Int) ?? 0
@@ -841,10 +909,19 @@ public actor VisionTurnClient {
         }
         pendingAnthropicToolResults.removeAll()
 
+        let anthropicWireThinking = Self.supportsAnthropicExtendedThinking(model: profile.model)
+        var effectiveSystemPrompt = systemPrompt
+        if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
+            for: profile.effectiveReasoningEffort,
+            wireSupported: anthropicWireThinking
+        ) {
+            effectiveSystemPrompt += "\n\n" + emulatedReasoning
+        }
+
         let request = try Self.buildAnthropicMessagesRequest(
             profile: profile,
             apiKey: apiKey,
-            systemPrompt: systemPrompt,
+            systemPrompt: effectiveSystemPrompt,
             messages: anthropicMessages
         )
         var (data, response) = try await session.data(for: request)
@@ -860,7 +937,7 @@ public actor VisionTurnClient {
             let noThinkReq = try Self.buildAnthropicMessagesRequest(
                 profile: profile,
                 apiKey: apiKey,
-                systemPrompt: systemPrompt,
+                systemPrompt: effectiveSystemPrompt,
                 messages: anthropicMessages,
                 omitThinking: true
             )
@@ -900,7 +977,8 @@ public actor VisionTurnClient {
                       let inputDict = block["input"] as? [String: Any] {
                 let rawData = try? JSONSerialization.data(withJSONObject: inputDict)
                 let rawStr = rawData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                if let action = Self.parseToolCallCompatible(name: name, arguments: inputDict, pictureSize: viewportSize) {
+                if let rawAction = Self.parseToolCallCompatible(name: name, arguments: inputDict, pictureSize: viewportSize) {
+                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: viewportSize)
                     proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawStr))
                 } else {
                     unparsedCalls.append(UnparsedToolCall(id: callID, name: name, error: "Could not parse tool '\(name)'"))
@@ -909,8 +987,10 @@ public actor VisionTurnClient {
         }
 
         let fullText = textParts.joined(separator: "\n")
-        let inlineActions = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
-            ? Self.extractInlineActions(from: fullText, pictureSize: viewportSize)
+        let inlineActions: [DesktopAction] = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
+            ? Self.extractInlineActions(from: fullText, pictureSize: viewportSize).map {
+                ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: viewportSize)
+            }
             : []
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["input_tokens"] as? Int) ?? 0

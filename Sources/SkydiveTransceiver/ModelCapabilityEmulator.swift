@@ -1,0 +1,128 @@
+import CoreGraphics
+import DesktopControl
+import Foundation
+import SkydiveSupport
+
+/// Software emulation layer bringing OpenAI-native / Skydive-native capabilities to ANY model
+/// (local MLX/Ollama/Qwen-4, Gemini Web, OpenRouter `:free`, Anthropic Claude, DeepSeek, Llama/Gemma):
+/// 1. Automatic Prompt-Injected Tool Calling fallback when a provider rejects native `tools` (400/404/422)
+/// 2. Prompt-level Reasoning Effort emulation when a model lacks wire `reasoning_effort` / `thinking`
+/// 3. Automatic unit-normalized `[0..1]` coordinate adaptation into picture pixel space
+/// 4. Safe conversion of `role: "tool"` feedback into user-turn context for non-tool endpoints
+public enum ModelCapabilityEmulator {
+    /// Detects HTTP 400/404/422 responses indicating the provider or model does not support
+    /// OpenAI-style `tools` / function calling, triggering automatic prompt-emulated tool fallback.
+    public static func shouldFallbackToPromptTools(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 404 || statusCode == 422 else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        let markers = [
+            "does not support tools",
+            "tool use is not supported",
+            "tools are not supported",
+            "tools is not supported",
+            "function calling is not supported",
+            "function_call",
+            "no endpoints found that support tool use",
+            "tool_choice",
+            "unsupported parameter: 'tools'",
+            "unrecognized request argument supplied: tools"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    /// Compact system-prompt contract injected when a model runs in prompt-emulated tool mode
+    /// (without wire `tools` JSON schema), ensuring any vision LLM can still drive the Mac cleanly.
+    public static func promptToolEmulationInstructions() -> String {
+        """
+        ## Tool-Call Emulation Mode (No Native Function-Calling Schema)
+        This model endpoint does not accept native JSON `tools`. Emit actions using `<tool_call>` JSON blocks (one per action; batch deterministic steps together):
+        - Focus/open app: `<tool_call>{"name":"focus_app","arguments":{"name":"AppName"}}</tool_call>`
+        - Click: `<tool_call>{"name":"click_mouse","arguments":{"x":640,"y":360,"button":"left","click_type":"single"}}</tool_call>`
+        - Move: `<tool_call>{"name":"move_mouse","arguments":{"x":640,"y":360}}</tool_call>`
+        - Drag: `<tool_call>{"name":"drag_mouse","arguments":{"from_x":100,"from_y":200,"to_x":400,"to_y":200}}</tool_call>`
+        - Scroll: `<tool_call>{"name":"scroll_screen","arguments":{"dy":-240}}</tool_call>`
+        - Type text: `<tool_call>{"name":"type_text","arguments":{"text":"hello"}}</tool_call>`
+        - Press key / hotkey: `<tool_call>{"name":"press_key","arguments":{"key":"return"}}</tool_call>` or `<tool_call>{"name":"hotkey","arguments":{"keys":["cmd","c"]}}</tool_call>`
+        - Annotate / clear: `<tool_call>{"name":"annotate_screen","arguments":{"kind":"circle","x1":640,"y1":360,"radius":48,"color":"#3566F0"}}</tool_call>` / `<tool_call>{"name":"clear_annotations","arguments":{}}</tool_call>`
+        - Switch display: `<tool_call>{"name":"switch_display","arguments":{"display":"1"}}</tool_call>`
+        - Finish task: `<tool_call>{"name":"finish_task","arguments":{"summary":"Concise 1-sentence summary"}}</tool_call>`
+        Always emit valid JSON inside `<tool_call>...</tool_call>` (or a ` ```skydive ` line block) and never describe actions in prose alone when action is requested.
+        """
+    }
+
+    /// Software-emulated reasoning depth guidance for models that do not accept native
+    /// `reasoning_effort` or Anthropic `thinking` parameters.
+    public static func reasoningEffortGuidance(for effort: ReasoningEffort, wireSupported: Bool) -> String? {
+        guard !wireSupported else { return nil }
+        switch effort {
+        case .none:
+            return "## Reasoning Mode (Instant)\nRespond directly and act immediately without verbose deliberation."
+        case .low:
+            return "## Reasoning Mode (Low)\nThink briefly in a concise `<think>...</think>` block (1–2 sentences) before emitting tool calls."
+        case .medium:
+            return "## Reasoning Mode (Medium)\nVerify target coordinates and window focus briefly inside `<think>...</think>` before acting."
+        case .high, .extraHigh, .max, .pro:
+            return "## Reasoning Mode (\(effort.displayName))\nCarefully verify UI state, element coordinates, potential side effects, and multi-step plan inside `<think>...</think>` before emitting decisive tool calls."
+        }
+    }
+
+    /// Formats prior tool outputs as a readable user-turn prefix when operating in prompt-emulated
+    /// tool mode (where `role: "tool"` messages would be rejected by the upstream server).
+    public static func formatToolFeedbackAsUserText(
+        _ feedback: [(callID: String, name: String, result: String)]
+    ) -> String {
+        guard !feedback.isEmpty else { return "" }
+        let lines = feedback.map { "- \($0.name) → \($0.result)" }
+        return "Previous action results:\n" + lines.joined(separator: "\n")
+    }
+
+    /// Adapts unit-normalized `[0..1]` fractional coordinates (emitted by some open vision models)
+    /// into picture pixel coordinates without ever altering genuine integer pixel coordinates.
+    public static func adaptNormalizedCoordinates(
+        action: DesktopAction,
+        pictureSize: CGSize
+    ) -> DesktopAction {
+        guard pictureSize.width >= 100, pictureSize.height >= 100 else { return action }
+
+        func isUnitFractional(_ pt: CGPoint) -> Bool {
+            guard pt.x >= 0, pt.x <= 1.0, pt.y >= 0, pt.y <= 1.0 else { return false }
+            let xHasFraction = pt.x > 0 && pt.x < 1.0
+            let yHasFraction = pt.y > 0 && pt.y < 1.0
+            return xHasFraction || yHasFraction
+        }
+
+        func scale(_ pt: CGPoint) -> CGPoint {
+            guard isUnitFractional(pt) else { return pt }
+            return CGPoint(x: pt.x * pictureSize.width, y: pt.y * pictureSize.height)
+        }
+
+        switch action {
+        case .move(let pt, let speed):
+            return .move(point: scale(pt), speed: speed)
+        case .click(let btn, let count, let maybePt):
+            return .click(button: btn, count: count, point: maybePt.map(scale))
+        case .drag(let from, let to, let waypoints, let btn, let speed):
+            return .drag(
+                from: scale(from),
+                to: scale(to),
+                waypoints: waypoints.map(scale),
+                button: btn,
+                speed: speed
+            )
+        case .scroll(let dy, let dx, let maybeAt):
+            return .scroll(deltaY: dy, deltaX: dx, at: maybeAt.map(scale))
+        case .confirm(let ms, let pt, let desc):
+            return .confirm(milliseconds: ms, point: scale(pt), description: desc)
+        case .draw(var drawing):
+            if !drawing.points.isEmpty && drawing.points.allSatisfy({ isUnitFractional($0) }) {
+                drawing.points = drawing.points.map(scale)
+                if let r = drawing.radius, r > 0, r <= 1.0 {
+                    drawing.radius = r * min(pictureSize.width, pictureSize.height)
+                }
+            }
+            return .draw(drawing)
+        default:
+            return action
+        }
+    }
+}

@@ -146,7 +146,50 @@ public struct SlowConnectionDetector: Hashable, Sendable {
         public var failureSlowCount: Int = 2
         public var failureWindowSeconds: TimeInterval = 120
 
-        public init() {}
+        public init(
+            modelDegradedMs: Double = 2_500,
+            modelSlowMs: Double = 5_000,
+            turnDegradedMs: Double = 8_000,
+            turnSlowMs: Double = 15_000,
+            rttDegradedMs: Double = 250,
+            rttSlowMs: Double = 600,
+            spikeFactor: Double = 3,
+            failureSlowCount: Int = 2,
+            failureWindowSeconds: TimeInterval = 120
+        ) {
+            self.modelDegradedMs = modelDegradedMs
+            self.modelSlowMs = modelSlowMs
+            self.turnDegradedMs = turnDegradedMs
+            self.turnSlowMs = turnSlowMs
+            self.rttDegradedMs = rttDegradedMs
+            self.rttSlowMs = rttSlowMs
+            self.spikeFactor = spikeFactor
+            self.failureSlowCount = failureSlowCount
+            self.failureWindowSeconds = failureWindowSeconds
+        }
+
+        /// Tight interactive thresholds for low-latency native Realtime WebSocket voice sessions.
+        public static let realtimeVoice = Thresholds(
+            modelDegradedMs: 3_000,
+            modelSlowMs: 6_000,
+            turnDegradedMs: 8_000,
+            turnSlowMs: 15_000,
+            rttDegradedMs: 250,
+            rttSlowMs: 600,
+            spikeFactor: 3.0
+        )
+
+        /// Relaxed thresholds for HTTP multimodal vision/reasoning models (Gemini, Qwen-4, Claude, OpenRouter)
+        /// where 6–15s per reasoning turn is normal and must not trigger false "Slow connection" alerts.
+        public static let visionTurn = Thresholds(
+            modelDegradedMs: 18_000,
+            modelSlowMs: 35_000,
+            turnDegradedMs: 25_000,
+            turnSlowMs: 50_000,
+            rttDegradedMs: 400,
+            rttSlowMs: 1_000,
+            spikeFactor: 4.0
+        )
 
         func limits(for kind: SampleKind) -> (degraded: Double, slow: Double) {
             switch kind {

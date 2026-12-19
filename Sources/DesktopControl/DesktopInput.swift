@@ -494,6 +494,7 @@ public final class DesktopInput: @unchecked Sendable {
         case .focusApplicationWindow: try await performHotkey(["ctrl", "f4"])
         case .toggleDockAutohide: try await performHotkey(["cmd", "opt", "d"])
         case .characterViewer: try await performHotkey(["ctrl", "cmd", "space"])
+        case .toggleVoiceOver: try await performHotkey(["cmd", "f5"])
         }
     }
 

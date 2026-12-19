@@ -63,7 +63,9 @@ struct GlassComposerView: View {
         if session.runState == .working { return session.statusHeadline }
         if session.isVoiceActive {
             if session.isMicrophoneMuted { return "Muted" }
-            return session.isLocalVoiceMode ? "Listening · Qwen ASR" : "Listening"
+            if session.isAssistantSpeaking { return "Speaking…" }
+            if session.isUserSpeaking { return "Hearing you…" }
+            return session.isLocalVoiceMode ? "Listening · Duplex" : "Listening"
         }
         // When idle with an AssistantReplyPlatter already showing the full summary
         // below, keep the Blossom pill compact ("Done") rather than duplicating a
@@ -323,18 +325,28 @@ struct GlassComposerView: View {
                         editorFocused = true
                     }
 
-                // Compact live mic toggle right inside the collapsed pill so users can talk
-                // to steer an active run (or toggle voice on/off) without stopping the task.
+                // Compact live mic / GlassMicrophoneWaveform toggle right inside the collapsed pill
+                // so users can talk to steer an active run (or interrupt spoken replies) anytime.
                 Button {
                     session.toggleVoiceMode()
                 } label: {
-                    Image(systemName: session.isVoiceActive ? (session.isUserSpeaking ? "waveform.circle.fill" : "waveform") : "mic")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.75))
+                    if session.isVoiceActive {
+                        GlassMicrophoneWaveform(
+                            speechLevel: session.speechLevel,
+                            isUserSpeaking: session.isUserSpeaking,
+                            isAssistantSpeaking: session.isAssistantSpeaking,
+                            isMuted: session.isMicrophoneMuted
+                        )
                         .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "mic")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.75))
+                            .frame(width: 24, height: 24)
+                    }
                 }
                 .buttonStyle(.plain)
-                .help(session.isVoiceActive ? "Stop listening" : "Talk while running (Qwen3-ASR)")
+                .help(session.isVoiceActive ? "Stop voice mode" : "Start full-duplex voice")
 
                 if isWorkingOrVoice {
                     SkydiveWhiteStopButton(diameter: 26, squareSize: 9) {
@@ -401,14 +413,24 @@ struct GlassComposerView: View {
                     // Compact reasoning effort gauge (`composer-gauge-*`) beside the mic button
                     reasoningGaugeMenu
 
-                    // Delicate thin-stroke microphone button matching Skydive's native capsule
+                    // Delicate thin-stroke microphone button (transitions to live GlassMicrophoneWaveform when active)
                     Button {
                         session.toggleVoiceMode()
                     } label: {
-                        Image(systemName: session.isVoiceActive ? "waveform" : "mic")
-                            .font(.system(size: 16.5, weight: .light))
-                            .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.88))
+                        if session.isVoiceActive {
+                            GlassMicrophoneWaveform(
+                                speechLevel: session.speechLevel,
+                                isUserSpeaking: session.isUserSpeaking,
+                                isAssistantSpeaking: session.isAssistantSpeaking,
+                                isMuted: session.isMicrophoneMuted
+                            )
                             .frame(width: 28, height: 28)
+                        } else {
+                            Image(systemName: "mic")
+                                .font(.system(size: 16.5, weight: .light))
+                                .foregroundStyle(Color.primary.opacity(0.88))
+                                .frame(width: 28, height: 28)
+                        }
                     }
                     .buttonStyle(.plain)
                     .help(session.isVoiceActive ? "Stop voice mode" : "Speak to Skydive")
@@ -1076,25 +1098,6 @@ private extension View {
                 self.buttonStyle(.borderedProminent)
             } else {
                 self.buttonStyle(.bordered)
-            }
-        }
-    }
-}
-
-struct GlassMicrophoneWaveform: View {
-    var level: Float
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2.5) {
-                ForEach(0..<4, id: \.self) { idx in
-                    let wave = abs(sin(t * 7.5 + Double(idx) * 1.15))
-                    let h = max(3.5, CGFloat(level) * 13.0 * CGFloat(0.45 + 0.55 * wave) + 3.0)
-                    Capsule()
-                        .fill(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
-                        .frame(width: 2.5, height: min(15, h))
-                }
             }
         }
     }

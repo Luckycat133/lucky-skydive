@@ -60,6 +60,7 @@ public final class DesktopSession {
     public var isMicrophoneMuted: Bool = false
     public var speechLevel: Float = 0
     public var isUserSpeaking: Bool = false
+    public var isAssistantSpeaking: Bool = false
 
     // Live HUD activity state
     public var activeTask: SessionTaskRecord?
@@ -127,6 +128,8 @@ public final class DesktopSession {
         let attachments: [ComposerAttachment]
     }
     private var pendingLiveSteerInputs: [LiveSteerInput] = []
+    private var pendingStateSyncNotes: [String] = []
+    private var interruptedForLiveSteering: Bool = false
 
     // Serialized realtime voice tool execution (FIFO, single worker).
     struct PendingVoiceToolCall {
@@ -259,6 +262,11 @@ public final class DesktopSession {
                     self.localSpeaker.stop()
                 }
             }
+        }
+        localSpeaker.onSpeakingStateChanged = { [weak self] speaking in
+            guard let self else { return }
+            self.isAssistantSpeaking = speaking
+            self.audioEngine.meter.setAssistantSpeaking(speaking)
         }
         audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking in
             guard let self else { return }
@@ -481,6 +489,8 @@ public final class DesktopSession {
     public func startNewConversation() {
         visionClient = nil
         pendingLiveSteerInputs.removeAll()
+        pendingStateSyncNotes.removeAll()
+        interruptedForLiveSteering = false
         metadataBuilder.reset()
         lastAssistantReply = ""
         noticeMessage = nil
@@ -581,13 +591,18 @@ public final class DesktopSession {
                 return
             }
             pendingLiveSteerInputs.append(LiveSteerInput(text: text, source: source, attachments: attachmentsSnapshot))
+            // Interrupt any remaining actions in the current multi-action batch immediately so the model
+            // re-observes and steers right away (simulated full-duplex barge-in / REA steering parity).
+            interruptedForLiveSteering = true
+            desktopInput.cancelAndReleaseAll()
+            localSpeaker.stop()
             if currentGoalPrompt.isEmpty {
                 currentGoalPrompt = text
             } else {
                 currentGoalPrompt += "\nLive user follow-up: \(text)"
             }
             statusHeadline = "Steering: \(String(text.prefix(48)))"
-            noticeMessage = "Received live update — steering next step…"
+            noticeMessage = "Received live update — steering immediately…"
             if source != .voice {
                 log.append(
                     channel: .user,
@@ -707,7 +722,13 @@ public final class DesktopSession {
     }
 
     public func clearAnnotations() {
+        let hadAnnotations = annotationCount > 0
         drawingOverlay.clear(id: nil)
+        if hadAnnotations {
+            pendingStateSyncNotes.append(
+                "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates."
+            )
+        }
         log.append(channel: .system, title: "Cleared screen annotations")
     }
 
@@ -803,8 +824,12 @@ public final class DesktopSession {
     public func stopEverything(reason: String = "Stopped by user") {
         sounds.play(.stop)
         localSpeaker.stop()
+        isAssistantSpeaking = false
+        audioEngine.meter.setAssistantSpeaking(false)
         metadataBuilder.reset()
         pendingLiveSteerInputs.removeAll()
+        pendingStateSyncNotes.removeAll()
+        interruptedForLiveSteering = false
         activeRunTask?.cancel()
         activeRunTask = nil
 
@@ -894,6 +919,7 @@ public final class DesktopSession {
             self.visionClient = client
         }
         pendingLiveSteerInputs.removeAll()
+        interruptedForLiveSteering = false
 
         activeRunTask = Task { [weak self] in
             guard let self else { return }
@@ -918,6 +944,7 @@ public final class DesktopSession {
     ) async {
         let runToken = UUID()
         activeVisionRunToken = runToken
+        log.configureConnectionThresholds(isRealtime: false)
         refreshAgentActing()
         defer {
             activeTurnStartedAt = nil
@@ -966,6 +993,17 @@ public final class DesktopSession {
             for step in 1...max(1, profile.maxStepsPerTurn) {
                 if Task.isCancelled { break }
 
+                if interruptedForLiveSteering {
+                    interruptedForLiveSteering = false
+                    desktopInput.resetCancellation()
+                }
+
+                var contextUpdates: [String] = []
+                if !pendingStateSyncNotes.isEmpty {
+                    contextUpdates.append(contentsOf: pendingStateSyncNotes)
+                    pendingStateSyncNotes.removeAll()
+                }
+
                 // Drain any live voice/text steering messages that arrived during the previous step.
                 if !pendingLiveSteerInputs.isEmpty {
                     let drained = pendingLiveSteerInputs
@@ -974,15 +1012,20 @@ public final class DesktopSession {
                         let prefix = item.source == .voice ? "[Live voice]" : "[Live message]"
                         return "\(prefix) \(item.text)"
                     }.joined(separator: "\n")
-                    if let existingPrompt = stepPrompt, !existingPrompt.isEmpty {
-                        stepPrompt = "\(existingPrompt)\n\nLive user follow-up:\n\(steerText)"
-                    } else {
-                        stepPrompt = "Live user follow-up while running (adapt your next action immediately):\n\(steerText)"
-                    }
+                    contextUpdates.append("Live user follow-up while running (adapt your next action immediately):\n\(steerText)")
                     for item in drained where !item.attachments.isEmpty {
                         stepAttachments.append(contentsOf: item.attachments)
                     }
                     noticeMessage = nil
+                }
+
+                if !contextUpdates.isEmpty {
+                    let joinedUpdates = contextUpdates.joined(separator: "\n\n")
+                    if let existingPrompt = stepPrompt, !existingPrompt.isEmpty {
+                        stepPrompt = "\(existingPrompt)\n\n\(joinedUpdates)"
+                    } else {
+                        stepPrompt = joinedUpdates
+                    }
                 }
 
                 statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
@@ -1077,6 +1120,11 @@ public final class DesktopSession {
 
                 if !turn.assistantText.isEmpty {
                     lastAssistantReply = turn.assistantText
+                    // In simulated full-duplex local voice mode, speak brief intermediate replies aloud
+                    // while executing actions (interrupted instantly if the user barges in).
+                    if isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies && !plannedSummaries.isEmpty {
+                        localSpeaker.enqueue(turn.assistantText)
+                    }
                     log.append(
                         channel: .assistant,
                         title: turn.assistantText,
@@ -1135,6 +1183,14 @@ public final class DesktopSession {
                 if !turn.toolCalls.isEmpty {
                     for call in turn.toolCalls {
                         if Task.isCancelled { break }
+                        if interruptedForLiveSteering {
+                            pendingToolFeedback.append((
+                                call.id,
+                                call.name,
+                                "Commands interrupted for launcher steering. Earlier commands may already have taken effect. Use this picture to decide what to do next."
+                            ))
+                            continue
+                        }
                         let result = await executeGuardedAction(
                             call.action,
                             callID: call.id,
@@ -1144,6 +1200,14 @@ public final class DesktopSession {
                             latestFrame: frame,
                             taskID: taskRec?.id
                         )
+                        if interruptedForLiveSteering {
+                            pendingToolFeedback.append((
+                                call.id,
+                                call.name,
+                                "Commands interrupted for launcher steering. Earlier commands may already have taken effect. Use this picture to decide what to do next."
+                            ))
+                            continue
+                        }
                         pendingToolFeedback.append((call.id, call.name, result.message))
                         if !result.didStop {
                             executedActionSummaries.append(call.action.humanSummary)
@@ -1165,7 +1229,12 @@ public final class DesktopSession {
                         }
                     }
                     for action in turn.inlineActions {
-                        if Task.isCancelled { break }
+                        if Task.isCancelled || interruptedForLiveSteering {
+                            if interruptedForLiveSteering {
+                                inlineFeedback.append("Commands interrupted for launcher steering. Earlier commands may already have taken effect. Use this picture to decide what to do next.")
+                            }
+                            break
+                        }
                         let result = await executeGuardedAction(
                             action,
                             callID: UUID().uuidString,
@@ -1175,6 +1244,10 @@ public final class DesktopSession {
                             latestFrame: frame,
                             taskID: taskRec?.id
                         )
+                        if interruptedForLiveSteering {
+                            inlineFeedback.append("Commands interrupted for launcher steering. Earlier commands may already have taken effect. Use this picture to decide what to do next.")
+                            break
+                        }
                         let message = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !result.didStop {
                             executedActionSummaries.append(action.humanSummary)
@@ -1188,6 +1261,12 @@ public final class DesktopSession {
                             break
                         }
                     }
+                }
+
+                if interruptedForLiveSteering {
+                    interruptedForLiveSteering = false
+                    desktopInput.resetCancellation()
+                    continue
                 }
 
                 if shouldStop {

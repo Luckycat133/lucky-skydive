@@ -39,6 +39,7 @@ public enum SymbolicHotKey: String, Codable, CaseIterable, Sendable {
     case spotlight = "spotlight_window"
     case toggleDockAutohide = "toggle_dock_autohide"
     case characterViewer = "character_viewer"
+    case toggleVoiceOver = "toggle_voice_over"
 }
 
 public enum DesktopDrawingTextStyle: String, Codable, CaseIterable, Sendable {

@@ -160,8 +160,9 @@ public final class WebSocketLogModel {
     /// Synthesises Context Window turns from `.user` / `.assistant` / `.command` log entries.
     public var autoDeriveContextTurns: Bool = true
 
-    // Connection health
-    public private(set) var connectionDetector = SlowConnectionDetector()
+    // Connection health (defaults to relaxed `.visionTurn` thresholds for HTTP vision/reasoning models;
+    // switched to `.realtimeVoice` automatically during native WebSocket Realtime sessions).
+    public private(set) var connectionDetector = SlowConnectionDetector(thresholds: .visionTurn)
     public private(set) var isConnectionSlow: Bool = false
     public private(set) var slowConnectionReason: String?
 
@@ -314,6 +315,18 @@ public final class WebSocketLogModel {
     public func recordConnectionFailure(_ description: String, at date: Date = Date()) {
         connectionDetector.recordFailure(description, at: date)
         publishConnectionState()
+    }
+
+    /// Configures `SlowConnectionDetector` thresholds to match the active transport mode:
+    /// tight (`3s/6s`) for low-latency native Realtime WebSocket voice, or relaxed (`18s/35s`)
+    /// for HTTP multimodal vision/reasoning models.
+    public func configureConnectionThresholds(isRealtime: Bool) {
+        let target: SlowConnectionDetector.Thresholds = isRealtime ? .realtimeVoice : .visionTurn
+        if connectionDetector.thresholds != target {
+            connectionDetector.thresholds = target
+            connectionDetector.reset()
+            publishConnectionState()
+        }
     }
 
     /// Resets connection-health metrics when switching providers/models so stale errors
