@@ -208,10 +208,10 @@ final class SkydiveCoreTests: XCTestCase {
         let anthropic = SkydiveToolSchemas.anthropicTools()
         let gemini = SkydiveToolSchemas.geminiFunctionDeclarations()
 
-        XCTAssertEqual(openAI.count, 14)
-        XCTAssertEqual(realtime.count, 14)
-        XCTAssertEqual(anthropic.count, 14)
-        XCTAssertEqual(gemini.count, 14)
+        XCTAssertEqual(openAI.count, 15)
+        XCTAssertEqual(realtime.count, 15)
+        XCTAssertEqual(anthropic.count, 15)
+        XCTAssertEqual(gemini.count, 15)
 
         let prompt = SkydiveSystemPrompt.build(
             pictureSize: CGSize(width: 1440, height: 900),
@@ -1632,7 +1632,7 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
         XCTAssertEqual(session["tool_choice"] as? String, "auto")
 
         let tools = try XCTUnwrap(session["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 14)
+        XCTAssertEqual(tools.count, 15)
 
         let audio = try XCTUnwrap(session["audio"] as? [String: Any])
         let input = try XCTUnwrap(audio["input"] as? [String: Any])
@@ -3399,6 +3399,131 @@ final class ModelCatalogAndEffortTests: XCTestCase {
             baseURL: "https://api.openai.com/v1",
             attemptedModel: "nvidia/nemotron-3.5-super-vl:free"
         ).isEmpty)
+    }
+
+    func testAudioResamplerPreservesInputRanDryChunksAndTriggersQuietSpeechVAD() throws {
+        let outFmt = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: true
+        ))
+
+        // Regression: 24kHz AirPods HFP, 44.1kHz, and 48kHz Studio Display mics all return
+        // AVAudioConverterOutputStatus.inputRanDry with valid resampled frames. None may be dropped.
+        for hwRate in [24_000.0, 44_100.0, 48_000.0] {
+            let inFmt = try XCTUnwrap(AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: hwRate,
+                channels: 1,
+                interleaved: false
+            ))
+            let converter = try XCTUnwrap(AVAudioConverter(from: inFmt, to: outFmt))
+            let inBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: 2048))
+            inBuf.frameLength = 2048
+            if let ch = inBuf.floatChannelData?[0] {
+                for i in 0..<2048 {
+                    ch[i] = sinf(Float(i) * 0.12) * 0.35
+                }
+            }
+            let pcm = DesktopAudioEngine.convertToPCM16(buffer: inBuf, using: converter, outputFormat: outFmt)
+            XCTAssertNotNil(pcm, "Expected non-nil PCM16 data when resampling \(Int(hwRate))Hz -> 16kHz")
+            XCTAssertGreaterThan(pcm?.count ?? 0, 1000, "Expected >1000 PCM16 bytes at \(Int(hwRate))Hz")
+        }
+
+        // Regression: moderate indoor / AirPods speaking amplitude (~0.025 RMS) must trigger VAD
+        let meter = MicrophoneMeter()
+        let vadFmt = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false))
+        let speechBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: vadFmt, frameCapacity: 1024))
+        speechBuf.frameLength = 1024
+        if let ch = speechBuf.floatChannelData?[0] {
+            for i in 0..<1024 {
+                ch[i] = sinf(Float(i) * 0.2) * 0.035 // ~0.025 RMS
+            }
+        }
+        var triggered = false
+        for _ in 0..<4 {
+            if meter.process(buffer: speechBuf).isSpeaking {
+                triggered = true
+                break
+            }
+        }
+        XCTAssertTrue(triggered, "Expected normal indoor/AirPods speech amplitude to trigger MicrophoneMeter VAD")
+    }
+
+    func testFocusAppActionParsingSchemaAndNonDestructiveSafety() {
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "focus_app", arguments: ["name": "Codex"]),
+            .focusApp(name: "Codex")
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "activate_app", arguments: ["app": "com.openai.codex"]),
+            .focusApp(name: "com.openai.codex")
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseSingleLine("focus_app Google Chrome"),
+            .focusApp(name: "Google Chrome")
+        )
+
+        let openAIToolNames = SkydiveToolSchemas.openAITools(forRealtime: false).compactMap {
+            ($0["function"] as? [String: Any])?["name"] as? String
+        }
+        XCTAssertTrue(openAIToolNames.contains("focus_app"))
+
+        let focusAction = DesktopAction.focusApp(name: "Codex")
+        XCTAssertFalse(SafetyGuardian.isMutatingAction(focusAction))
+        XCTAssertEqual(SafetyGuardian.evaluate(action: focusAction, focus: nil, strictness: .strict).verdict, .allowed)
+    }
+
+    func testVisionTurnClientDanglingToolCallRepairAndHistoryTrimming() async {
+        // 1. Repair dangling OpenAI tool_calls before next user turn so reused client never hits HTTP 400
+        var openAIMsgs: [[String: Any]] = [
+            ["role": "system", "content": "sys"],
+            ["role": "user", "content": "Bring Codex to front"],
+            [
+                "role": "assistant",
+                "content": NSNull(),
+                "tool_calls": [
+                    ["id": "call_focus_1", "type": "function", "function": ["name": "focus_app", "arguments": "{\"name\":\"Codex\"}"]],
+                    ["id": "call_finish_2", "type": "function", "function": ["name": "finish_task", "arguments": "{\"summary\":\"Done\"}"]]
+                ]
+            ],
+            ["role": "tool", "tool_call_id": "call_focus_1", "content": "OK"]
+        ]
+        VisionTurnClient.repairDanglingOpenAIToolCalls(in: &openAIMsgs, incomingFeedback: [])
+        XCTAssertEqual(openAIMsgs.count, 5)
+        XCTAssertEqual(openAIMsgs.last?["role"] as? String, "tool")
+        XCTAssertEqual(openAIMsgs.last?["tool_call_id"] as? String, "call_finish_2")
+
+        // 2. Detect missing Anthropic tool_use replies
+        let anthropicMsgs: [[String: Any]] = [
+            ["role": "user", "content": [["type": "text", "text": "Hi"]]],
+            ["role": "assistant", "content": [["type": "tool_use", "id": "tu_99", "name": "finish_task", "input": ["summary": "ok"]]]]
+        ]
+        XCTAssertEqual(VisionTurnClient.missingAnthropicToolUseIDs(in: anthropicMsgs, incomingFeedback: []), ["tu_99"])
+        XCTAssertTrue(VisionTurnClient.missingAnthropicToolUseIDs(
+            in: anthropicMsgs,
+            incomingFeedback: [(callID: "tu_99", name: "finish_task", result: "ok")]
+        ).isEmpty)
+
+        // 3. History trimming preserves system message and cuts strictly at a `user` message boundary
+        var longHistory: [[String: Any]] = [["role": "system", "content": "sys"]]
+        for i in 0..<15 {
+            longHistory.append(["role": "user", "content": "Turn \(i)"])
+            longHistory.append(["role": "assistant", "content": "Reply \(i)"])
+        }
+        VisionTurnClient.trimOpenAIHistory(&longHistory, maxNonSystemMessages: 10)
+        XCTAssertEqual(longHistory.first?["role"] as? String, "system")
+        XCTAssertEqual(longHistory[1]["role"] as? String, "user")
+        XCTAssertLessThanOrEqual(longHistory.count, 11)
+
+        // 4. Client profile matching helper
+        let p = EngineProfile(name: "Test", provider: .openAICompatible, baseURL: "http://127.0.0.1:8080/v1", model: "demo")
+        let client = VisionTurnClient(profile: p, apiKey: " key1 ")
+        let matchedSame = await client.matches(profile: p, apiKey: "key1")
+        let matchedDiff = await client.matches(profile: p, apiKey: "key2")
+        XCTAssertTrue(matchedSame)
+        XCTAssertFalse(matchedDiff)
     }
 }
 

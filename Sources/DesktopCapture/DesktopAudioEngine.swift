@@ -26,8 +26,8 @@ public enum BlossomTimingPreset: String, Codable, CaseIterable, Sendable, Identi
         case .fasterReleaseAndFade: return 0.34
         }
     }
-    public var speakingThreshold: Float { 0.08 }
-    public var idleThreshold: Float { 0.03 }
+    public var speakingThreshold: Float { 0.045 }
+    public var idleThreshold: Float { 0.018 }
 }
 
 public struct MicrophoneReading: Sendable {
@@ -47,7 +47,7 @@ public final class MicrophoneMeter: @unchecked Sendable {
     private let lock = NSLock()
     private var preset: BlossomTimingPreset = .standard
     private var envelope: Float = 0
-    private var noiseFloor: Float = 0.015
+    private var noiseFloor: Float = 0.004
     private var speaking: Bool = false
 
     public init(preset: BlossomTimingPreset = .standard) {
@@ -78,7 +78,7 @@ public final class MicrophoneMeter: @unchecked Sendable {
         }
 
         let aboveFloor = max(0, rms - noiseFloor * 1.15)
-        let normalized = min(1.0, powf(aboveFloor * 6.5, 0.72))
+        let normalized = min(1.0, powf(aboveFloor * 9.5, 0.72))
 
         if normalized > envelope {
             envelope += (normalized - envelope) * preset.meterAttack
@@ -192,7 +192,9 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         }
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, time in
+        // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
+        // always deliver their live native format without sample-rate mismatch stalls.
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
             self?.handleInputBuffer(buffer, time: time)
         }
 
@@ -274,10 +276,35 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         let reading = meter.process(buffer: buffer)
         onMeterReading?(reading)
 
-        guard let converter, let outFmt = outputFormat else { return }
+        guard let outFmt = outputFormat else { return }
+        if converter == nil ||
+            converter?.inputFormat.sampleRate != buffer.format.sampleRate ||
+            converter?.inputFormat.channelCount != buffer.format.channelCount ||
+            converter?.inputFormat.commonFormat != buffer.format.commonFormat {
+            converter = AVAudioConverter(from: buffer.format, to: outFmt)
+        }
+        guard let converter,
+              let chunk = Self.convertToPCM16(buffer: buffer, using: converter, outputFormat: outFmt) else {
+            return
+        }
+        onPCM16Chunk?(chunk, rate)
+        onPCM16ChunkWithVAD?(chunk, rate, reading.isSpeaking)
+    }
+
+    /// Converts an incoming hardware PCM buffer into mono interleaved Int16 PCM bytes.
+    /// Accepts `.inputRanDry` alongside `.haveData` / `.endOfStream`, because Apple's
+    /// resampling `AVAudioConverter` (e.g. 24kHz AirPods or 48kHz USB → 16kHz) returns
+    /// `.inputRanDry` whenever a single tap buffer produces valid resampled frames without
+    /// filling the entire rounded-up capacity.
+    public static func convertToPCM16(
+        buffer: AVAudioPCMBuffer,
+        using converter: AVAudioConverter,
+        outputFormat outFmt: AVAudioFormat
+    ) -> Data? {
+        guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return nil }
         let ratio = outFmt.sampleRate / buffer.format.sampleRate
-        let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
-        guard let converted = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outFrames) else { return }
+        let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
+        guard let converted = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outFrames) else { return nil }
 
         var consumed = false
         var error: NSError?
@@ -291,12 +318,11 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             return buffer
         }
 
-        if status == .haveData || status == .endOfStream, converted.frameLength > 0,
-           let int16Ptr = converted.int16ChannelData?[0] {
-            let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
-            let chunk = Data(bytes: int16Ptr, count: byteCount)
-            onPCM16Chunk?(chunk, rate)
-            onPCM16ChunkWithVAD?(chunk, rate, reading.isSpeaking)
+        guard status != .error, error == nil, converted.frameLength > 0,
+              let int16Ptr = converted.int16ChannelData?[0] else {
+            return nil
         }
+        let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
+        return Data(bytes: int16Ptr, count: byteCount)
     }
 }

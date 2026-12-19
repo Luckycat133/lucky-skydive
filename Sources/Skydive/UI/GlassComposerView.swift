@@ -315,7 +315,7 @@ struct GlassComposerView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: 280)
+                    .frame(maxWidth: 260)
                     .titleShimmer(active: isWorkingOnTask && !session.isTranscribingLocalVoice)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -323,14 +323,31 @@ struct GlassComposerView: View {
                         editorFocused = true
                     }
 
+                // Compact live mic toggle right inside the collapsed pill so users can talk
+                // to steer an active run (or toggle voice on/off) without stopping the task.
+                Button {
+                    session.toggleVoiceMode()
+                } label: {
+                    Image(systemName: session.isVoiceActive ? (session.isUserSpeaking ? "waveform.circle.fill" : "waveform") : "mic")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(session.isVoiceActive ? "Stop listening" : "Talk while running (Qwen3-ASR)")
+
                 if isWorkingOrVoice {
                     SkydiveWhiteStopButton(diameter: 26, squareSize: 9) {
-                        session.stopEverything(reason: "Stopped from pill")
+                        if session.runState == .working && session.isVoiceActive {
+                            session.stopCurrentTaskKeepVoice(reason: "Stopped task from pill")
+                        } else {
+                            session.stopEverything(reason: "Stopped from pill")
+                        }
                     }
                 }
             }
             .padding(.leading, 16)
-            .padding(.trailing, isWorkingOrVoice ? 7 : 16)
+            .padding(.trailing, isWorkingOrVoice ? 7 : 10)
             .padding(.vertical, 7)
             .skydiveGlassCapsule(style: .regular, tint: adaptiveGlassTint)
             .shadow(color: Color.black.opacity(0.20), radius: 16, y: 6)
@@ -396,12 +413,7 @@ struct GlassComposerView: View {
                     .buttonStyle(.plain)
                     .help(session.isVoiceActive ? "Stop voice mode" : "Speak to Skydive")
 
-                    if isWorkingOrVoice {
-                        SkydiveWhiteStopButton(diameter: 28, squareSize: 9.5) {
-                            session.stopEverything(reason: "Stopped by user")
-                        }
-                        .transition(.scale.combined(with: .opacity))
-                    } else if canSubmit {
+                    if canSubmit {
                         Button {
                             submitWithPulse()
                         } label: {
@@ -410,7 +422,18 @@ struct GlassComposerView: View {
                                 .foregroundStyle(skydiveCobalt)
                         }
                         .buttonStyle(.plain)
-                        .help("Send instruction (Return)")
+                        .help(session.runState == .working ? "Steer running task (Return)" : "Send instruction (Return)")
+                        .transition(.scale.combined(with: .opacity))
+                    }
+
+                    if isWorkingOrVoice {
+                        SkydiveWhiteStopButton(diameter: 28, squareSize: 9.5) {
+                            if session.runState == .working && session.isVoiceActive {
+                                session.stopCurrentTaskKeepVoice(reason: "Stopped task")
+                            } else {
+                                session.stopEverything(reason: "Stopped by user")
+                            }
+                        }
                         .transition(.scale.combined(with: .opacity))
                     }
                 }
@@ -736,6 +759,9 @@ struct GlassComposerView: View {
             Button(session.isMicrophoneMuted ? "Unmute Microphone" : "Mute Microphone") {
                 session.toggleMicrophoneMute()
             }
+        }
+        Button("New Conversation") {
+            session.startNewConversation()
         }
         Button(session.showsUsagePlatter ? "Hide Session Usage Pill" : "Show Session Usage Pill") {
             session.showsUsagePlatter.toggle()

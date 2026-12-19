@@ -5,7 +5,7 @@ import SkydiveSupport
 
 /// Generates Skydive's system prompt and multimodal computer-use tool declarations.
 public enum SkydiveSystemPrompt {
-    public static func build(
+        public static func build(
         pictureSize: CGSize,
         displayBounds: CGRect,
         cursorSpeed: CursorSpeed,
@@ -14,6 +14,7 @@ public enum SkydiveSystemPrompt {
         memorySummary: String,
         activeTasksSummary: String,
         multiDisplaySummary: String = "",
+        runningAppsSummary: String = "",
         turnMetadata: PromptMetadata? = nil
     ) -> String {
         var sections: [String] = []
@@ -35,17 +36,22 @@ public enum SkydiveSystemPrompt {
         sections.append("""
         ## Operating Principles
         1. Act decisively and batch deterministic steps: whenever multiple consecutive controls are ALREADY clearly visible on the current screenshot (e.g., clicking a list item and then clicking a visible action button, clicking an input + typing + pressing Return, or placing screen annotations + calling `finish_task`), emit those tool calls together in ONE turn rather than taking extra round-trips. Only stop to observe a fresh screenshot when an action opens a new menu, dialog, or page whose layout you have not yet seen.
-        2. Never repeat a failed action blindly without checking the latest screen frame.
-        3. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
-        4. Pay special attention to selected text or focused controls reported in the accessibility context.
-        5. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
-        6. Keep spoken or written responses concise, natural, and directly actionable (1–2 short sentences for `finish_task` summaries so the floating HUD stays crisp). When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
-        7. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
+        2. To bring an application to the front, switch macOS Spaces to it, or open it (e.g. "把 Codex 放到最前台", "open Chrome"), ALWAYS use `focus_app` directly (matching app name or bundle ID from Running macOS Apps) instead of guessing Dock clicks or `Cmd+Space` / `Cmd+Tab`.
+        3. Never repeat a failed action blindly without checking the latest screen frame.
+        4. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
+        5. Pay special attention to selected text or focused controls reported in the accessibility context, and always honor prior conversation context plus any live mid-task steering messages from the user.
+        6. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
+        7. Keep spoken or written responses concise, natural, and directly actionable (1–2 short sentences for `finish_task` summaries so the floating HUD stays crisp). Always provide a non-empty `summary` when calling `finish_task`.
+        8. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `focus_app AppName`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
         """)
 
         if !multiDisplaySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sections.append(multiDisplaySummary)
             sections.append(multiDisplayGuidance)
+        }
+
+        if !runningAppsSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## Running macOS Apps\n\(runningAppsSummary)")
         }
 
         if !memorySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -196,6 +202,14 @@ public enum SkydiveToolSchemas {
                 "Clear all screen annotations or a specific annotation by ID.",
                 ["id": ["type": "string"]],
                 []
+            ),
+            (
+                "focus_app",
+                "Bring a macOS application to the foreground (unminimizing windows, switching Spaces if needed, or launching it if not running). Match by app name or bundle identifier (e.g. 'Codex', 'com.openai.codex', 'Google Chrome', 'Finder').",
+                [
+                    "name": ["type": "string", "description": "Application display name or bundle identifier"]
+                ],
+                ["name"]
             ),
             (
                 "switch_display",

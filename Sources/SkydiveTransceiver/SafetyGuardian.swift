@@ -190,7 +190,7 @@ public enum SafetyGuardian {
     public static func isMutatingAction(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp:
             return false
         case .click, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
             return true
@@ -270,7 +270,7 @@ public enum SafetyGuardian {
         // Passive & annotation commands are always safe
         switch action {
         case .move, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp:
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive action")
         default:
             break

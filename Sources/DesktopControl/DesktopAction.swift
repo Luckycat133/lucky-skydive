@@ -237,6 +237,7 @@ public enum DesktopAction: Equatable, Sendable {
     case ink(InkStrokeCommand)
     case clearAnnotations(id: String?)
     case switchDisplay(identifier: String)
+    case focusApp(name: String)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
     case stop(summary: String?)
@@ -265,6 +266,7 @@ public enum DesktopAction: Equatable, Sendable {
         case .ink(let stroke): return "ink.\(stroke.tool.rawValue)[\(stroke.points.count)pts]"
         case .clearAnnotations(let id): return id.map { "clearAnnotation(\($0))" } ?? "clearAnnotations"
         case .switchDisplay(let id): return "switchDisplay(\(id))"
+        case .focusApp(let name): return "focusApp(\"\(name)\")"
         case .task(let t): return "task(\(t))"
         case .vfs(let v): return "vfs(\(v))"
         case .stop(let msg): return "stop\(msg.map { ": \($0)" } ?? "")"
@@ -389,6 +391,10 @@ public enum DesktopCommandParser {
         case "display", "switchdisplay", "switch_display":
             guard !rest.isEmpty else { return nil }
             return .switchDisplay(identifier: rest)
+
+        case "focus_app", "focusapp", "activate_app", "open_app", "switch_app":
+            guard !rest.isEmpty else { return nil }
+            return .focusApp(name: rest)
 
         case "stop", "done":
             return .stop(summary: rest.isEmpty ? nil : rest)
@@ -549,6 +555,17 @@ public enum DesktopCommandParser {
                 return nil
             }
             return .switchDisplay(identifier: id)
+
+        case "focus_app", "activate_app", "open_app", "switch_app":
+            let appName = (arguments["app"] as? String)
+                ?? (arguments["name"] as? String)
+                ?? (arguments["app_name"] as? String)
+                ?? (arguments["application"] as? String)
+                ?? (arguments["bundle_id"] as? String)
+                ?? ""
+            let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return .focusApp(name: trimmed)
 
         case "memory_note":
             let op = (arguments["operation"] as? String)?.lowercased() ?? "read"

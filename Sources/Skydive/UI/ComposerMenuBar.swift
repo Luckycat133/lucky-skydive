@@ -107,6 +107,15 @@ public final class ComposerMenuBarController: NSObject {
         stopItem.target = self
         menu.addItem(stopItem)
 
+        let newChatItem = NSMenuItem(
+            title: "New Conversation",
+            action: #selector(handleNewConversation),
+            keyEquivalent: "n"
+        )
+        newChatItem.keyEquivalentModifierMask = [.command, .shift]
+        newChatItem.target = self
+        menu.addItem(newChatItem)
+
         let clearItem = NSMenuItem(
             title: "Clear Screen Annotations",
             action: #selector(handleClearAnnotations),
@@ -153,6 +162,7 @@ public final class ComposerMenuBarController: NSObject {
     @objc private func handleToggleLauncher() { onToggleLauncher() }
     @objc private func handleToggleVoice() { session.toggleVoiceMode(); rebuildMenu() }
     @objc private func handleStop() { session.stopEverything(reason: "Stopped from menu bar") }
+    @objc private func handleNewConversation() { session.startNewConversation() }
     @objc private func handleClearAnnotations() { session.clearAnnotations() }
     @objc private func handleOpenInspector() { onOpenInspector() }
     @objc private func handleOpenNotes() { onOpenNotes() }
