@@ -35,9 +35,20 @@ public final class DesktopSession {
 
     public var glassForm: GlassForm = .expanded
     public var runState: SessionRunState = .idle
-    public var isComposerVisible: Bool = true
+    public var isComposerVisible: Bool = false
     public var draftText: String = ""
     public var promptHistory: [String] = []
+
+    /// Active profile's reasoning effort level, persisted back into `preferences.profiles`.
+    public var activeReasoningEffort: ReasoningEffort {
+        get { preferences.activeProfile.reasoningEffort }
+        set {
+            let idx = preferences.profiles.firstIndex(where: { $0.id == preferences.selectedProfileID })
+                ?? (preferences.profiles.isEmpty ? nil : 0)
+            guard let idx, preferences.profiles[idx].reasoningEffort != newValue else { return }
+            preferences.profiles[idx].reasoningEffort = newValue
+        }
+    }
 
     // Live audio / Blossom surface reactive state
     public var isVoiceActive: Bool = false
@@ -89,6 +100,8 @@ public final class DesktopSession {
     private var activeRunTask: Task<Void, Never>?
     private let guardianGate = GuardianApprovalGate()
     private var activeVisionRunToken: UUID?
+    private var teardownGuard = SessionTeardownGuard()
+    private var pendingTeardownTask: Task<Void, Never>?
 
     // Serialized realtime voice tool execution (FIFO, single worker).
     private struct PendingVoiceToolCall {
@@ -149,22 +162,40 @@ public final class DesktopSession {
     private func wireSubsystems() {
         desktopInput.onCursorMove = { [weak self] pt in
             Task { @MainActor in
-                self?.cursorOverlay.updatePosition(pt)
+                guard let self, self.runState != .idle, self.runState != .paused else { return }
+                self.cursorOverlay.updatePosition(pt)
             }
         }
         desktopInput.onCursorClick = { [weak self] pt, btn in
             Task { @MainActor in
-                self?.cursorOverlay.triggerClickRipple(at: pt, button: btn)
+                guard let self, self.runState != .idle, self.runState != .paused else { return }
+                self.cursorOverlay.triggerClickRipple(at: pt, button: btn)
+            }
+        }
+        desktopInput.onCursorRestoreRequested = { [weak self] in
+            Task { @MainActor in
+                self?.cursorOverlay.restoreSystemCursorIfNeeded()
             }
         }
         desktopInput.onDrawingCommand = { [weak self] drawing in
             Task { @MainActor in
-                self?.drawingOverlay.addDrawing(drawing)
+                guard let self else { return }
+                var normalized = drawing
+                if normalized.pictureSize == nil {
+                    normalized.pictureSize = self.screenCapture.currentLatestFrame?.primaryViewportSize ?? self.desktopInput.pictureSize
+                }
+                if let frame = self.screenCapture.currentLatestFrame {
+                    self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
+                }
+                self.drawingOverlay.addDrawing(normalized)
             }
         }
         desktopInput.onInkCommand = { [weak self] stroke in
             Task { @MainActor in
                 guard let self else { return }
+                if let frame = self.screenCapture.currentLatestFrame {
+                    self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
+                }
                 let pic = self.screenCapture.currentLatestFrame?.primaryViewportSize ?? self.desktopInput.pictureSize
                 self.drawingOverlay.addInkStroke(stroke, pictureSize: pic)
             }
@@ -427,6 +458,7 @@ public final class DesktopSession {
         desktopInput.cancelAndReleaseAll()
         physicalMonitor.isAgentOperating = false
         cursorOverlay.hide()
+        cursorOverlay.restoreSystemCursorIfNeeded()
         runState = .paused
         statusHeadline = "Paused — \(reason)"
         noticeMessage = "Control returned to you (\(reason))."
@@ -468,17 +500,26 @@ public final class DesktopSession {
         physicalMonitor.isAgentOperating = false
         physicalMonitor.isClickReviewPending = false
         cursorOverlay.hide()
+        cursorOverlay.restoreSystemCursorIfNeeded()
 
         if isVoiceActive {
             stopVoiceMode(playSound: false)
         }
 
-        Task {
-            await screenCapture.stop()
-            _ = await recorder.finish()
-            if let active = activeTask {
-                try? await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
-                await reloadTasksAndNotes()
+        let teardownGeneration = teardownGuard.advance()
+        let priorTeardown = pendingTeardownTask
+        let taskToPause = activeTask
+
+        pendingTeardownTask = Task { [weak self] in
+            await priorTeardown?.value
+            guard let self else { return }
+            if self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: teardownGeneration) {
+                await self.screenCapture.stop()
+                _ = await self.recorder.finish()
+            }
+            if let active = taskToPause {
+                try? await self.taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
+                await self.reloadTasksAndNotes()
             }
         }
 
@@ -495,7 +536,7 @@ public final class DesktopSession {
 
         let profile = preferences.activeProfile
         let apiKey = preferences.apiKey(for: profile.id)
-        let isLocal = profile.baseURL.contains("127.0.0.1") || profile.baseURL.contains("localhost")
+        let isLocal = VisionTurnClient.isLocalLoopbackEndpoint(profile.baseURL)
         if apiKey.isEmpty && !isLocal {
             noticeMessage = "Add an API key for \(profile.name) in Settings → Providers."
             runState = .error
@@ -508,6 +549,7 @@ public final class DesktopSession {
             return
         }
 
+        _ = teardownGuard.advance()
         runState = .working
         glassForm = .collapsed
         currentGoalPrompt = prompt
@@ -548,6 +590,9 @@ public final class DesktopSession {
             refreshAgentActing()
         }
 
+        await pendingTeardownTask?.value
+        guard !Task.isCancelled, activeVisionRunToken == runToken else { return }
+
         var taskRec: SessionTaskRecord?
         do {
             if let existingTask {
@@ -572,15 +617,12 @@ public final class DesktopSession {
                 try? await screenCapture.start(settings: preferences.captureSettings)
             }
 
-            if preferences.cursorTreatment != .system {
-                cursorOverlay.show()
-            }
-
             var pendingToolFeedback: [(callID: String, name: String, result: String)] = []
             var stepPrompt: String? = prompt
             if let resumeContext, !resumeContext.isEmpty {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
+            var loggedModelFallback = false
 
             for step in 1...max(1, profile.maxStepsPerTurn) {
                 if Task.isCancelled { break }
@@ -618,7 +660,7 @@ public final class DesktopSession {
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
-                let promptForRecord = stepPrompt ?? prompt
+                let promptForRecord = stepPrompt ?? "(Step \(step) — visual observation after tool execution)"
                 let turn = try await client.sendTurn(
                     systemPrompt: systemPrompt,
                     input: ConversationStepInput(
@@ -639,24 +681,54 @@ public final class DesktopSession {
                 metadataBuilder.addTokens(turn.inputTokens + turn.outputTokens)
                 log.recordConnectionLatency(turnLatencyMs, kind: .modelRoundTrip)
 
+                if !loggedModelFallback, !turn.effectiveModel.isEmpty, turn.effectiveModel != profile.model {
+                    loggedModelFallback = true
+                    log.append(
+                        channel: .system,
+                        title: "Vision fallback: \(profile.model) → \(turn.effectiveModel)",
+                        detail: "Local gateway reported vision capability unavailable for \(profile.model); switched to \(turn.effectiveModel)."
+                    )
+                }
+
                 if let reasoning = turn.reasoningText, !reasoning.isEmpty {
                     log.append(channel: .thinking, title: "Model reasoning", detail: reasoning)
                 }
+                let plannedSummaries = !turn.toolCalls.isEmpty
+                    ? turn.toolCalls.map(\.action.humanSummary)
+                    : turn.inlineActions.map(\.humanSummary)
+                let rawToolPayload: String? = turn.toolCalls.isEmpty
+                    ? nil
+                    : turn.toolCalls.map { "\($0.name)(\($0.rawArgumentsJSON))" }.joined(separator: "\n")
+
                 if !turn.assistantText.isEmpty {
                     lastAssistantReply = turn.assistantText
                     log.append(
                         channel: .assistant,
                         title: turn.assistantText,
-                        thumbnailJPEG: frame.jpegData
+                        detail: plannedSummaries.isEmpty ? "" : plannedSummaries.joined(separator: ", "),
+                        thumbnailJPEG: frame.jpegData,
+                        rawPayload: rawToolPayload
                     )
                     await taskStore?.appendHistory(taskID: taskRec?.id, role: "assistant", channel: "text", text: turn.assistantText)
+                } else if !plannedSummaries.isEmpty {
+                    let summaryTitle = "Planned: \(plannedSummaries.joined(separator: ", "))"
+                    log.append(
+                        channel: .assistant,
+                        title: summaryTitle,
+                        detail: "Model \(turn.effectiveModel.isEmpty ? profile.model : turn.effectiveModel) · \(turn.inputTokens)→\(turn.outputTokens) tok",
+                        thumbnailJPEG: frame.jpegData,
+                        rawPayload: rawToolPayload
+                    )
                 }
-                let plannedSummaries = !turn.toolCalls.isEmpty
-                    ? turn.toolCalls.map(\.action.humanSummary)
-                    : turn.inlineActions.map(\.humanSummary)
+
+                for badCall in turn.unparsedToolCalls {
+                    log.append(channel: .error, title: "Unparsed tool call: \(badCall.name)", detail: badCall.error)
+                    pendingToolFeedback.append((badCall.id, badCall.name, "Error: \(badCall.error)"))
+                }
+
                 log.recordContextTurn(
                     userPrompt: promptForRecord,
-                    assistantReply: turn.assistantText,
+                    assistantReply: turn.assistantText.isEmpty ? plannedSummaries.joined(separator: ", ") : turn.assistantText,
                     thumbnailJPEG: frame.jpegData,
                     inputTokens: turn.inputTokens,
                     outputTokens: turn.outputTokens,
@@ -667,6 +739,10 @@ public final class DesktopSession {
 
                 // Collect actions from tool calls or inline skydive DSL
                 if turn.toolCalls.isEmpty && turn.inlineActions.isEmpty {
+                    if !turn.unparsedToolCalls.isEmpty {
+                        try await Task.sleep(for: .milliseconds(200))
+                        continue
+                    }
                     await finishTaskSuccessfully(taskRec: taskRec, summary: turn.assistantText.isEmpty ? "Completed" : turn.assistantText)
                     return
                 }
@@ -789,6 +865,7 @@ public final class DesktopSession {
 
         // Auto-promote the next queued task if present
         if let nextTask = await taskStore?.nextQueuedTask() {
+            activeRunTask = nil
             log.append(channel: .system, title: "Starting next queued task #\(nextTask.id)", detail: nextTask.title)
             startTextVisionTask(prompt: nextTask.request, existingTask: nextTask)
             return
@@ -881,6 +958,12 @@ public final class DesktopSession {
                 title: "Guardian [\(assessment.verdict.rawValue)] (\(Int(ms))ms)",
                 detail: "\(assessment.actionSummary) — \(assessment.reason)"
             )
+        } else if assessment.verdict != .allowed {
+            log.append(
+                channel: .safety,
+                title: "Safety Layer 1 [\(assessment.verdict.rawValue)]",
+                detail: "\(assessment.actionSummary) — \(assessment.reason)"
+            )
         }
 
         if assessment.verdict == .requiresApproval {
@@ -896,17 +979,27 @@ public final class DesktopSession {
             return ActionOutcome(message: "Blocked by safety guardian: \(assessment.reason)", didStop: false, stopSummary: nil)
         }
 
+        let resolvedAction: DesktopAction
+        if case .draw(var drawing) = action {
+            if drawing.pictureSize == nil {
+                drawing.pictureSize = latestFrame?.primaryViewportSize ?? desktopInput.pictureSize
+            }
+            resolvedAction = .draw(drawing)
+        } else {
+            resolvedAction = action
+        }
+
         let startTs = SessionTimestamp()
-        statusHeadline = action.humanSummary
+        statusHeadline = resolvedAction.humanSummary
         physicalMonitor.isAgentOperating = true
         defer { physicalMonitor.isAgentOperating = false }
 
         do {
-            try await desktopInput.execute(action)
+            try await desktopInput.execute(resolvedAction)
             let endTs = SessionTimestamp()
             let sample = CommandTimingSample(
                 id: callID,
-                commandSummary: action.humanSummary,
+                commandSummary: resolvedAction.humanSummary,
                 captureToReadyMs: captureTs.elapsedMilliseconds(to: readyTs),
                 readyToStartMs: readyTs.elapsedMilliseconds(to: startTs),
                 executionMs: startTs.elapsedMilliseconds(to: endTs)
@@ -916,9 +1009,9 @@ public final class DesktopSession {
             if statistics.recentTimings.count > 100 {
                 statistics.recentTimings.removeFirst()
             }
-            metadataBuilder.recordCommand(action.humanSummary)
-            log.append(channel: .command, title: action.humanSummary, timing: sample)
-            return ActionOutcome(message: "OK: executed \(action.humanSummary)", didStop: false, stopSummary: nil)
+            metadataBuilder.recordCommand(resolvedAction.humanSummary)
+            log.append(channel: .command, title: resolvedAction.humanSummary, timing: sample)
+            return ActionOutcome(message: "OK: executed \(resolvedAction.humanSummary)", didStop: false, stopSummary: nil)
         } catch {
             if Task.isCancelled || error is CancellationError {
                 return ActionOutcome(message: "Cancelled.", didStop: true, stopSummary: nil)
@@ -984,13 +1077,16 @@ public final class DesktopSession {
 
     /// Points the per-display annotation board and agent cursor overlay at the screen being captured.
     private func attachOverlay(toDisplayID displayID: CGDirectDisplayID, displayUUID: String) {
-        guard drawingOverlay.activeDisplayUUID != displayUUID else { return }
         let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
-        })
+        }) ?? NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
         drawingOverlay.attach(to: screen, displayUUID: displayUUID)
-        cursorOverlay.attach(to: screen)
+        if isAgentActing && preferences.cursorTreatment != .system {
+            cursorOverlay.show(on: screen)
+        } else {
+            cursorOverlay.attach(to: screen)
+        }
     }
 
     /// Single-flight: a concurrent request can never overwrite an active continuation (which would
@@ -1100,6 +1196,7 @@ public final class DesktopSession {
             return
         }
 
+        let startGeneration = teardownGuard.advance()
         sounds.play(.voiceStart)
         isVoiceActive = true
         isLocalVoiceMode = false
@@ -1117,6 +1214,9 @@ public final class DesktopSession {
 
         Task { [weak self] in
             guard let self else { return }
+            await self.pendingTeardownTask?.value
+            guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                  self.isVoiceActive else { return }
             do {
                 try await self.screenCapture.start(settings: self.preferences.captureSettings)
                 let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
@@ -1151,6 +1251,7 @@ public final class DesktopSession {
     }
 
     private func startLocalQwenVoiceMode() {
+        _ = teardownGuard.advance()
         sounds.play(.voiceStart)
         utteranceAccumulator.reset()
         utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
@@ -1209,6 +1310,7 @@ public final class DesktopSession {
     }
 
     public func stopVoiceMode(playSound: Bool = true) {
+        let teardownGeneration = teardownGuard.advance()
         if playSound { sounds.play(.voiceEnd) }
         isVoiceActive = false
         isLocalVoiceMode = false
@@ -1219,11 +1321,19 @@ public final class DesktopSession {
         localSpeaker.stop()
         audioEngine.stop()
         cursorOverlay.hide()
+        cursorOverlay.restoreSystemCursorIfNeeded()
         dropVoiceToolQueue()
-        Task {
-            await realtimeTransceiver?.disconnect()
-            realtimeTransceiver = nil
-            await screenCapture.stop()
+
+        let staleTransceiver = realtimeTransceiver
+        realtimeTransceiver = nil
+        let priorTeardown = pendingTeardownTask
+        pendingTeardownTask = Task { [weak self] in
+            await priorTeardown?.value
+            await staleTransceiver?.disconnect()
+            guard let self else { return }
+            if self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: teardownGeneration) {
+                await self.screenCapture.stop()
+            }
         }
         if runState == .listening || runState == .connecting {
             runState = .idle

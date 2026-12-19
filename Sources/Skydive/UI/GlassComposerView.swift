@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import DesktopControl
 import SkyPermissions
@@ -5,44 +6,14 @@ import SkydiveSupport
 import SkydiveTransceiver
 import SwiftUI
 
-// MARK: - Native macOS 26/27 Liquid Glass Surface Helper
-
-private struct SkydiveLiquidGlassModifier<S: InsettableShape>: ViewModifier {
-    let shape: S
-    let tint: Color?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if let tint {
-                content.glassEffect(Glass.regular.tint(tint), in: shape)
-            } else {
-                content.glassEffect(Glass.regular, in: shape)
-            }
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(
-                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9)
-                )
-        }
-    }
-}
-
-extension View {
-    func skydiveGlass<S: InsettableShape>(in shape: S, tint: Color? = nil) -> some View {
-        modifier(SkydiveLiquidGlassModifier(shape: shape, tint: tint))
-    }
-}
-
 /// Authentic minimal Skydive Liquid-Glass Composer & Blossom Activity Platter HUD.
 /// Faithfully models Skydive's real visual states:
-/// - `.expanded`: Single pristine Liquid-Glass capsule with cobalt focus glow, `"Skydive"` input,
-///   sleek outline mic button, circular white `[■]` stop button when active, hover-revealed glass `×`,
-///   and a separate floating activity pill underneath.
-/// - `.collapsed`: Iconic 7-petal Metal Liquid-Glass Blossom floating gently over a tucked
-///   `"Listening [■]"` / task-title frosted glass pill.
-/// - `.orb`: Pure breathing 7-petal Metal Liquid-Glass Blossom.
+/// - `.expanded`: Single pristine Liquid-Glass capsule (`NSGlassEffectView`) with sky-blue focus ring,
+///   `"Skydive"` input, delicate outline mic button, circular white `[■]` stop button when active,
+///   hover-revealed glass `×`, and separate floating activity platters underneath.
+/// - `.collapsed`: Iconic 6-petal icy-cyan Metal Blossom tucked into the top edge of a translucent
+///   `"Listening [■]"` / task-title Liquid-Glass pill.
+/// - `.orb`: Pure breathing 6-petal icy-cyan Metal Blossom.
 struct GlassComposerView: View {
     @Bindable var session: DesktopSession
     var onOpenSettings: () -> Void
@@ -54,8 +25,23 @@ struct GlassComposerView: View {
     @FocusState private var editorFocused: Bool
     @State private var historyIndex: Int?
     @State private var submitPulse = 0
+    @State private var submittedInkText = ""
+    @State private var submittedInkTrigger = 0
 
     private let skydiveCobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
+    private let skydiveSkyRing = Color(red: 0.24, green: 0.58, blue: 1.00)
+    private let blossomGlowCyan = Color(red: 0.22, green: 0.68, blue: 1.00)
+    private let adaptiveGlassTint = Color(nsColor: .windowBackgroundColor).opacity(0.22)
+
+    private var currentReasoningEffort: ReasoningEffort {
+        session.preferences.activeProfile.reasoningEffort
+    }
+
+    private func setReasoningEffort(_ effort: ReasoningEffort) {
+        if let idx = session.preferences.profiles.firstIndex(where: { $0.id == session.preferences.selectedProfileID }) {
+            session.preferences.profiles[idx].reasoningEffort = effort
+        }
+    }
 
     private var isWorkingOrVoice: Bool {
         session.runState == .working || session.runState == .connecting || session.isVoiceActive
@@ -80,9 +66,12 @@ struct GlassComposerView: View {
         session.runState == .working || session.runState == .connecting
     }
 
-    /// Submits the draft with a tactile press → recoil pulse on the capsule.
+    /// Submits the draft with a tactile press → recoil pulse and GPU `SubmittedInk.metal` dissolve sweep.
     private func submitWithPulse() {
-        guard hasDraftText else { return }
+        let trimmed = session.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        submittedInkText = trimmed
+        submittedInkTrigger &+= 1
         submitPulse &+= 1
         session.submitPrompt()
     }
@@ -95,6 +84,10 @@ struct GlassComposerView: View {
         if session.glassForm == .expanded && isWorkingOrVoice && !session.statusHeadline.isEmpty {
             candidates.insert(.taskTitle)
         }
+        if session.glassForm != .orb &&
+            (session.log.connectionStatus == .slow || session.log.connectionStatus == .degraded) {
+            candidates.insert(.connectionWarning)
+        }
         if !session.lastAssistantReply.isEmpty && session.glassForm != .orb { candidates.insert(.assistantReply) }
         if !session.queuedTasks.isEmpty { candidates.insert(.queuedTasks) }
         if session.annotationCount > 0 { candidates.insert(.annotations) }
@@ -104,6 +97,32 @@ struct GlassComposerView: View {
 
     var body: some View {
         let platters = activityPlatters
+        Group {
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 14) {
+                    composerStack(platters: platters)
+                }
+            } else {
+                composerStack(platters: platters)
+            }
+        }
+        .padding(.horizontal, 52)
+        .padding(.vertical, 16)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            onContentHeightChanged?(newHeight)
+        }
+        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: session.glassForm)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: isWorkingOrVoice)
+        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: platters)
+        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingGuardianAssessment?.id)
+        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingClickReview?.id)
+        .animation(.easeInOut(duration: 0.2), value: session.noticeMessage)
+    }
+
+    @ViewBuilder
+    private func composerStack(platters: ActivityPlatterModel) -> some View {
         VStack(spacing: 10) {
             composerHeader
                 .contextMenu { composerContextMenu }
@@ -128,19 +147,6 @@ struct GlassComposerView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .padding(.horizontal, 52)
-        .padding(.vertical, 16)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { newHeight in
-            onContentHeightChanged?(newHeight)
-        }
-        .animation(.spring(response: 0.36, dampingFraction: 0.82), value: session.glassForm)
-        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: isWorkingOrVoice)
-        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: platters)
-        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingGuardianAssessment?.id)
-        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingClickReview?.id)
-        .animation(.easeInOut(duration: 0.2), value: session.noticeMessage)
     }
 
     @ViewBuilder
@@ -165,6 +171,11 @@ struct GlassComposerView: View {
             }
         case .taskTitle:
             FloatingTaskTitlePill(title: session.statusHeadline, shimmering: isWorkingOnTask)
+        case .connectionWarning:
+            SlowConnectionPillView(
+                status: session.log.connectionStatus,
+                reason: session.log.slowConnectionReason
+            )
         case .assistantReply:
             AssistantReplyPlatter(
                 text: session.lastAssistantReply,
@@ -196,17 +207,28 @@ struct GlassComposerView: View {
 
     @ViewBuilder
     private var composerHeader: some View {
-        switch session.glassForm {
-        case .orb:
-            blossomOrbView
-        case .collapsed:
-            blossomWithActivityPillView
-        case .expanded:
-            expandedLiquidGlassCapsule
+        ZStack(alignment: .top) {
+            Group {
+                switch session.glassForm {
+                case .orb:
+                    blossomOrbView
+                case .collapsed:
+                    blossomWithActivityPillView
+                case .expanded:
+                    expandedLiquidGlassCapsule
+                }
+            }
+
+            // Mounted at header scope so the 0.42s SubmittedInk.metal dissolve sweep plays
+            // uninterrupted even when idle submit transitions immediately to `.collapsed`.
+            SubmittedInkOverlayView(text: submittedInkText, trigger: submittedInkTrigger)
+                .frame(width: 404, height: 42)
+                .clipShape(Capsule())
+                .allowsHitTesting(false)
         }
     }
 
-    // MARK: - State 1: Pure 7-Petal Liquid-Glass Blossom Orb
+    // MARK: - State 1: Pure 6-Petal Icy-Cyan Blossom Orb
 
     private var blossomOrbView: some View {
         Button {
@@ -221,16 +243,16 @@ struct GlassComposerView: View {
                 showsCenterMark: true
             )
             .frame(width: 78, height: 78)
-            .shadow(color: skydiveCobalt.opacity(isWorkingOrVoice ? 0.42 : 0.25), radius: 18, y: 7)
+            .shadow(color: blossomGlowCyan.opacity(isWorkingOrVoice ? 0.36 : 0.22), radius: 16, y: 6)
         }
         .buttonStyle(.plain)
         .help("Open Skydive (\(session.preferences.launcherShortcut.displayString))")
     }
 
-    // MARK: - State 2: Iconic 7-Petal Blossom Tucked Above Floating Glass Activity Pill
+    // MARK: - State 2: 6-Petal Blossom Tucked Into Floating Liquid Glass Pill
 
     private var blossomWithActivityPillView: some View {
-        VStack(spacing: -14) {
+        VStack(spacing: -8) {
             Button {
                 session.glassForm = .expanded
                 editorFocused = true
@@ -242,16 +264,23 @@ struct GlassComposerView: View {
                     isOrb: true,
                     showsCenterMark: true
                 )
-                .frame(width: 84, height: 84)
-                .shadow(color: skydiveCobalt.opacity(0.42), radius: 20, y: 8)
+                .frame(width: 78, height: 78)
+                .shadow(color: blossomGlowCyan.opacity(isWorkingOrVoice ? 0.34 : 0.22), radius: 16, y: 6)
             }
             .buttonStyle(.plain)
             .zIndex(2)
 
             HStack(spacing: 10) {
-                if session.isVoiceActive {
-                    GlassMicrophoneWaveform(level: session.speechLevel)
-                        .frame(width: 16, height: 14)
+                if session.isVoiceActive && session.isMicrophoneMuted {
+                    Button {
+                        session.toggleMicrophoneMute()
+                    } label: {
+                        Image(systemName: "mic.slash")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Unmute microphone")
                 }
 
                 Text(pillStatusLabel)
@@ -260,47 +289,24 @@ struct GlassComposerView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: true, vertical: false)
-                    .titleShimmer(active: session.runState == .working && !session.isTranscribingLocalVoice)
+                    .titleShimmer(active: isWorkingOnTask && !session.isTranscribingLocalVoice)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         session.glassForm = .expanded
                         editorFocused = true
                     }
 
-                if session.isVoiceActive {
-                    Button {
-                        session.toggleMicrophoneMute()
-                    } label: {
-                        Image(systemName: session.isMicrophoneMuted ? "mic.slash" : "mic")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(session.isMicrophoneMuted ? .orange : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(session.isMicrophoneMuted ? "Unmute microphone" : "Mute microphone")
-                }
-
                 if isWorkingOrVoice {
-                    SkydiveWhiteStopButton {
+                    SkydiveWhiteStopButton(diameter: 26, squareSize: 9) {
                         session.stopEverything(reason: "Stopped from pill")
                     }
-                } else {
-                    Button {
-                        session.glassForm = .orb
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Collapse to Blossom")
                 }
             }
             .padding(.leading, 16)
-            .padding(.trailing, isWorkingOrVoice ? 8 : 12)
-            .padding(.vertical, 8)
-            .skydiveGlass(in: Capsule())
-            .shadow(color: Color.black.opacity(0.24), radius: 18, y: 8)
+            .padding(.trailing, isWorkingOrVoice ? 7 : 16)
+            .padding(.vertical, 7)
+            .skydiveGlassCapsule(style: .regular, tint: adaptiveGlassTint)
+            .shadow(color: Color.black.opacity(0.20), radius: 16, y: 6)
             .zIndex(1)
         }
     }
@@ -347,20 +353,23 @@ struct GlassComposerView: View {
                         return .handled
                     }
 
-                // Sleek outline microphone button matching Skydive's native capsule
+                // Compact reasoning effort gauge (`composer-gauge-*`) beside the mic button
+                reasoningGaugeMenu
+
+                // Delicate thin-stroke microphone button matching Skydive's native capsule
                 Button {
                     session.toggleVoiceMode()
                 } label: {
                     Image(systemName: session.isVoiceActive ? "waveform" : "mic")
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(session.isVoiceActive ? skydiveCobalt : Color.primary.opacity(0.86))
+                        .font(.system(size: 16.5, weight: .light))
+                        .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.88))
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
                 .help(session.isVoiceActive ? "Stop voice mode" : "Speak to Skydive")
 
                 if isWorkingOrVoice {
-                    SkydiveWhiteStopButton {
+                    SkydiveWhiteStopButton(diameter: 28, squareSize: 9.5) {
                         session.stopEverything(reason: "Stopped by user")
                     }
                     .transition(.scale.combined(with: .opacity))
@@ -378,30 +387,53 @@ struct GlassComposerView: View {
                 }
             }
             .padding(.leading, 20)
-            .padding(.trailing, (isWorkingOrVoice || hasDraftText) ? 10 : 14)
-            .padding(.vertical, 11)
-            .frame(width: 410, alignment: .leading)
-            .frame(minHeight: 48)
-            .skydiveGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(
-                        editorFocused
-                            ? skydiveCobalt.opacity(0.85)
-                            : Color.white.opacity(0.22),
-                        lineWidth: editorFocused ? 1.8 : 0.9
-                    )
-            )
+            .padding(.trailing, (isWorkingOrVoice || hasDraftText) ? 9 : 14)
+            .padding(.vertical, 8)
+            .frame(width: 404, alignment: .leading)
+            .frame(minHeight: 42)
+            .skydiveGlassCapsule(style: .regular, tint: adaptiveGlassTint)
+            .overlay {
+                if editorFocused {
+                    Capsule()
+                        .strokeBorder(skydiveSkyRing.opacity(0.92), lineWidth: 2.0)
+                        .allowsHitTesting(false)
+                }
+            }
             .shadow(
-                color: editorFocused ? skydiveCobalt.opacity(0.28) : Color.black.opacity(0.24),
-                radius: editorFocused ? 22 : 18,
-                y: 8
+                color: editorFocused ? skydiveSkyRing.opacity(0.28) : Color.black.opacity(0.20),
+                radius: editorFocused ? 16 : 18,
+                y: editorFocused ? 5 : 8
             )
             .submitRecoil(trigger: submitPulse)
         }
         .onAppear {
             editorFocused = true
         }
+    }
+
+    private var reasoningGaugeMenu: some View {
+        let iconImage = ReasoningGaugeIcon.menuImage(for: currentReasoningEffort)
+        return Menu {
+            ForEach(ReasoningEffort.allCases) { effort in
+                Button {
+                    setReasoningEffort(effort)
+                } label: {
+                    if effort == currentReasoningEffort {
+                        Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(effort.displayName)
+                    }
+                }
+            }
+        } label: {
+            Image(nsImage: iconImage)
+                .frame(width: 24, height: 24)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Reasoning Effort: \(currentReasoningEffort.displayName)")
+        .accessibilityLabel("Reasoning Effort: \(currentReasoningEffort.displayName)")
     }
 
     // MARK: - Context Menu (keeps main capsule 100% uncluttered)
@@ -417,6 +449,20 @@ struct GlassComposerView: View {
                         Label(profile.name, systemImage: "checkmark")
                     } else {
                         Text(profile.name)
+                    }
+                }
+            }
+        }
+
+        Menu("Reasoning: \(currentReasoningEffort.displayName)") {
+            ForEach(ReasoningEffort.allCases) { effort in
+                Button {
+                    setReasoningEffort(effort)
+                } label: {
+                    if effort == currentReasoningEffort {
+                        Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(effort.displayName)
                     }
                 }
             }
@@ -438,6 +484,11 @@ struct GlassComposerView: View {
 
         Divider()
 
+        if session.isVoiceActive {
+            Button(session.isMicrophoneMuted ? "Unmute Microphone" : "Mute Microphone") {
+                session.toggleMicrophoneMute()
+            }
+        }
         Button("Collapse to Blossom") { session.glassForm = .collapsed }
         if session.annotationCount > 0 {
             Button("Clear Screen Annotations") { session.clearAnnotations() }
@@ -455,6 +506,8 @@ struct GlassComposerView: View {
 
 /// Signature Skydive Stop button: crisp white circle containing a dark navy rounded square.
 struct SkydiveWhiteStopButton: View {
+    var diameter: CGFloat = 28
+    var squareSize: CGFloat = 9.5
     let action: () -> Void
     @State private var hovered = false
 
@@ -462,13 +515,13 @@ struct SkydiveWhiteStopButton: View {
         Button(action: action) {
             ZStack {
                 Circle()
-                    .fill(Color.white.opacity(hovered ? 1.0 : 0.94))
-                    .frame(width: 28, height: 28)
-                    .shadow(color: Color.black.opacity(0.18), radius: 4, y: 1)
+                    .fill(Color.white.opacity(hovered ? 1.0 : 0.96))
+                    .frame(width: diameter, height: diameter)
+                    .shadow(color: Color.black.opacity(0.16), radius: 4, y: 1)
 
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(Color(red: 0.10, green: 0.16, blue: 0.34))
-                    .frame(width: 9.5, height: 9.5)
+                    .frame(width: squareSize, height: squareSize)
             }
             .scaleEffect(hovered ? 1.06 : 1.0)
             .animation(.easeOut(duration: 0.14), value: hovered)
@@ -485,16 +538,263 @@ private struct FloatingTaskTitlePill: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.primary.opacity(0.92))
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(.primary.opacity(0.95))
             .lineLimit(1)
             .truncationMode(.tail)
             .titleShimmer(active: shimmering)
             .padding(.horizontal, 16)
-            .padding(.vertical, 7)
+            .padding(.vertical, 7.5)
             .frame(maxWidth: 320)
-            .skydiveGlass(in: Capsule())
-            .shadow(color: Color.black.opacity(0.18), radius: 12, y: 5)
+            .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+            .shadow(color: Color.black.opacity(0.16), radius: 12, y: 5)
+    }
+}
+
+/// Compact translucent pill surfaced when `session.log.connectionStatus` is `.slow` or `.degraded`.
+struct SlowConnectionPillView: View {
+    let status: SlowConnectionDetector.Status
+    var reason: String? = nil
+
+    private var labelText: String {
+        status == .degraded ? "Degraded connection" : "Slow connection"
+    }
+
+    private var accentColor: Color {
+        status == .degraded ? .orange : .yellow
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(accentColor)
+            Text(labelText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.92))
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.16), radius: 10, y: 4)
+        .help(reason?.isEmpty == false ? (reason ?? labelText) : labelText)
+    }
+}
+
+/// Vector reasoning effort speedometer (`composer-gauge-*`) with active arc, angled needle,
+/// and subtle cyan/indigo glow for `high`, `extraHigh`, `max`, and `pro`.
+struct ReasoningGaugeIcon: View {
+    let effort: ReasoningEffort
+
+    private var isBoosted: Bool {
+        switch effort {
+        case .high, .extraHigh, .max, .pro:
+            return true
+        case .none, .low, .medium:
+            return false
+        }
+    }
+
+    private var gaugeColor: Color {
+        switch effort {
+        case .none:
+            return Color.primary.opacity(0.55)
+        case .low:
+            return Color(red: 0.32, green: 0.68, blue: 0.98)
+        case .medium:
+            return Color(red: 0.22, green: 0.56, blue: 0.98)
+        case .high:
+            return Color(red: 0.18, green: 0.72, blue: 1.00)
+        case .extraHigh:
+            return Color(red: 0.24, green: 0.52, blue: 0.98)
+        case .max:
+            return Color(red: 0.36, green: 0.44, blue: 0.98)
+        case .pro:
+            return Color(red: 0.44, green: 0.38, blue: 0.98)
+        }
+    }
+
+    var body: some View {
+        let progress = max(0.0, min(1.0, effort.gaugeProgress))
+        Canvas { context, size in
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.54)
+            let radius = min(size.width, size.height) * 0.38
+            let startDeg = 140.0
+            let sweepDeg = 260.0
+            let endDeg = startDeg + sweepDeg
+            let activeEndDeg = startDeg + sweepDeg * progress
+
+            var track = Path()
+            track.addArc(
+                center: center,
+                radius: radius,
+                startAngle: .degrees(startDeg),
+                endAngle: .degrees(endDeg),
+                clockwise: false
+            )
+            context.stroke(
+                track,
+                with: .color(Color.primary.opacity(0.22)),
+                style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
+            )
+
+            var active = Path()
+            active.addArc(
+                center: center,
+                radius: radius,
+                startAngle: .degrees(startDeg),
+                endAngle: .degrees(activeEndDeg),
+                clockwise: false
+            )
+            context.stroke(
+                active,
+                with: .color(gaugeColor),
+                style: StrokeStyle(lineWidth: 1.9, lineCap: .round)
+            )
+
+            // Needle angled by `effort.gaugeProgress`
+            let needleRad = activeEndDeg * .pi / 180.0
+            let tip = CGPoint(
+                x: center.x + cos(needleRad) * (radius * 0.78),
+                y: center.y + sin(needleRad) * (radius * 0.78)
+            )
+            var needle = Path()
+            needle.move(to: center)
+            needle.addLine(to: tip)
+            context.stroke(
+                needle,
+                with: .color(isBoosted ? gaugeColor : Color.primary.opacity(0.86)),
+                style: StrokeStyle(lineWidth: 1.65, lineCap: .round)
+            )
+
+            let pivotRect = CGRect(x: center.x - 1.7, y: center.y - 1.7, width: 3.4, height: 3.4)
+            context.fill(Path(ellipseIn: pivotRect), with: .color(isBoosted ? gaugeColor : Color.primary.opacity(0.86)))
+        }
+        .frame(width: 20, height: 20)
+        .shadow(color: isBoosted ? gaugeColor.opacity(0.55) : .clear, radius: isBoosted ? 3.5 : 0)
+    }
+
+    static func menuImage(for effort: ReasoningEffort) -> NSImage {
+        let size = NSSize(width: 22, height: 22)
+        let img = NSImage(size: size, flipped: true) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let progress = max(0.0, min(1.0, effort.gaugeProgress))
+            let center = CGPoint(x: rect.midX, y: rect.height * 0.54)
+            let radius = min(rect.width, rect.height) * 0.37
+            let startRad = CGFloat(140.0 * .pi / 180.0)
+            let sweepRad = CGFloat(260.0 * .pi / 180.0)
+            let endRad = startRad + sweepRad
+            let activeEndRad = startRad + sweepRad * CGFloat(progress)
+
+            let activeNSColor: NSColor
+            switch effort {
+            case .none: activeNSColor = NSColor.labelColor.withAlphaComponent(0.55)
+            case .low: activeNSColor = NSColor(srgbRed: 0.25, green: 0.62, blue: 0.96, alpha: 0.95)
+            case .medium: activeNSColor = NSColor(srgbRed: 0.16, green: 0.52, blue: 0.96, alpha: 0.95)
+            case .high: activeNSColor = NSColor(srgbRed: 0.10, green: 0.68, blue: 0.98, alpha: 1.0)
+            case .extraHigh: activeNSColor = NSColor(srgbRed: 0.20, green: 0.48, blue: 0.96, alpha: 1.0)
+            case .max: activeNSColor = NSColor(srgbRed: 0.34, green: 0.40, blue: 0.96, alpha: 1.0)
+            case .pro: activeNSColor = NSColor(srgbRed: 0.44, green: 0.34, blue: 0.96, alpha: 1.0)
+            }
+
+            ctx.setLineCap(.round)
+            // Track arc
+            ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.28).cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.addArc(center: center, radius: radius, startAngle: startRad, endAngle: endRad, clockwise: false)
+            ctx.strokePath()
+
+            // Active progress arc
+            ctx.setStrokeColor(activeNSColor.cgColor)
+            ctx.setLineWidth(1.85)
+            ctx.addArc(center: center, radius: radius, startAngle: startRad, endAngle: activeEndRad, clockwise: false)
+            ctx.strokePath()
+
+            // Needle
+            let needleLen = radius * 0.72
+            let tip = CGPoint(x: center.x + cos(activeEndRad) * needleLen, y: center.y + sin(activeEndRad) * needleLen)
+            ctx.setStrokeColor(activeNSColor.cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.move(to: center)
+            ctx.addLine(to: tip)
+            ctx.strokePath()
+
+            // Pivot dot
+            ctx.setFillColor(activeNSColor.cgColor)
+            ctx.fillEllipse(in: CGRect(x: center.x - 1.6, y: center.y - 1.6, width: 3.2, height: 3.2))
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+}
+
+/// Custom vector terminal-shield badge (`composer-terminal-shield`) for Guardian safety cards.
+struct ComposerTerminalShieldBadge: View {
+    var accent: Color = .orange
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.14, blue: 0.28),
+                            Color(red: 0.04, green: 0.08, blue: 0.18)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(accent.opacity(0.75), lineWidth: 1.1)
+                )
+                .frame(width: 22, height: 22)
+
+            Canvas { context, size in
+                // Tiny `>_` terminal glyph inside the shielded badge
+                var chevron = Path()
+                chevron.move(to: CGPoint(x: size.width * 0.26, y: size.height * 0.34))
+                chevron.addLine(to: CGPoint(x: size.width * 0.46, y: size.height * 0.50))
+                chevron.addLine(to: CGPoint(x: size.width * 0.26, y: size.height * 0.66))
+                context.stroke(
+                    chevron,
+                    with: .color(accent),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                )
+
+                var cursor = Path()
+                cursor.move(to: CGPoint(x: size.width * 0.53, y: size.height * 0.66))
+                cursor.addLine(to: CGPoint(x: size.width * 0.75, y: size.height * 0.66))
+                context.stroke(
+                    cursor,
+                    with: .color(Color.white.opacity(0.92)),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
+                )
+            }
+            .frame(width: 22, height: 22)
+        }
+        .shadow(color: accent.opacity(0.32), radius: 4, y: 1)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func skydiveGlassButton(prominent: Bool = false) -> some View {
+        if #available(macOS 26.0, *) {
+            if prominent {
+                self.buttonStyle(.glassProminent)
+            } else {
+                self.buttonStyle(.glass)
+            }
+        } else {
+            if prominent {
+                self.buttonStyle(.borderedProminent)
+            } else {
+                self.buttonStyle(.bordered)
+            }
+        }
     }
 }
 
@@ -525,9 +825,7 @@ struct GuardianCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.orange)
+                ComposerTerminalShieldBadge(accent: .orange)
                 Text("Task stopped for safety")
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
@@ -559,21 +857,21 @@ struct GuardianCardView: View {
             HStack {
                 Spacer()
                 Button("Stop Task", role: .destructive, action: onDeny)
-                    .buttonStyle(.bordered)
+                    .skydiveGlassButton(prominent: false)
                     .controlSize(.small)
                 Button("Allow Once", action: onApprove)
-                    .buttonStyle(.borderedProminent)
+                    .skydiveGlassButton(prominent: true)
                     .controlSize(.small)
             }
         }
         .padding(14)
-        .frame(width: 410)
-        .skydiveGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .frame(width: 404)
+        .skydiveGlassRoundedRect(cornerRadius: 20, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1.2)
         )
-        .shadow(color: Color.black.opacity(0.24), radius: 18, y: 8)
+        .shadow(color: Color.black.opacity(0.22), radius: 18, y: 8)
     }
 }
 
@@ -591,17 +889,17 @@ struct ClickPausePillView: View {
                 .lineLimit(1)
             Spacer(minLength: 6)
             Button("Tab", action: onContinue)
-                .buttonStyle(.borderedProminent)
+                .skydiveGlassButton(prominent: true)
                 .controlSize(.small)
             Button("Cancel", action: onCancel)
-                .buttonStyle(.bordered)
+                .skydiveGlassButton(prominent: false)
                 .controlSize(.small)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .frame(width: 410)
-        .skydiveGlass(in: Capsule())
-        .shadow(color: Color.black.opacity(0.22), radius: 14, y: 6)
+        .frame(width: 404)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.20), radius: 14, y: 6)
     }
 }
 
@@ -628,7 +926,7 @@ struct GlassNoticePillView: View {
                     Label(action.title, systemImage: action.symbolName)
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
+                .skydiveGlassButton(prominent: true)
                 .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
                 .controlSize(.small)
                 .help(action.helpText)
@@ -642,9 +940,9 @@ struct GlassNoticePillView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .frame(maxWidth: 440)
-        .skydiveGlass(in: Capsule())
-        .shadow(color: Color.black.opacity(0.20), radius: 14, y: 5)
+        .frame(maxWidth: 430)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.18), radius: 14, y: 5)
     }
 }
 
@@ -659,13 +957,13 @@ struct AnnotationPillView: View {
             Text("\(count) annotation\(count == 1 ? "" : "s")")
                 .font(.system(size: 12.5, weight: .medium))
             Button("Clear", action: onClear)
-                .buttonStyle(.bordered)
+                .skydiveGlassButton(prominent: false)
                 .controlSize(.mini)
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 6)
-        .skydiveGlass(in: Capsule())
-        .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.16), radius: 12, y: 4)
     }
 }
 
@@ -696,11 +994,11 @@ struct QueuedTasksPlatter: View {
                         Button {
                             onPromote(task)
                         } label: {
-                            Image(systemName: "arrow.up.circle")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 9.5, weight: .semibold))
                         }
-                        .buttonStyle(.plain)
+                        .skydiveGlassButton(prominent: true)
+                        .controlSize(.mini)
                         .help("Run Next")
                         .accessibilityLabel("Run Next")
                     }
@@ -708,18 +1006,18 @@ struct QueuedTasksPlatter: View {
                         onCancel(task)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 9, weight: .bold))
                     }
-                    .buttonStyle(.plain)
+                    .skydiveGlassButton(prominent: false)
+                    .controlSize(.mini)
                     .help("Remove from queue")
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .frame(width: 410, alignment: .leading)
-        .skydiveGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(width: 404, alignment: .leading)
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.18), radius: 12, y: 5)
     }
 }
@@ -749,9 +1047,9 @@ struct AssistantReplyPlatter: View {
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 11)
-        .frame(width: 430, alignment: .leading)
-        .skydiveGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: Color.black.opacity(0.22), radius: 16, y: 6)
+        .frame(width: 420, alignment: .leading)
+        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.20), radius: 16, y: 6)
     }
 }
 
@@ -775,21 +1073,20 @@ struct GlassHoverClose<Content: View>: View {
         content()
             .padding(.trailing, Self.slotWidth)
             .overlay(alignment: .trailing) {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .skydiveGlass(in: Circle())
-                        .contentShape(Circle())
+                if revealed {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .skydiveGlassCircle(style: .regular, interactive: true)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hide Composer")
+                    .frame(width: Self.slotWidth - 4)
+                    .transition(.scale(scale: 0.72).combined(with: .opacity))
                 }
-                .buttonStyle(.plain)
-                .help("Hide Composer")
-                .frame(width: Self.slotWidth - 4)
-                .scaleEffect(revealed ? 1 : 0.7)
-                .opacity(revealed ? 1 : 0)
-                .allowsHitTesting(revealed)
-                .accessibilityHidden(!revealed)
             }
             .contentShape(Rectangle())
             .onHover(perform: setHovering)
@@ -820,6 +1117,7 @@ enum ActivityPlatterKind: Int, CaseIterable, Comparable, Hashable, Sendable {
     case guardian
     case clickReview
     case taskTitle
+    case connectionWarning
     case assistantReply
     case queuedTasks
     case annotations

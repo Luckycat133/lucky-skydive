@@ -25,6 +25,9 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     private var notesWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var practiceLabWindow: NSWindow?
+    private var dockSwipeMonitor: ComposerDockSwipeMonitor?
+    private var isAnimatingFlight = false
+    private var hasShownComposerAtLeastOnce = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -39,7 +42,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
         let menuBar = ComposerMenuBarController(
             session: session,
-            onToggleLauncher: { [weak self] in self?.launcherController?.toggle() },
+            onToggleLauncher: { [weak self] in self?.toggleComposer() },
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
             onOpenNotes: { [weak self] in self?.openNotesWindow() },
@@ -49,26 +52,125 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         self.menuBarController = menuBar
 
         session.agentLink.onLauncherShortcut = { [weak self] in
-            self?.launcherController?.toggle()
+            self?.toggleComposer()
         }
 
         session.bootstrap()
+        observeComposerVisibility()
+
+        let swipeMonitor = ComposerDockSwipeMonitor(
+            isComposerVisible: { [weak self] in self?.launcherController?.isVisible ?? false },
+            onSwipeUpLaunch: { [weak self] in self?.showComposer(expand: true) }
+        )
+        swipeMonitor.start()
+        self.dockSwipeMonitor = swipeMonitor
 
         if !session.preferences.hasCompletedOnboarding {
             openOnboardingWindow()
         } else {
-            launcher.show(expand: true)
+            showComposer(expand: true)
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        launcherController?.show(expand: true)
+        showComposer(expand: true)
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dockSwipeMonitor?.stop()
+        DockFlightCarrierPanel.shared.cancelFlight()
+        DockFlightCoordinator.shared.setState(.seated)
         session.stopEverything(reason: "Application terminated")
         session.agentLink.unregisterAll()
+    }
+
+    // MARK: - Composer Dock Flight Presentation
+
+    func showComposer(expand: Bool = true) {
+        guard let launcherController else { return }
+        if launcherController.isVisible {
+            launcherController.show(expand: expand)
+            DockFlightCoordinator.shared.setState(.away)
+            hasShownComposerAtLeastOnce = true
+            return
+        }
+
+        let screen = activeTargetScreen()
+        let dockAnchor = ComposerDockAnchor.resolve(on: screen)
+        let targetRect = ComposerDockAnchor.launcherBlossomTargetRect(session: session, on: screen)
+
+        isAnimatingFlight = true
+        hasShownComposerAtLeastOnce = true
+        DockFlightCoordinator.shared.setState(.away)
+        DockFlightCarrierPanel.shared.flyTakeoff(from: dockAnchor.tileRect, to: targetRect) { [weak self] in
+            guard let self else { return }
+            self.launcherController?.show(expand: expand)
+            self.isAnimatingFlight = false
+        }
+    }
+
+    func hideComposer() {
+        guard let launcherController, launcherController.isVisible else { return }
+        let screen = activeTargetScreen()
+        let startRect = ComposerDockAnchor.launcherBlossomTargetRect(session: session, on: screen)
+        let dockAnchor = ComposerDockAnchor.resolve(on: screen)
+
+        isAnimatingFlight = true
+        launcherController.hide()
+        DockFlightCoordinator.shared.setState(.landing)
+        DockFlightCarrierPanel.shared.flyLanding(from: startRect, to: dockAnchor.tileRect) { [weak self] in
+            DockFlightCoordinator.shared.setState(.seated)
+            self?.isAnimatingFlight = false
+        }
+    }
+
+    func toggleComposer() {
+        let isVisible = launcherController?.isVisible ?? false
+        if isVisible && session.glassForm == .expanded {
+            hideComposer()
+        } else {
+            showComposer(expand: true)
+            if session.preferences.opensWithVoice && !session.isVoiceActive {
+                session.startVoiceMode()
+            }
+        }
+    }
+
+    private func activeTargetScreen() -> NSScreen? {
+        let mouseLoc = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func observeComposerVisibility() {
+        _ = withObservationTracking {
+            session.isComposerVisible
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.handleComposerVisibilityChange() }
+        }
+    }
+
+    private func handleComposerVisibilityChange() {
+        let visible = withObservationTracking {
+            session.isComposerVisible
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.handleComposerVisibilityChange() }
+        }
+        guard !isAnimatingFlight else { return }
+        if !visible && hasShownComposerAtLeastOnce {
+            let screen = activeTargetScreen()
+            let startRect = ComposerDockAnchor.launcherBlossomTargetRect(session: session, on: screen)
+            let dockAnchor = ComposerDockAnchor.resolve(on: screen)
+            isAnimatingFlight = true
+            DockFlightCoordinator.shared.setState(.landing)
+            DockFlightCarrierPanel.shared.flyLanding(from: startRect, to: dockAnchor.tileRect) { [weak self] in
+                DockFlightCoordinator.shared.setState(.seated)
+                self?.isAnimatingFlight = false
+            }
+        } else if visible && (launcherController?.isVisible ?? false) {
+            hasShownComposerAtLeastOnce = true
+            DockFlightCoordinator.shared.setState(.away)
+        }
     }
 
     // MARK: - Auxiliary Windows
@@ -124,7 +226,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         let view = SkydiveOnboardingView(session: session) { [weak self] in
             self?.onboardingWindow?.close()
             self?.onboardingWindow = nil
-            self?.launcherController?.show(expand: true)
+            self?.showComposer(expand: true)
         }
         let win = NSWindow(
             contentRect: NSRect(origin: .zero, size: NSSize(width: 640, height: 580)),

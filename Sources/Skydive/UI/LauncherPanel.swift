@@ -98,7 +98,11 @@ public final class LauncherPanelController {
         )
         let hosting = NSHostingView(rootView: contentView)
         hosting.sizingOptions = [.intrinsicContentSize]
-        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.wantsLayer = true
+        hosting.layer?.isOpaque = false
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.translatesAutoresizingMaskIntoConstraints = true
+        hosting.autoresizingMask = [.width, .height]
         self.hostingView = hosting
 
         let win = FloatingComposerPanel(

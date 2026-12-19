@@ -65,6 +65,7 @@ public final class DesktopInput: @unchecked Sendable {
     public var onClearAnnotations: ((String?) -> Void)?
     public var onPendingClickReview: ((PendingClickReview?) -> Void)?
     public var onSyntheticEventMarker: ((Bool) -> Void)?
+    public var onCursorRestoreRequested: (() -> Void)?
 
     private let lock = NSLock()
     private let eventSource: CGEventSource?
@@ -117,6 +118,7 @@ public final class DesktopInput: @unchecked Sendable {
         onPendingClickReview?(nil)
         periodGuard.endSession()
         releaseAllHeldInputs()
+        onCursorRestoreRequested?()
     }
 
     public func continuePendingReview() {

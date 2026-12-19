@@ -4,19 +4,138 @@ import Foundation
 import QuartzCore
 import SkydiveSupport
 
+/// Companion mode for the miniature 6-petal `BlossomCursor` badge attached to the agent cursor.
+public enum BlossomCursorMode: String, Codable, CaseIterable, Sendable {
+    case text
+    case voice
+    case stopped
+}
+
+/// Visual presentation style for the miniature 6-petal `BlossomCursor` companion.
+public enum BlossomCursorAppearance: String, Codable, CaseIterable, Sendable {
+    case ghost
+    case docked
+}
+
+/// Balanced 0/1 guard around CoreGraphics `_CGDisplayHideCursor` / `_CGDisplayShowCursor`
+/// (`Skydive.SystemCursor`) so the raw macOS pointer never stays hidden due to duplicate
+/// hides, missed restores, or unbalanced reference counts.
+public final class SystemCursorVisibilityGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSystemCursorHidden = false
+    private let hideAction: @Sendable () -> Void
+    private let showAction: @Sendable () -> Void
+
+    public var isHidden: Bool {
+        lock.withLock { isSystemCursorHidden }
+    }
+
+    public init(
+        hideAction: @escaping @Sendable () -> Void = { _ = CGDisplayHideCursor(CGMainDisplayID()) },
+        showAction: @escaping @Sendable () -> Void = { _ = CGDisplayShowCursor(CGMainDisplayID()) }
+    ) {
+        self.hideAction = hideAction
+        self.showAction = showAction
+    }
+
+    deinit {
+        restoreIfNeeded()
+    }
+
+    @discardableResult
+    public func hideIfNeeded() -> Bool {
+        let shouldHide = lock.withLock { () -> Bool in
+            guard !isSystemCursorHidden else { return false }
+            isSystemCursorHidden = true
+            return true
+        }
+        if shouldHide {
+            hideAction()
+        }
+        return shouldHide
+    }
+
+    @discardableResult
+    public func restoreIfNeeded() -> Bool {
+        let shouldShow = lock.withLock { () -> Bool in
+            guard isSystemCursorHidden else { return false }
+            isSystemCursorHidden = false
+            return true
+        }
+        if shouldShow {
+            showAction()
+        }
+        return shouldShow
+    }
+}
+
 /// Animated AI agent cursor overlay & concentric Liquid-Glass click ripples mirroring
-/// `Skydive.SkydiveCursorView` and `Skydive.SkydiveCursorMotion`.
+/// `Skydive.SkydiveCursorView` and `Skydive.SkydiveCursorMotion`, including the 6-petal
+/// `BlossomCursor` companion mode.
 @MainActor
 public final class SkydiveCursorOverlay {
     public var treatment: CursorTreatment = .skydive {
-        didSet { cursorView?.treatment = treatment }
+        didSet {
+            cursorView?.treatment = treatment
+            if !Self.shouldHideSystemCursor(for: treatment) {
+                restoreSystemCursorIfNeeded()
+            } else if panel?.isVisible == true {
+                hideSystemCursorIfNeeded()
+            }
+        }
+    }
+
+    public var blossomMode: BlossomCursorMode = .text {
+        didSet { cursorView?.blossomMode = blossomMode }
+    }
+
+    public var blossomAppearance: BlossomCursorAppearance = .ghost {
+        didSet { cursorView?.blossomAppearance = blossomAppearance }
+    }
+
+    public var showsBlossomCompanion: Bool = true {
+        didSet { cursorView?.showsBlossomCompanion = showsBlossomCompanion }
+    }
+
+    public var isSystemCursorHidden: Bool {
+        systemCursorGuard.isHidden
+    }
+
+    public nonisolated static func shouldHideSystemCursor(for treatment: CursorTreatment) -> Bool {
+        treatment != .system && treatment != .clickEffects
     }
 
     private var panel: NSPanel?
     private var cursorView: AgentCursorCanvasView?
     private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private let systemCursorGuard = SystemCursorVisibilityGuard()
+    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
 
-    public init() {}
+    public init() {
+        let cursorGuard = systemCursorGuard
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            cursorGuard.restoreIfNeeded()
+        }
+    }
+
+    deinit {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        systemCursorGuard.restoreIfNeeded()
+    }
+
+    public func hideSystemCursorIfNeeded() {
+        systemCursorGuard.hideIfNeeded()
+    }
+
+    public func restoreSystemCursorIfNeeded() {
+        systemCursorGuard.restoreIfNeeded()
+    }
 
     public func show(on screen: NSScreen? = NSScreen.main) {
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
@@ -43,6 +162,9 @@ public final class SkydiveCursorOverlay {
 
             let view = AgentCursorCanvasView(frame: CGRect(origin: .zero, size: targetScreen.frame.size))
             view.treatment = treatment
+            view.blossomMode = blossomMode
+            view.blossomAppearance = blossomAppearance
+            view.showsBlossomCompanion = showsBlossomCompanion
             view.autoresizingMask = [.width, .height]
             win.contentView = view
             self.panel = win
@@ -53,6 +175,11 @@ public final class SkydiveCursorOverlay {
         }
         panel?.orderFrontRegardless()
         cursorView?.setActive(true)
+        if Self.shouldHideSystemCursor(for: treatment) {
+            hideSystemCursorIfNeeded()
+        } else {
+            restoreSystemCursorIfNeeded()
+        }
     }
 
     public func attach(to screen: NSScreen) {
@@ -66,6 +193,7 @@ public final class SkydiveCursorOverlay {
     public func hide() {
         cursorView?.setActive(false)
         panel?.orderOut(nil)
+        restoreSystemCursorIfNeeded()
     }
 
     public func updatePosition(_ globalPoint: CGPoint) {
@@ -215,7 +343,23 @@ private final class AgentCursorCanvasView: NSView {
         let isSecondary: Bool
     }
 
-    var treatment: CursorTreatment = .skydive
+    var treatment: CursorTreatment = .skydive {
+        didSet { needsDisplay = true }
+    }
+    var blossomMode: BlossomCursorMode = .text {
+        didSet {
+            needsDisplay = true
+            if isActive && blossomMode == .voice && treatment == .skydive && showsBlossomCompanion {
+                startTimerIfNeeded()
+            }
+        }
+    }
+    var blossomAppearance: BlossomCursorAppearance = .ghost {
+        didSet { needsDisplay = true }
+    }
+    var showsBlossomCompanion: Bool = true {
+        didSet { needsDisplay = true }
+    }
     private var motion = SkydiveCursorMotion()
     private var hasInitializedPosition = false
     private var ripples: [Ripple] = []
@@ -224,6 +368,14 @@ private final class AgentCursorCanvasView: NSView {
     private var lastTick: CFTimeInterval = CACurrentMediaTime()
 
     private static let rippleDuration: CFTimeInterval = 0.68
+
+    private var shouldPulseBlossomVoice: Bool {
+        isActive
+            && treatment == .skydive
+            && showsBlossomCompanion
+            && blossomMode == .voice
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 
     override var isFlipped: Bool { true }
 
@@ -291,7 +443,7 @@ private final class AgentCursorCanvasView: NSView {
         motion.step(dt: dt, now: now)
         ripples.removeAll { now - $0.startedAt > Self.rippleDuration }
 
-        if motion.isSettled(at: now) && ripples.isEmpty {
+        if motion.isSettled(at: now) && ripples.isEmpty && !shouldPulseBlossomVoice {
             // Land exactly on the target, draw one clean resting frame, then idle.
             motion.settle()
             needsDisplay = true
@@ -313,7 +465,7 @@ private final class AgentCursorCanvasView: NSView {
 
         guard treatment != .clickEffects else { return }
 
-        let (fillColor, strokeColor, glowColor) = palette()
+        let (fillColor, strokeColor, glowColor, strokeWidth) = palette()
 
         drawCometTrail(in: ctx, now: now, glow: glowColor)
 
@@ -337,7 +489,13 @@ private final class AgentCursorCanvasView: NSView {
             }
         }
 
-        // Sculpted rounded-corner Skydive pointer dart (matching SkydiveMark & welcome_extra_0/2)
+        // Miniature 6-petal frosted-glass icy-cyan BlossomCursor companion when in `.skydive` mode.
+        if treatment == .skydive && showsBlossomCompanion {
+            drawBlossomCompanion(in: ctx, now: now, press: press, stretch: stretch, travel: travel)
+        }
+
+        // Sculpted bold rounded-corner black dart cursor with crisp bright white border
+        // (matching welcome_extra_0.png & welcome_extra_2.png).
         ctx.saveGState()
         ctx.translateBy(x: motion.position.x, y: motion.position.y)
         applyPointerTransform(ctx, press: press, stretch: stretch, travel: travel)
@@ -347,20 +505,145 @@ private final class AgentCursorCanvasView: NSView {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 3 - 2 * pressedDepth),
             blur: 8 - 4 * pressedDepth,
-            color: NSColor.black.withAlphaComponent(0.38).cgColor
+            color: NSColor.black.withAlphaComponent(0.42).cgColor
         )
         ctx.addPath(pointerPath)
         ctx.setFillColor(fillColor.cgColor)
         ctx.fillPath()
 
-        // Crisp 2.2pt white silhouette rim
+        // Crisp bright white silhouette border
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
         ctx.addPath(pointerPath)
         ctx.setStrokeColor(strokeColor.cgColor)
-        ctx.setLineWidth(2.2)
+        ctx.setLineWidth(strokeWidth)
         ctx.setLineJoin(.round)
         ctx.setLineCap(.round)
         ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    /// Renders the miniature 6-petal frosted-glass icy-cyan Blossom badge trailing beside the dart
+    /// with velocity-coupled tilt, stretch, and mode/appearance styling (`BlossomCursor`).
+    private func drawBlossomCompanion(
+        in ctx: CGContext,
+        now: CFTimeInterval,
+        press: CGFloat,
+        stretch: CGFloat,
+        travel: CGFloat
+    ) {
+        // Trailing lag behind the dart tip so the Blossom feels buoyant.
+        let lagX = max(-6.5, min(6.5, -motion.velocity.dx * 0.006))
+        let lagY = max(-6.5, min(6.5, -motion.velocity.dy * 0.006))
+        let center = CGPoint(x: motion.position.x + 22 + lagX, y: motion.position.y + 22 + lagY)
+
+        let baseAlpha: CGFloat
+        switch (blossomAppearance, blossomMode) {
+        case (_, .stopped):
+            baseAlpha = 0.50
+        case (.ghost, _):
+            baseAlpha = 0.82
+        case (.docked, _):
+            baseAlpha = 0.96
+        }
+
+        let pulse: CGFloat = blossomMode == .voice
+            ? CGFloat(0.5 + 0.5 * sin(now * 4.4))
+            : 0.0
+        let radius: CGFloat = 9.4 + (blossomMode == .voice ? 0.6 * pulse : 0.0)
+
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y)
+        applyPointerTransform(ctx, press: press * 0.7, stretch: stretch * 0.85, travel: travel)
+        ctx.setAlpha(baseAlpha)
+
+        // Voice-mode breathing cyan aura ring
+        if blossomMode == .voice {
+            let haloR = radius * (1.28 + 0.16 * pulse)
+            let haloRect = CGRect(x: -haloR, y: -haloR, width: haloR * 2, height: haloR * 2)
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(red: 0.35, green: 0.86, blue: 1.0, alpha: 0.55 * (1 - 0.4 * pulse)).cgColor)
+            ctx.setLineWidth(1.4)
+            ctx.strokeEllipse(in: haloRect)
+            ctx.restoreGState()
+        }
+
+        // 6-petal scalloped cloud silhouette (in flipped coordinates, +y down)
+        let ringR = radius * 0.48
+        let lobeR = radius * 0.44
+        let cloud = CGMutablePath()
+        let coreR = radius * 0.62
+        cloud.addEllipse(in: CGRect(x: -coreR, y: -coreR, width: coreR * 2, height: coreR * 2))
+        var lobeCenters: [CGPoint] = []
+        for i in 0..<6 {
+            let theta = CGFloat(i) * (.pi / 3.0) + .pi * 0.08
+            let c = CGPoint(x: cos(theta) * ringR, y: sin(theta) * ringR)
+            lobeCenters.append(c)
+            cloud.addEllipse(in: CGRect(x: c.x - lobeR, y: c.y - lobeR, width: lobeR * 2, height: lobeR * 2))
+        }
+
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 2),
+            blur: 5,
+            color: NSColor(red: 0.16, green: 0.56, blue: 1.0, alpha: blossomMode == .stopped ? 0.22 : 0.45).cgColor
+        )
+        ctx.addPath(cloud)
+        let fillTint = blossomMode == .stopped
+            ? NSColor(red: 0.52, green: 0.66, blue: 0.82, alpha: 0.90)
+            : NSColor(red: 0.26, green: 0.72, blue: 1.0, alpha: 0.94)
+        ctx.setFillColor(fillTint.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        if let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) {
+            ctx.saveGState()
+            ctx.addPath(cloud)
+            ctx.clip()
+            let topCol: CGColor
+            let botCol: CGColor
+            switch blossomMode {
+            case .text:
+                topCol = CGColor(srgbRed: 0.72, green: 0.93, blue: 1.0, alpha: 0.96)
+                botCol = CGColor(srgbRed: 0.09, green: 0.42, blue: 0.94, alpha: 0.98)
+            case .voice:
+                topCol = CGColor(srgbRed: 0.80, green: 0.97, blue: 1.0, alpha: 0.98)
+                botCol = CGColor(srgbRed: 0.12, green: 0.56, blue: 1.0, alpha: 0.98)
+            case .stopped:
+                topCol = CGColor(srgbRed: 0.72, green: 0.82, blue: 0.92, alpha: 0.92)
+                botCol = CGColor(srgbRed: 0.34, green: 0.46, blue: 0.62, alpha: 0.94)
+            }
+            if let grad = CGGradient(colorsSpace: colorSpace, colors: [topCol, botCol] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: -radius), end: CGPoint(x: 0, y: radius), options: [])
+            }
+            ctx.restoreGState()
+        }
+
+        // Frosted icy-white outer perimeter rim
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(blossomAppearance == .ghost ? 0.72 : 0.86).cgColor)
+        ctx.setLineWidth(1.0)
+        for c in lobeCenters {
+            let theta = atan2(c.y, c.x)
+            ctx.addArc(center: c, radius: lobeR - 0.5, startAngle: theta - 0.65, endAngle: theta + 0.65, clockwise: false)
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Miniature dark-navy rounded diving dart inside the Blossom badge
+        let s = radius * 0.34
+        let p0 = CGPoint(x: -0.58 * s, y: -0.72 * s)
+        let p1 = CGPoint(x: 0.88 * s, y: 0.14 * s)
+        let p2 = CGPoint(x: -0.44 * s, y: 0.76 * s)
+        let dart = CGMutablePath()
+        dart.move(to: CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5))
+        dart.addArc(tangent1End: p0, tangent2End: p1, radius: s * 0.24)
+        dart.addArc(tangent1End: p1, tangent2End: p2, radius: s * 0.20)
+        dart.addArc(tangent1End: p2, tangent2End: p0, radius: s * 0.24)
+        dart.closeSubpath()
+        ctx.addPath(dart)
+        ctx.setFillColor(NSColor(red: 0.03, green: 0.11, blue: 0.30, alpha: 0.94).cgColor)
+        ctx.fillPath()
 
         ctx.restoreGState()
     }
@@ -379,22 +662,31 @@ private final class AgentCursorCanvasView: NSView {
         ctx.scaleBy(x: 1 + 0.07 * press, y: 1 - 0.17 * press)
     }
 
-    private func palette() -> (fill: NSColor, stroke: NSColor, glow: NSColor) {
+    private func palette() -> (fill: NSColor, stroke: NSColor, glow: NSColor, strokeWidth: CGFloat) {
         switch treatment {
-        case .skydive, .black:
+        case .skydive:
             return (
-                NSColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.96),
+                NSColor(red: 0.035, green: 0.04, blue: 0.055, alpha: 0.98),
                 NSColor.white,
-                NSColor(red: 0.55, green: 0.74, blue: 1.0, alpha: 1)
+                NSColor(red: 0.48, green: 0.78, blue: 1.0, alpha: 1),
+                2.4
+            )
+        case .black:
+            return (
+                NSColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 0.99),
+                NSColor.white,
+                NSColor(red: 0.55, green: 0.74, blue: 1.0, alpha: 1),
+                2.6
             )
         case .cua:
             return (
                 NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.98),
                 NSColor.white,
-                NSColor(red: 0.36, green: 0.58, blue: 1.0, alpha: 1)
+                NSColor(red: 0.36, green: 0.58, blue: 1.0, alpha: 1),
+                2.2
             )
         case .clickEffects, .system:
-            return (.clear, .clear, .clear)
+            return (.clear, .clear, .clear, 0)
         }
     }
 
@@ -441,7 +733,7 @@ private final class AgentCursorCanvasView: NSView {
         ctx.restoreGState()
     }
 
-    /// Authentic double-concentric frosted glass click ripple rings (matching Skydive welcome_extra_2).
+    /// Authentic double-concentric frosted sky-blue & white click ripple rings (matching welcome_extra_2.png).
     private func drawRipples(in ctx: CGContext, now: CFTimeInterval) {
         for ripple in ripples {
             let p = CGFloat((now - ripple.startedAt) / Self.rippleDuration)
@@ -450,44 +742,46 @@ private final class AgentCursorCanvasView: NSView {
             let fade = pow(1.0 - p, 1.45)
 
             let outerR = 14.0 + eased * 34.0
-            let innerR = 9.0 + eased * 18.0
+            let innerR = 8.5 + eased * 18.0
             let baseTint = ripple.isSecondary
                 ? NSColor(red: 0.56, green: 0.44, blue: 0.98, alpha: 1)
-                : NSColor(red: 0.48, green: 0.72, blue: 1.0, alpha: 1)
+                : NSColor(red: 0.42, green: 0.72, blue: 1.0, alpha: 1)
 
-            // Soft translucent glass halo fill between rings
+            // Outer translucent sky-blue glass halo
             let outerRect = CGRect(x: ripple.point.x - outerR, y: ripple.point.y - outerR, width: outerR * 2, height: outerR * 2)
-            ctx.setFillColor(baseTint.withAlphaComponent(0.14 * fade).cgColor)
+            ctx.setFillColor(baseTint.withAlphaComponent(0.16 * fade).cgColor)
             ctx.fillEllipse(in: outerRect)
 
-            // Outer frosted glass ring
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65 * fade).cgColor)
-            ctx.setLineWidth(1.8 * (1.0 - 0.35 * p))
+            // Outer frosted icy-white ring
+            ctx.setStrokeColor(NSColor(red: 0.88, green: 0.95, blue: 1.0, alpha: 0.76 * fade).cgColor)
+            ctx.setLineWidth(1.9 * (1.0 - 0.30 * p))
             ctx.strokeEllipse(in: outerRect)
 
-            // Inner crisp bright ring
+            // Inner translucent sky-blue disk + crisp bright white ring
             let innerRect = CGRect(x: ripple.point.x - innerR, y: ripple.point.y - innerR, width: innerR * 2, height: innerR * 2)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.88 * fade).cgColor)
-            ctx.setLineWidth(1.35)
+            ctx.setFillColor(baseTint.withAlphaComponent(0.22 * fade).cgColor)
+            ctx.fillEllipse(in: innerRect)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.94 * fade).cgColor)
+            ctx.setLineWidth(1.5)
             ctx.strokeEllipse(in: innerRect)
         }
     }
 
-    /// Bold, friendly, rounded-corner Skydive cursor silhouette (hotspot at 0,0).
+    /// Bold, friendly, rounded-corner Skydive cursor silhouette (hotspot at 0,0) matching welcome_extra_0/2.
     private func makeRoundedSkydivePointerPath() -> CGPath {
         let path = CGMutablePath()
-        // Vertices in top-left flipped coordinates matching Skydive's rounded dart arrow
+        // Vertices in top-left flipped coordinates matching Skydive's bold rounded dart arrow
         let tip = CGPoint(x: 1.5, y: 1.5)
-        let bottom = CGPoint(x: 7.5, y: 23.5)
-        let notch = CGPoint(x: 12.6, y: 16.2)
-        let right = CGPoint(x: 22.8, y: 12.2)
+        let bottom = CGPoint(x: 7.2, y: 23.8)
+        let notch = CGPoint(x: 12.5, y: 16.4)
+        let right = CGPoint(x: 23.0, y: 12.4)
 
         let midTipBottom = CGPoint(x: (tip.x + bottom.x) * 0.5, y: (tip.y + bottom.y) * 0.5)
         path.move(to: midTipBottom)
-        path.addArc(tangent1End: bottom, tangent2End: notch, radius: 3.4)
-        path.addArc(tangent1End: notch, tangent2End: right, radius: 2.2)
-        path.addArc(tangent1End: right, tangent2End: tip, radius: 3.4)
-        path.addArc(tangent1End: tip, tangent2End: bottom, radius: 2.4)
+        path.addArc(tangent1End: bottom, tangent2End: notch, radius: 3.6)
+        path.addArc(tangent1End: notch, tangent2End: right, radius: 2.4)
+        path.addArc(tangent1End: right, tangent2End: tip, radius: 3.6)
+        path.addArc(tangent1End: tip, tangent2End: bottom, radius: 2.6)
         path.closeSubpath()
         return path
     }

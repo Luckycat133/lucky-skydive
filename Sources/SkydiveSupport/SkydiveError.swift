@@ -43,17 +43,70 @@ public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiab
     case low
     case medium
     case high
+    case extraHigh = "xhigh"
     case max
+    case pro
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .none: return "None"
+        case .none: return "Instant"
         case .low: return "Low"
         case .medium: return "Medium"
         case .high: return "High"
+        case .extraHigh: return "Extra High"
         case .max: return "Max"
+        case .pro: return "Pro"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .none: return "Instant"
+        case .low: return "Low"
+        case .medium: return "Med"
+        case .high: return "High"
+        case .extraHigh: return "X-High"
+        case .max: return "Max"
+        case .pro: return "Pro"
+        }
+    }
+
+    /// Normalized 0...1 gauge deflection matching `composer-gauge-*` levels.
+    public var gaugeProgress: Double {
+        switch self {
+        case .none: return 0.08
+        case .low: return 0.24
+        case .medium: return 0.44
+        case .high: return 0.64
+        case .extraHigh: return 0.78
+        case .max: return 0.90
+        case .pro: return 1.00
+        }
+    }
+
+    /// Standard OpenAI / OpenRouter `reasoning_effort` wire value (nil for `.none` / Instant).
+    public var openAIReasoningEffortValue: String? {
+        switch self {
+        case .none: return nil
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .extraHigh, .max, .pro: return "high"
+        }
+    }
+
+    /// Anthropic extended thinking token budget (nil when disabled).
+    public var anthropicThinkingBudgetTokens: Int? {
+        switch self {
+        case .none: return nil
+        case .low: return 1024
+        case .medium: return 2048
+        case .high: return 4096
+        case .extraHigh: return 8192
+        case .max: return 12288
+        case .pro: return 16384
         }
     }
 }

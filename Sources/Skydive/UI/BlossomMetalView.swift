@@ -9,17 +9,24 @@ struct BlossomUniforms {
     var voiceLevel: Float
     var speechLevel: Float
     var workingLevel: Float
-    var orbProgress: Float
+    var orbProgress: Float // 0 = capsule, 1 = 6-petal cloud blossom
     var breathPhase: Float
     var showsCenterMark: Float
+    var spinAngle: Float
     var accentColor: SIMD4<Float>
 }
 
 /// Pure, frame-stepped physics model for the Blossom HUD (`Skydive.BlossomMotion`).
 ///
 /// It never touches the shader: its output drives the Metal viewport (lean offset and squash/stretch)
-/// and the clocks fed into `BlossomUniforms` (swirl rotation and breathing).
+/// and the clocks fed into `BlossomUniforms` (swirl rotation, settling deceleration, and breathing).
 struct BlossomMotion {
+    enum Activity: Equatable, Sendable {
+        case disabled
+        case thinking
+        case settling
+    }
+
     struct Input {
         /// Pointer position relative to the blossom center, in units of the blossom radius
         /// (+x right, +y down). `nil` when the pointer is unknown or off-window.
@@ -52,9 +59,14 @@ struct BlossomMotion {
     private var leanVelocity = SIMD2<Float>(repeating: 0)
     private(set) var squash = SIMD2<Float>(repeating: 0)
     private var squashVelocity = SIMD2<Float>(repeating: 0)
+    private(set) var activity: Activity = .disabled
     private(set) var swirlBoost: Float = 0
     private(set) var spin: Float = 0
+    private var angularVelocity: Float = 0
+    private var settleTargetAngle: Float = 0
     private(set) var breathPhase: Float = 0
+
+    private static let petalSymmetryPeriod: Float = .pi / 3.0
 
     mutating func step(dt rawDT: Float, input: Input) -> Output {
         let dt = min(max(rawDT, 0), 1.0 / 20.0)
@@ -102,14 +114,46 @@ struct BlossomMotion {
         lean = simd_clamp(lean, SIMD2(repeating: -Self.maxLean * 1.4), SIMD2(repeating: Self.maxLean * 1.4))
         squash = simd_clamp(squash, SIMD2(repeating: -Self.maxSquash * 1.4), SIMD2(repeating: Self.maxSquash * 1.4))
 
-        // Thinking swirl: rotation accelerates smoothly while the agent works.
-        let boostTarget: Float = input.reduceMotion ? 0 : input.working * 1.6
-        swirlBoost += (boostTarget - swirlBoost) * min(1, dt * 2.5)
+        // Rotation phase state machine (.disabled -> .thinking -> .settling -> .disabled):
+        // smoothly accelerates while active and gracefully decelerates onto the nearest
+        // 6-petal resting orientation instead of snapping when a task completes.
+        let isActive = input.working > 0.12 || input.voice > 0.12 || input.speech > 0.12
         let motionScale: Float = input.reduceMotion ? 0.4 : 1
-        let spinRate = (0.18 + 0.55 * input.working + 0.35 * input.speech) * (1 + swirlBoost) * motionScale
-        // Rotation is 2π-periodic, but the shader also derives its pigment phase from the same clock, so
-        // wrap only on a very long period (~10 h idle) to avoid visible pigment jumps.
-        spin = (spin + spinRate * dt).truncatingRemainder(dividingBy: 2 * .pi * 1024)
+
+        if isActive {
+            activity = .thinking
+            let boostTarget: Float = input.reduceMotion ? 0 : (input.working * 1.6 + input.voice * 0.65)
+            swirlBoost += (boostTarget - swirlBoost) * min(1, dt * 2.8)
+            let spinRate = (0.20 + 0.62 * input.working + 0.35 * input.speech + 0.14 * input.voice) * (1 + swirlBoost) * motionScale
+            angularVelocity = spinRate
+            spin = (spin + spinRate * dt).truncatingRemainder(dividingBy: 2 * .pi * 1024)
+        } else {
+            if activity == .thinking {
+                activity = .settling
+                let coastAhead = max(0.05, angularVelocity * 0.24)
+                settleTargetAngle = ceil((spin + coastAhead) / Self.petalSymmetryPeriod) * Self.petalSymmetryPeriod
+            }
+
+            if activity == .settling {
+                swirlBoost += (0 - swirlBoost) * min(1, dt * 4.0)
+                let stiffness: Float = input.reduceMotion ? 36.0 : 20.0
+                let damping: Float = 2.0 * sqrt(stiffness) // critically damped settle without overshoot
+                let accel = (settleTargetAngle - spin) * stiffness - angularVelocity * damping
+                angularVelocity += accel * dt
+                spin += angularVelocity * dt
+
+                if abs(settleTargetAngle - spin) < 0.002 && abs(angularVelocity) < 0.015 {
+                    spin = 0
+                    angularVelocity = 0
+                    swirlBoost = 0
+                    activity = .disabled
+                }
+            } else {
+                swirlBoost = 0
+                angularVelocity = 0
+                spin = 0
+            }
+        }
 
         let breathRate: Float = input.reduceMotion
             ? 0.8
@@ -134,7 +178,7 @@ struct BlossomMotion {
     }
 }
 
-/// Native Metal-backed 7-petal Liquid-Glass Blossom renderer mirroring `Skydive.BlossomMetalView`.
+/// Native Metal-backed 6-petal Liquid-Glass Blossom renderer mirroring `Skydive.BlossomMetalView`.
 struct BlossomMetalSurface: NSViewRepresentable {
     var voiceActive: Bool
     var working: Bool
@@ -186,6 +230,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
 
     private var motion = BlossomMotion()
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
+    private var pigmentTime: Float = 0
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var accessibilityObserver: NSObjectProtocol?
 
@@ -299,6 +344,8 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
         let now = CACurrentMediaTime()
         let dt = Float(now - lastFrameTime)
         lastFrameTime = now
+        let clampedDT = min(max(dt, 0), 1.0 / 20.0)
+        pigmentTime = (pigmentTime + clampedDT).truncatingRemainder(dividingBy: 2 * .pi * 1024)
 
         let pointer = pointerInBlossomSpace()
         let pressed = pointer != nil && (NSEvent.pressedMouseButtons & 1) != 0
@@ -311,12 +358,6 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
             orb: smoothedOrb,
             reduceMotion: reduceMotion
         ))
-
-        // The shader rotates petals by `time * k(working, speech)`. Feeding `spin / k` keeps rotation
-        // continuous when speech/working change (a raw wall clock makes it jump as uptime grows) and lets
-        // BlossomMotion own the thinking-swirl acceleration.
-        let spinCoefficient = 0.18 + 0.55 * smoothedWorking + 0.35 * smoothedSpeech
-        let shaderTime = frame.spin / max(spinCoefficient, 0.01)
 
         // Squash / lean are applied by stretching the render viewport while keeping the logical
         // viewport size, so the aspect-correct SDF deforms without any shader changes.
@@ -334,13 +375,14 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
 
         var uniforms = BlossomUniforms(
             viewportSize: SIMD2<Float>(Float(bounds.width), Float(bounds.height)),
-            time: shaderTime,
+            time: pigmentTime,
             voiceLevel: smoothedVoice,
             speechLevel: smoothedSpeech,
             workingLevel: smoothedWorking,
             orbProgress: smoothedOrb,
             breathPhase: frame.breathPhase,
             showsCenterMark: showsCenterMark,
+            spinAngle: frame.spin,
             accentColor: accentRGBA
         )
 

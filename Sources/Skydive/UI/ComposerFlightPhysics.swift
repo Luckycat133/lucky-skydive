@@ -1,5 +1,9 @@
 import AppKit
+import ApplicationServices
+import Metal
+import MetalKit
 import Observation
+import QuartzCore
 import SwiftUI
 
 // MARK: - Title Shimmer
@@ -104,19 +108,19 @@ extension View {
 // MARK: - Magnetic Composer Placement
 
 /// Horizontal magnetic snap anchors for the floating composer panel.
-enum ComposerPlacementAnchor: String, CaseIterable, Sendable {
+public enum ComposerPlacementAnchor: String, CaseIterable, Sendable {
     case left
     case center
     case right
 
     /// Gap between the visible glass edge and the screen edge.
-    static let edgeMargin: CGFloat = 14
+    public static let edgeMargin: CGFloat = 14
     /// How far release velocity projects the panel before choosing the nearest anchor (seconds).
-    static let momentumProjection: CGFloat = 0.2
+    public static let momentumProjection: CGFloat = 0.2
 
     private static let defaultsKey = "skydive.composerPlacementAnchor"
 
-    static var stored: ComposerPlacementAnchor {
+    public static var stored: ComposerPlacementAnchor {
         get {
             UserDefaults.standard.string(forKey: defaultsKey).flatMap(ComposerPlacementAnchor.init(rawValue:)) ?? .center
         }
@@ -127,7 +131,7 @@ enum ComposerPlacementAnchor: String, CaseIterable, Sendable {
 
     /// Panel origin X for this anchor. `contentInset` is the transparent horizontal padding
     /// around the visible glass so edge anchors align the *glass*, not the window bounds.
-    func originX(panelWidth: CGFloat, in visible: CGRect, contentInset: CGFloat) -> CGFloat {
+    public func originX(panelWidth: CGFloat, in visible: CGRect, contentInset: CGFloat) -> CGFloat {
         switch self {
         case .left:
             return visible.minX + Self.edgeMargin - contentInset
@@ -171,13 +175,327 @@ enum ComposerPlacementAnchor: String, CaseIterable, Sendable {
     }
 }
 
-// MARK: - Dynamic Liquid-Glass Dock Tile
+// MARK: - Dynamic Liquid-Glass Dock Tile & Six-Petal Blossom Artwork
 
-/// Renders Skydive's dynamic Dock artwork (`NSApp.applicationIconImage`): a 7-petal cobalt
-/// Liquid-Glass Blossom (Skydive's canonical 7-petal silhouette) on a deep navy glass
-/// squircle, with a glowing cobalt ring while working and a cyan/cobalt breathing pulse while
-/// voice mode is live. The 12fps voice pulse only runs while the Dock tile is actually visible
-/// (`.regular` activation policy); in `.accessory` / `.prohibited` mode it is never scheduled.
+/// Lifecycle position of the Blossom relative to the macOS Dock tile.
+public enum DockFlightState: String, Hashable, Sendable {
+    case seated
+    case away
+    case landing
+}
+
+/// Shared main-actor coordinator so `GlassDockTileController` instances (including the one
+/// held inside `LauncherPanelController`) stay automatically synced with Dock flight state.
+@MainActor
+@Observable
+public final class DockFlightCoordinator {
+    public static let shared = DockFlightCoordinator()
+
+    public private(set) var flightState: DockFlightState = .seated
+
+    private init() {}
+
+    public func setState(_ next: DockFlightState) {
+        guard flightState != next else { return }
+        flightState = next
+    }
+}
+
+/// Clean-room CoreGraphics renderer for Skydive's canonical 6-petal icy-cyan cloud Blossom
+/// and dark-navy rounded-corner diving dart (`welcome_2.png`), shared by both the live Dock
+/// tile icon and the Metal `DockMotionBlur.metal` flight texture.
+public enum SixPetalBlossomArtwork {
+    public static let petalCount = 6
+
+    private static func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
+        CGColor(srgbRed: r, green: g, blue: b, alpha: a)
+    }
+
+    /// Draws the scalloped 6-petal icy-cyan frosted cloud Blossom centered at `center` with outer
+    /// radius `radius` in a standard CG context (`+y` up; row 0 in memory is top-of-image).
+    public static func drawBlossom(
+        in ctx: CGContext,
+        center: CGPoint,
+        radius: CGFloat,
+        colorSpace: CGColorSpace,
+        opacity: CGFloat = 1.0,
+        voiceBoost: CGFloat = 0.0,
+        workingBoost: CGFloat = 0.0,
+        showDart: Bool = true
+    ) {
+        guard radius > 1, opacity > 0.005 else { return }
+        ctx.saveGState()
+        ctx.setAlpha(opacity)
+
+        // 1. Build the 6-petal cloud silhouette using 6 plump overlapping lobes + central core.
+        let lobeCount = petalCount
+        let ringRadius = radius * 0.48
+        let lobeRadius = radius * 0.44
+        let baseAngle: CGFloat = .pi * 0.08 // subtle organic tilt matching welcome_2.png
+
+        var lobeCenters: [CGPoint] = []
+        lobeCenters.reserveCapacity(lobeCount)
+        for i in 0..<lobeCount {
+            let theta = baseAngle + CGFloat(i) * (2 * .pi / CGFloat(lobeCount))
+            lobeCenters.append(CGPoint(
+                x: center.x + cos(theta) * ringRadius,
+                y: center.y + sin(theta) * ringRadius
+            ))
+        }
+
+        // Combined cloud path for clipping & outer rim highlight
+        let cloudPath = CGMutablePath()
+        let coreRadius = radius * 0.62
+        cloudPath.addEllipse(in: CGRect(
+            x: center.x - coreRadius,
+            y: center.y - coreRadius,
+            width: coreRadius * 2,
+            height: coreRadius * 2
+        ))
+        for c in lobeCenters {
+            cloudPath.addEllipse(in: CGRect(
+                x: c.x - lobeRadius,
+                y: c.y - lobeRadius,
+                width: lobeRadius * 2,
+                height: lobeRadius * 2
+            ))
+        }
+
+        // Soft ambient icy-cyan aura shadow
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -radius * 0.06),
+            blur: radius * 0.18,
+            color: rgba(0.18, 0.56, 1.0, 0.45 * opacity)
+        )
+        ctx.addPath(cloudPath)
+        ctx.setFillColor(rgba(0.28, 0.68, 1.0, 0.85))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Clip inside the combined cloud silhouette for translucent liquid-glass shading.
+        ctx.saveGState()
+        ctx.addPath(cloudPath)
+        ctx.clip()
+
+        // Base azure / sky-blue translucent body gradient (top-left bright icy-cyan -> lower royal cobalt).
+        let topSky = rgba(0.68 + 0.10 * voiceBoost, 0.91 + 0.05 * voiceBoost, 1.0, 0.96)
+        let midAzure = rgba(0.20, 0.60 + 0.12 * voiceBoost, 0.99, 0.96)
+        let lowCobalt = rgba(0.06, 0.34 + 0.10 * workingBoost, 0.88, 0.98)
+        if let bodyGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [topSky, midAzure, lowCobalt] as CFArray,
+            locations: [0.0, 0.48, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                bodyGrad,
+                start: CGPoint(x: center.x - radius * 0.25, y: center.y + radius),
+                end: CGPoint(x: center.x + radius * 0.20, y: center.y - radius),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        // Luminous inner sky-cyan core bloom
+        if let coreBloom = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                rgba(0.45, 0.86, 1.0, 0.55 + 0.22 * voiceBoost),
+                rgba(0.16, 0.54, 0.98, 0.15),
+                rgba(0.08, 0.32, 0.85, 0.0)
+            ] as CFArray,
+            locations: [0.0, 0.55, 1.0]
+        ) {
+            ctx.drawRadialGradient(
+                coreBloom,
+                startCenter: CGPoint(x: center.x, y: center.y + radius * 0.08),
+                startRadius: 0,
+                endCenter: center,
+                endRadius: radius * 0.88,
+                options: []
+            )
+        }
+
+        // Pillowy frosted icy-white rim lobes around the perimeter (giving each of the 6 lobes
+        // the characteristic translucent cloud shoulder seen in welcome_2.png).
+        for (idx, c) in lobeCenters.enumerated() {
+            let lobeRect = CGRect(x: c.x - lobeRadius, y: c.y - lobeRadius, width: lobeRadius * 2, height: lobeRadius * 2)
+            let isUpper = c.y >= center.y
+            let rimAlpha: CGFloat = isUpper ? 0.52 : 0.32
+            if let lobeSheen = CGGradient(
+                colorsSpace: colorSpace,
+                colors: [
+                    rgba(0.88, 0.96, 1.0, 0.0),
+                    rgba(0.82, 0.94, 1.0, rimAlpha * 0.65),
+                    rgba(0.95, 0.99, 1.0, rimAlpha)
+                ] as CFArray,
+                locations: [0.35, 0.78, 1.0]
+            ) {
+                ctx.saveGState()
+                ctx.addEllipse(in: lobeRect)
+                ctx.clip()
+                ctx.drawRadialGradient(
+                    lobeSheen,
+                    startCenter: c,
+                    startRadius: lobeRadius * 0.2,
+                    endCenter: c,
+                    endRadius: lobeRadius,
+                    options: []
+                )
+                ctx.restoreGState()
+            }
+
+            // Subtle specular crescent on upper-left/top lobes
+            if idx == 1 || idx == 2 {
+                ctx.saveGState()
+                ctx.setStrokeColor(rgba(1.0, 1.0, 1.0, 0.45))
+                ctx.setLineWidth(max(1.0, radius * 0.04))
+                ctx.setLineCap(.round)
+                ctx.addArc(
+                    center: c,
+                    radius: lobeRadius * 0.84,
+                    startAngle: .pi * 0.28,
+                    endAngle: .pi * 0.85,
+                    clockwise: false
+                )
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+        }
+
+        ctx.restoreGState() // end clip
+
+        // Crisp frosted outer perimeter rim on each lobe (drawn smoothly via outer stroke).
+        ctx.saveGState()
+        ctx.setStrokeColor(rgba(0.92, 0.98, 1.0, 0.55))
+        ctx.setLineWidth(max(1.0, radius * 0.028))
+        for c in lobeCenters {
+            let theta = atan2(c.y - center.y, c.x - center.x)
+            ctx.addArc(
+                center: c,
+                radius: lobeRadius - radius * 0.014,
+                startAngle: theta - 0.68,
+                endAngle: theta + 0.68,
+                clockwise: false
+            )
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 2. Center dark-navy rounded-corner diving dart (matching welcome_2.png).
+        if showDart {
+            drawCenterDivingDart(in: ctx, center: center, scale: radius * 0.34, colorSpace: colorSpace, workingBoost: workingBoost)
+        }
+
+        ctx.restoreGState()
+    }
+
+    /// Draws the dark-navy rounded-corner diving dart centered inside the 6-petal Blossom.
+    private static func drawCenterDivingDart(
+        in ctx: CGContext,
+        center: CGPoint,
+        scale s: CGFloat,
+        colorSpace: CGColorSpace,
+        workingBoost: CGFloat
+    ) {
+        // Rounded triangle/dart pointing slightly down-right (~18 deg) matching welcome_2.png.
+        let p0 = CGPoint(x: -0.58 * s, y: 0.72 * s)   // top-left corner (in CG +y up)
+        let p1 = CGPoint(x: 0.88 * s, y: -0.14 * s)   // forward diving nose
+        let p2 = CGPoint(x: -0.44 * s, y: -0.76 * s)  // bottom-left wing
+
+        let cornerR = s * 0.24
+        let dart = CGMutablePath()
+        let mid02 = CGPoint(x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5)
+        dart.move(to: mid02)
+        dart.addArc(tangent1End: p0, tangent2End: p1, radius: cornerR)
+        dart.addArc(tangent1End: p1, tangent2End: p2, radius: cornerR * 0.85)
+        dart.addArc(tangent1End: p2, tangent2End: p0, radius: cornerR)
+        dart.closeSubpath()
+
+        var xf = CGAffineTransform(translationX: center.x, y: center.y)
+        guard let placed = dart.copy(using: &xf) else { return }
+
+        ctx.saveGState()
+        // Subtle icy halo behind the dark dart for crisp figure-ground separation
+        ctx.setShadow(offset: .zero, blur: s * 0.32, color: rgba(0.45, 0.85, 1.0, 0.45))
+        ctx.addPath(placed)
+        ctx.setFillColor(rgba(0.035, 0.12, 0.33, 1.0))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(placed)
+        ctx.clip()
+        let topCol = rgba(0.05 + 0.05 * workingBoost, 0.17 + 0.10 * workingBoost, 0.42, 0.98)
+        let botCol = rgba(0.02, 0.08, 0.24, 0.98)
+        if let dartGrad = CGGradient(colorsSpace: colorSpace, colors: [topCol, botCol] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(
+                dartGrad,
+                start: CGPoint(x: center.x, y: center.y + s),
+                end: CGPoint(x: center.x, y: center.y - s),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+    }
+
+    /// Renders a premultiplied-alpha RGBA8 `MTLTexture` of the 6-petal Blossom with generous
+    /// transparent margins so `DockMotionBlur.metal`'s 21-tap directional shutter blur never clips.
+    public static func makeMetalTexture(device: MTLDevice, pixelSize: Int = 256) -> MTLTexture? {
+        guard
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+            let ctx = CGContext(
+                data: nil,
+                width: pixelSize,
+                height: pixelSize,
+                bitsPerComponent: 8,
+                bytesPerRow: pixelSize * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ),
+            let data = ctx.data
+        else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
+
+        let side = CGFloat(pixelSize)
+        // Leave ~26% transparent padding on all sides for the 21-tap blur streak.
+        drawBlossom(
+            in: ctx,
+            center: CGPoint(x: side * 0.5, y: side * 0.5),
+            radius: side * 0.28,
+            colorSpace: colorSpace,
+            opacity: 1.0,
+            voiceBoost: 0.25,
+            workingBoost: 0.0,
+            showDart: true
+        )
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: pixelSize,
+            height: pixelSize,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, pixelSize, pixelSize),
+            mipmapLevel: 0,
+            withBytes: data,
+            bytesPerRow: pixelSize * 4
+        )
+        return texture
+    }
+}
+
+/// Renders Skydive's dynamic Dock artwork (`NSApp.applicationIconImage`): a 6-petal icy-cyan
+/// cloud Blossom + dark-navy rounded diving dart (`welcome_2.png`) on a deep navy glass
+/// squircle, modeling `DockFlightState` (`seated`, `away`, `landing`) and session activity.
 @MainActor
 public final class GlassDockTileController {
     public enum State: Hashable, Sendable {
@@ -186,26 +504,39 @@ public final class GlassDockTileController {
         case voice
     }
 
+    private struct CacheKey: Hashable {
+        let state: State
+        let flight: DockFlightState
+    }
+
     public private(set) var state: State?
+    public private(set) var flightState: DockFlightState = .seated
 
     private weak var session: DesktopSession?
     private let originalIcon: NSImage?
-    private var staticCache: [State: NSImage] = [:]
+    private var staticCache: [CacheKey: NSImage] = [:]
     private var pulseTimer: Timer?
     private var pulseStart: CFTimeInterval = 0
+    private let observedApp = NSRunningApplication.current
     private var activationPolicyObservation: NSKeyValueObservation?
 
-    nonisolated private static let iconSide: CGFloat = 512
+    nonisolated public static let iconSide: CGFloat = 512
     private static let pulsePeriod: Double = 1.5
-    /// Canonical Skydive Blossom petal count (also used by `scripts/generate_app_icon.swift`).
-    static let petalCount = 7
+    /// Canonical 6-petal cloud Blossom count matching `welcome_2.png`.
+    public static let petalCount = SixPetalBlossomArtwork.petalCount
 
     public init() {
         originalIcon = NSApp?.applicationIconImage
-        // Resume / pause the animated tile when the app moves in or out of Dock mode.
-        activationPolicyObservation = NSRunningApplication.current.observe(\.activationPolicy, options: [.new]) { [weak self] _, _ in
+        flightState = DockFlightCoordinator.shared.flightState
+        // Retain `observedApp` because `NSRunningApplication.current` returns a transient proxy.
+        activationPolicyObservation = observedApp.observe(\.activationPolicy, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.refreshArtwork() }
         }
+        trackFlightState()
+    }
+
+    deinit {
+        activationPolicyObservation?.invalidate()
     }
 
     /// The Dock tile is only on screen for `.regular` apps; animating it otherwise wastes CPU.
@@ -214,7 +545,7 @@ public final class GlassDockTileController {
     }
 
     private var shouldAnimatePulse: Bool {
-        state == .voice && isDockTileVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        state == .voice && flightState == .seated && isDockTileVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     /// Observes `DesktopSession` run/voice state and keeps the Dock tile in sync.
@@ -229,7 +560,13 @@ public final class GlassDockTileController {
         refreshArtwork()
     }
 
-    /// Re-evaluates the artwork for the current state and activation policy.
+    public func applyFlightState(_ next: DockFlightState) {
+        guard next != flightState else { return }
+        flightState = next
+        refreshArtwork()
+    }
+
+    /// Re-evaluates the artwork for the current state, flight state, and activation policy.
     private func refreshArtwork() {
         guard let state else { return }
         if shouldAnimatePulse {
@@ -243,8 +580,9 @@ public final class GlassDockTileController {
             pulseTimer = timer
         } else {
             stopPulse()
-            let image = staticCache[state] ?? Self.renderIcon(state: state, pulse: 0.35)
-            staticCache[state] = image
+            let key = CacheKey(state: state, flight: flightState)
+            let image = staticCache[key] ?? Self.renderIcon(state: state, flightState: flightState, pulse: 0.35)
+            staticCache[key] = image
             NSApp.applicationIconImage = image
         }
     }
@@ -276,25 +614,38 @@ public final class GlassDockTileController {
         apply(next)
     }
 
+    private func trackFlightState() {
+        let next = withObservationTracking {
+            DockFlightCoordinator.shared.flightState
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.trackFlightState() }
+        }
+        applyFlightState(next)
+    }
+
     private func stopPulse() {
         pulseTimer?.invalidate()
         pulseTimer = nil
     }
 
     private func renderPulseFrame() {
-        // Belt-and-braces: drop straight to the static frame if Dock mode ended mid-pulse.
         guard shouldAnimatePulse else {
             refreshArtwork()
             return
         }
         let elapsed = CACurrentMediaTime() - pulseStart
         let phase = CGFloat(elapsed.truncatingRemainder(dividingBy: Self.pulsePeriod) / Self.pulsePeriod)
-        NSApp.applicationIconImage = Self.renderIcon(state: .voice, pulse: phase)
+        NSApp.applicationIconImage = Self.renderIcon(state: .voice, flightState: flightState, pulse: phase)
     }
 
     // MARK: Artwork
 
-    static func renderIcon(state: State, pulse: CGFloat, side: CGFloat = iconSide) -> NSImage {
+    public static func renderIcon(
+        state: State,
+        flightState: DockFlightState = .seated,
+        pulse: CGFloat,
+        side: CGFloat = iconSide
+    ) -> NSImage {
         let px = Int(side)
         guard
             let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -314,7 +665,7 @@ public final class GlassDockTileController {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
         ctx.interpolationQuality = .high
-        drawArtwork(in: ctx, side: side, state: state, pulse: pulse, colorSpace: colorSpace)
+        drawArtwork(in: ctx, side: side, state: state, flightState: flightState, pulse: pulse, colorSpace: colorSpace)
 
         guard let cgImage = ctx.makeImage() else {
             return NSImage(size: NSSize(width: side, height: side))
@@ -328,7 +679,14 @@ public final class GlassDockTileController {
         CGColor(srgbRed: r, green: g, blue: b, alpha: a)
     }
 
-    private static func drawArtwork(in ctx: CGContext, side: CGFloat, state: State, pulse: CGFloat, colorSpace: CGColorSpace) {
+    private static func drawArtwork(
+        in ctx: CGContext,
+        side: CGFloat,
+        state: State,
+        flightState: DockFlightState,
+        pulse: CGFloat,
+        colorSpace: CGColorSpace
+    ) {
         // macOS icon grid: 824/1024 body inside the canvas, continuous-corner squircle.
         let inset = side * 0.0977
         let body = CGRect(x: inset, y: inset, width: side - inset * 2, height: side - inset * 2)
@@ -357,19 +715,20 @@ public final class GlassDockTileController {
             ctx.drawLinearGradient(base, start: CGPoint(x: center.x, y: body.maxY), end: CGPoint(x: center.x, y: body.minY), options: [])
         }
 
-        // Central cobalt / cyan bloom behind the Blossom.
+        // Central cobalt / cyan bloom behind the Blossom (dimmed when away).
+        let bloomScale: CGFloat = flightState == .away ? 0.36 : (flightState == .landing ? 0.72 : 1.0)
         let bloomStrength: CGFloat
         let bloomColor: CGColor
         switch state {
         case .idle:
-            bloomStrength = 0.38
-            bloomColor = color(cobalt.r, cobalt.g, cobalt.b, bloomStrength)
+            bloomStrength = 0.40 * bloomScale
+            bloomColor = color(0.20, 0.65, 1.0, bloomStrength)
         case .working:
-            bloomStrength = 0.6
+            bloomStrength = 0.62 * bloomScale
             bloomColor = color(cobalt.r, cobalt.g, cobalt.b, bloomStrength)
         case .voice:
-            bloomStrength = 0.46 + 0.18 * (0.5 + 0.5 * sin(pulse * .pi * 2))
-            bloomColor = color(0.30, 0.78, 1.0, bloomStrength)
+            bloomStrength = (0.48 + 0.18 * (0.5 + 0.5 * sin(pulse * .pi * 2))) * bloomScale
+            bloomColor = color(0.30, 0.80, 1.0, bloomStrength)
         }
         if let bloom = CGGradient(
             colorsSpace: colorSpace,
@@ -379,107 +738,115 @@ public final class GlassDockTileController {
             ctx.drawRadialGradient(bloom, startCenter: center, startRadius: 0, endCenter: center, endRadius: bodySize * 0.5, options: [])
         }
 
-        // 2. State rings.
-        switch state {
-        case .idle:
-            break
-        case .working:
-            let r = bodySize * 0.34
-            let ringRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: side * 0.05, color: color(cobalt.r, cobalt.g, cobalt.b, 0.95))
-            ctx.setStrokeColor(color(cobalt.r, cobalt.g, cobalt.b, 0.95))
-            ctx.setLineWidth(side * 0.022)
-            ctx.strokeEllipse(in: ringRect)
-            ctx.restoreGState()
-            // Bright leading comet arc on the ring.
-            ctx.saveGState()
-            ctx.setLineCap(.round)
-            ctx.setShadow(offset: .zero, blur: side * 0.03, color: color(0.62, 0.80, 1.0, 1))
-            ctx.setStrokeColor(color(0.80, 0.90, 1.0, 0.95))
-            ctx.setLineWidth(side * 0.014)
-            ctx.addArc(center: center, radius: r, startAngle: .pi * 0.15, endAngle: .pi * 0.62, clockwise: false)
-            ctx.strokePath()
-            ctx.restoreGState()
-        case .voice:
-            for (index, tint) in [color(0.30, 0.82, 1.0), color(cobalt.r, cobalt.g, cobalt.b)].enumerated() {
-                let p = (pulse + CGFloat(index) * 0.5).truncatingRemainder(dividingBy: 1)
-                let eased = 1 - pow(1 - p, 2.2)
-                let r = bodySize * (0.26 + 0.20 * eased)
-                let fade = pow(1 - p, 1.4)
-                let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        // 2. State rings (when seated or landing).
+        if flightState != .away {
+            switch state {
+            case .idle:
+                break
+            case .working:
+                let r = bodySize * 0.37
+                let ringRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
                 ctx.saveGState()
-                ctx.setShadow(offset: .zero, blur: side * 0.035, color: tint.copy(alpha: 0.9 * fade))
-                ctx.setStrokeColor(tint.copy(alpha: 0.85 * fade) ?? tint)
-                ctx.setLineWidth(side * (0.018 - 0.008 * p))
-                ctx.strokeEllipse(in: rect)
+                ctx.setShadow(offset: .zero, blur: side * 0.05, color: color(cobalt.r, cobalt.g, cobalt.b, 0.95))
+                ctx.setStrokeColor(color(cobalt.r, cobalt.g, cobalt.b, 0.92))
+                ctx.setLineWidth(side * 0.020)
+                ctx.strokeEllipse(in: ringRect)
                 ctx.restoreGState()
+
+                ctx.saveGState()
+                ctx.setLineCap(.round)
+                ctx.setShadow(offset: .zero, blur: side * 0.03, color: color(0.62, 0.84, 1.0, 1))
+                ctx.setStrokeColor(color(0.84, 0.94, 1.0, 0.95))
+                ctx.setLineWidth(side * 0.013)
+                ctx.addArc(center: center, radius: r, startAngle: .pi * 0.15, endAngle: .pi * 0.62, clockwise: false)
+                ctx.strokePath()
+                ctx.restoreGState()
+            case .voice:
+                for (index, tint) in [color(0.30, 0.84, 1.0), color(cobalt.r, cobalt.g, cobalt.b)].enumerated() {
+                    let p = (pulse + CGFloat(index) * 0.5).truncatingRemainder(dividingBy: 1)
+                    let eased = 1 - pow(1 - p, 2.2)
+                    let r = bodySize * (0.30 + 0.18 * eased)
+                    let fade = pow(1 - p, 1.4)
+                    let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                    ctx.saveGState()
+                    ctx.setShadow(offset: .zero, blur: side * 0.035, color: tint.copy(alpha: 0.9 * fade))
+                    ctx.setStrokeColor(tint.copy(alpha: 0.85 * fade) ?? tint)
+                    ctx.setLineWidth(side * (0.018 - 0.008 * p))
+                    ctx.strokeEllipse(in: rect)
+                    ctx.restoreGState()
+                }
             }
         }
 
-        // 3. Seven-petal Liquid-Glass Blossom.
-        let petalLength = bodySize * 0.20
-        let petalWidth = bodySize * 0.095
-        let petalOffset = bodySize * 0.115
-        let tipTint: CGColor = state == .voice ? color(0.55, 0.90, 1.0, 0.92) : color(0.58, 0.74, 1.0, 0.92)
-        for i in 0..<petalCount {
-            let angle = CGFloat(i) * 2 * .pi / CGFloat(petalCount) + .pi / 2
-            var transform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle)
-            let petalRect = CGRect(x: petalOffset - petalLength / 2, y: -petalWidth / 2, width: petalLength, height: petalWidth)
-            let petal = CGPath(ellipseIn: petalRect, transform: &transform)
-            let base = CGPoint(x: center.x + cos(angle) * (petalOffset - petalLength / 2), y: center.y + sin(angle) * (petalOffset - petalLength / 2))
-            let tip = CGPoint(x: center.x + cos(angle) * (petalOffset + petalLength / 2), y: center.y + sin(angle) * (petalOffset + petalLength / 2))
-
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.004), blur: side * 0.012, color: color(0, 0, 0.1, 0.35))
-            ctx.addPath(petal)
-            ctx.setFillColor(color(cobalt.r, cobalt.g, cobalt.b, 0.55))
-            ctx.fillPath()
-            ctx.restoreGState()
-
-            ctx.saveGState()
-            ctx.addPath(petal)
-            ctx.clip()
-            if let petalGradient = CGGradient(
+        // 3. Blossom or empty tray halo depending on `DockFlightState`.
+        switch flightState {
+        case .away:
+            // Dimmed empty tray halo indicating the Blossom is currently floating on screen.
+            let trayR = bodySize * 0.28
+            let trayRect = CGRect(x: center.x - trayR, y: center.y - trayR, width: trayR * 2, height: trayR * 2)
+            if let trayWell = CGGradient(
                 colorsSpace: colorSpace,
-                colors: [color(0.12, 0.26, 0.78, 0.85), color(cobalt.r, cobalt.g, cobalt.b, 0.88), tipTint] as CFArray,
-                locations: [0, 0.5, 1]
+                colors: [color(0.18, 0.44, 0.92, 0.22), color(0.05, 0.12, 0.30, 0.08)] as CFArray,
+                locations: [0, 1]
             ) {
-                ctx.drawLinearGradient(petalGradient, start: base, end: tip, options: [])
+                ctx.drawRadialGradient(trayWell, startCenter: center, startRadius: 0, endCenter: center, endRadius: trayR * 1.15, options: [])
             }
-            ctx.restoreGState()
-
-            // Glass rim + specular highlight near the tip.
             ctx.saveGState()
-            ctx.addPath(petal)
-            ctx.setStrokeColor(color(1, 1, 1, 0.38))
-            ctx.setLineWidth(side * 0.004)
-            ctx.strokePath()
+            ctx.setStrokeColor(color(0.55, 0.82, 1.0, 0.26))
+            ctx.setLineWidth(side * 0.009)
+            ctx.setLineDash(phase: 0, lengths: [side * 0.025, side * 0.020])
+            ctx.strokeEllipse(in: trayRect)
             ctx.restoreGState()
 
-            let hlLength = petalLength * 0.34
-            let hlWidth = petalWidth * 0.26
-            var hlTransform = transform
-            let highlight = CGPath(
-                ellipseIn: CGRect(x: petalOffset + petalLength * 0.08, y: petalWidth * 0.08, width: hlLength, height: hlWidth),
-                transform: &hlTransform
+            // Subtle ghost silhouette of the 6-petal Blossom in the tray
+            SixPetalBlossomArtwork.drawBlossom(
+                in: ctx,
+                center: center,
+                radius: bodySize * 0.29,
+                colorSpace: colorSpace,
+                opacity: 0.16,
+                voiceBoost: 0,
+                workingBoost: 0,
+                showDart: false
             )
-            ctx.addPath(highlight)
-            ctx.setFillColor(color(1, 1, 1, 0.32))
-            ctx.fillPath()
+
+        case .landing:
+            // Tray halo warming up right before the flying Blossom lands back in the Dock.
+            let trayR = bodySize * 0.30
+            let trayRect = CGRect(x: center.x - trayR, y: center.y - trayR, width: trayR * 2, height: trayR * 2)
+            ctx.saveGState()
+            ctx.setShadow(offset: .zero, blur: side * 0.04, color: color(0.40, 0.82, 1.0, 0.55))
+            ctx.setStrokeColor(color(0.68, 0.92, 1.0, 0.58))
+            ctx.setLineWidth(side * 0.012)
+            ctx.strokeEllipse(in: trayRect)
+            ctx.restoreGState()
+
+            SixPetalBlossomArtwork.drawBlossom(
+                in: ctx,
+                center: center,
+                radius: bodySize * 0.31,
+                colorSpace: colorSpace,
+                opacity: 0.42,
+                voiceBoost: state == .voice ? 0.6 : 0.1,
+                workingBoost: state == .working ? 0.5 : 0.0,
+                showDart: true
+            )
+
+        case .seated:
+            // Full glowing 6-petal icy-cyan cloud Blossom + dark-navy rounded diving dart.
+            SixPetalBlossomArtwork.drawBlossom(
+                in: ctx,
+                center: center,
+                radius: bodySize * 0.33,
+                colorSpace: colorSpace,
+                opacity: 1.0,
+                voiceBoost: state == .voice ? 0.85 : 0.15,
+                workingBoost: state == .working ? 0.75 : 0.0,
+                showDart: true
+            )
         }
 
-        // 4. Luminous centre mark.
-        let markR = bodySize * 0.045
-        let markRect = CGRect(x: center.x - markR, y: center.y - markR, width: markR * 2, height: markR * 2)
-        ctx.saveGState()
-        let markGlow: CGColor = state == .voice ? color(0.45, 0.88, 1.0, 1) : color(0.70, 0.82, 1.0, 1)
-        ctx.setShadow(offset: .zero, blur: side * 0.03, color: markGlow)
-        ctx.setFillColor(color(1, 1, 1, 0.97))
-        ctx.fillEllipse(in: markRect)
-        ctx.restoreGState()
-
-        // 5. Top specular glass sheen + hairline rim.
+        // 4. Top specular glass sheen + hairline rim.
         if let sheen = CGGradient(
             colorsSpace: colorSpace,
             colors: [color(1, 1, 1, 0.16), color(1, 1, 1, 0)] as CFArray,
@@ -495,3 +862,1053 @@ public final class GlassDockTileController {
         ctx.strokePath()
     }
 }
+
+// MARK: - DockMotionBlur.metal Wiring & Real-Time Flight Carrier
+
+/// Uniform buffer matching `MotionBlurUniforms` in `DockMotionBlur.metal`.
+public struct MotionBlurUniforms: Sendable, Equatable {
+    public var velocity: SIMD2<Float>
+    public var shutter: Float
+    public var fadeEdges: Float
+
+    public init(velocity: SIMD2<Float> = .zero, shutter: Float = 0.88, fadeEdges: Float = 1.0) {
+        self.velocity = velocity
+        self.shutter = shutter
+        self.fadeEdges = fadeEdges
+    }
+
+    /// Converts screen-space velocity (pt/s, AppKit y-up) into normalized UV displacement for
+    /// `DockMotionBlur.metal`'s 21-tap directional Gaussian shutter blur.
+    public static func from(
+        screenVelocity: CGVector,
+        carrierSize: CGSize,
+        shutterInterval: Float = 1.0 / 28.0,
+        shutter: Float = 0.88,
+        fadeEdges: Float = 1.0
+    ) -> MotionBlurUniforms {
+        let width = max(Float(carrierSize.width), 1)
+        let height = max(Float(carrierSize.height), 1)
+        var uvVel = SIMD2<Float>(
+            Float(screenVelocity.dx) * shutterInterval / width,
+            -Float(screenVelocity.dy) * shutterInterval / height
+        )
+        let mag = simd_length(uvVel)
+        let maxDisplacement: Float = 0.36
+        if mag > maxDisplacement, mag > 1e-6 {
+            uvVel *= (maxDisplacement / mag)
+        }
+        return MotionBlurUniforms(velocity: uvVel, shutter: shutter, fadeEdges: fadeEdges)
+    }
+}
+
+/// Loads and compiles `DockMotionBlur.metal` from `Bundle.module`.
+public enum DockMotionBlurShaderLoader {
+    public enum LoaderError: Error, LocalizedError {
+        case resourceNotFound
+        case missingFunctions
+
+        public var errorDescription: String? {
+            switch self {
+            case .resourceNotFound: return "DockMotionBlur.metal was not found in Bundle.module."
+            case .missingFunctions: return "dockMotionBlurVertex or dockMotionBlurFragment missing from compiled library."
+            }
+        }
+    }
+
+    public static func shaderURL() -> URL? {
+        Bundle.module.url(forResource: "DockMotionBlur", withExtension: "metal", subdirectory: "Resources/Shaders")
+            ?? Bundle.module.url(forResource: "DockMotionBlur", withExtension: "metal", subdirectory: "Shaders")
+            ?? Bundle.module.url(forResource: "DockMotionBlur", withExtension: "metal")
+    }
+
+    public static func loadSource() throws -> String {
+        guard let url = shaderURL() else {
+            throw LoaderError.resourceNotFound
+        }
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    public static func makeLibrary(device: MTLDevice) throws -> MTLLibrary {
+        let source = try loadSource()
+        return try device.makeLibrary(source: source, options: nil)
+    }
+
+    public static func makeRenderPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws -> MTLRenderPipelineState {
+        let library = try makeLibrary(device: device)
+        guard
+            let vertexFn = library.makeFunction(name: "dockMotionBlurVertex"),
+            let fragmentFn = library.makeFunction(name: "dockMotionBlurFragment")
+        else {
+            throw LoaderError.missingFunctions
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFn
+        descriptor.fragmentFunction = fragmentFn
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+}
+
+/// Real-time `MTKView` driving `DockMotionBlur.metal` (`dockMotionBlurVertex` + `dockMotionBlurFragment`)
+/// over an uploaded 6-petal icy-cyan cloud Blossom `MTLTexture` during Dock-to-screen flights.
+@MainActor
+public final class DockMotionBlurMetalView: MTKView, MTKViewDelegate {
+    public var uniforms = MotionBlurUniforms()
+    /// Normalized scale (0.35…1.0) applied to the centered Metal viewport so the flying Blossom
+    /// smoothly interpolates between Dock tile size and Launcher Blossom size.
+    public var blossomScale: CGFloat = 1.0
+    /// Optional per-frame hook invoked right before encoding, keeping window position and GPU
+    /// velocity uniforms synchronized at display refresh rate.
+    public var onBeforeDraw: (() -> Void)?
+
+    public var isPipelineReady: Bool {
+        pipelineState != nil && blossomTexture != nil
+    }
+
+    private var commandQueue: MTLCommandQueue?
+    private var pipelineState: MTLRenderPipelineState?
+    private var blossomTexture: MTLTexture?
+
+    public override init(frame frameRect: NSRect, device: MTLDevice?) {
+        let mtlDevice = device ?? MTLCreateSystemDefaultDevice()
+        super.init(frame: frameRect, device: mtlDevice)
+        configureMetal()
+    }
+
+    public required init(coder: NSCoder) {
+        super.init(coder: coder)
+        self.device = MTLCreateSystemDefaultDevice()
+        configureMetal()
+    }
+
+    private func configureMetal() {
+        colorPixelFormat = .bgra8Unorm
+        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        framebufferOnly = true
+        preferredFramesPerSecond = 120
+        enableSetNeedsDisplay = false
+        isPaused = true
+        delegate = self
+
+        guard let device else { return }
+        commandQueue = device.makeCommandQueue()
+        pipelineState = try? DockMotionBlurShaderLoader.makeRenderPipeline(device: device, pixelFormat: colorPixelFormat)
+        blossomTexture = SixPetalBlossomArtwork.makeMetalTexture(device: device, pixelSize: 256)
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        onBeforeDraw?()
+
+        guard
+            let pipelineState,
+            let blossomTexture,
+            let commandQueue,
+            let drawable = currentDrawable,
+            let passDescriptor = currentRenderPassDescriptor,
+            let cmdBuf = commandQueue.makeCommandBuffer(),
+            let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDescriptor)
+        else {
+            return
+        }
+
+        let clampedScale = Double(max(0.25, min(1.15, blossomScale)))
+        let pxSize = drawableSize
+        let vw = pxSize.width * clampedScale
+        let vh = pxSize.height * clampedScale
+        encoder.setViewport(MTLViewport(
+            originX: (pxSize.width - vw) * 0.5,
+            originY: (pxSize.height - vh) * 0.5,
+            width: vw,
+            height: vh,
+            znear: 0,
+            zfar: 1
+        ))
+
+        var u = uniforms
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setFragmentBytes(&u, length: MemoryLayout<MotionBlurUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(blossomTexture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+}
+
+// MARK: - Dock Anchor & Flight Trajectory
+
+public enum DockEdge: String, Sendable, Equatable {
+    case bottom
+    case left
+    case right
+}
+
+public struct DockAnchorResolution: Sendable, Equatable {
+    public let tileRect: CGRect
+    public let edge: DockEdge
+    public let isLiveAXTile: Bool
+
+    public init(tileRect: CGRect, edge: DockEdge, isLiveAXTile: Bool) {
+        self.tileRect = tileRect
+        self.edge = edge
+        self.isLiveAXTile = isLiveAXTile
+    }
+}
+
+/// Resolves the Dock edge and Skydive's real Dock tile screen `CGRect` via Accessibility,
+/// with a graceful screen-edge fallback when AX isn't granted or Skydive runs in `.accessory` mode.
+@MainActor
+public enum ComposerDockAnchor {
+    /// Converts a CoreGraphics / Accessibility top-left-origin rectangle to AppKit bottom-left
+    /// screen coordinates anchored to the primary display height.
+    public nonisolated static func axRectToAppKit(_ axRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: axRect.origin.x,
+            y: primaryScreenHeight - axRect.origin.y - axRect.size.height,
+            width: axRect.size.width,
+            height: axRect.size.height
+        )
+    }
+
+    public static func detectDockEdge(on screen: NSScreen? = nil) -> DockEdge {
+        if let raw = UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation")?.lowercased(),
+           let parsed = DockEdge(rawValue: raw) {
+            return parsed
+        }
+        guard let target = screen ?? NSScreen.screens.first ?? NSScreen.main else {
+            return .bottom
+        }
+        let frame = target.frame
+        let visible = target.visibleFrame
+        if visible.minX - frame.minX > 8 { return .left }
+        if frame.maxX - visible.maxX > 8 { return .right }
+        return .bottom
+    }
+
+    public static func fallbackTileRect(edge: DockEdge, on screen: NSScreen? = nil) -> CGRect {
+        let target = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let frame = target?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let side: CGFloat = 64
+        switch edge {
+        case .bottom:
+            return CGRect(x: frame.midX - side / 2, y: frame.minY + 12, width: side, height: side)
+        case .left:
+            return CGRect(x: frame.minX + 12, y: frame.midY - side / 2, width: side, height: side)
+        case .right:
+            return CGRect(x: frame.maxX - side - 12, y: frame.midY - side / 2, width: side, height: side)
+        }
+    }
+
+    /// Locates Skydive's Dock tile in AppKit screen coordinates.
+    public static func resolve(appName: String = "Skydive", on screen: NSScreen? = nil) -> DockAnchorResolution {
+        let edge = detectDockEdge(on: screen)
+        guard
+            NSApp?.activationPolicy() == .regular,
+            AXIsProcessTrusted(),
+            let dockApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
+        else {
+            return DockAnchorResolution(
+                tileRect: fallbackTileRect(edge: edge, on: screen),
+                edge: edge,
+                isLiveAXTile: false
+            )
+        }
+
+        let dockElement = AXUIElementCreateApplication(dockApp.processIdentifier)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let bundleName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? appName
+
+        if let axRect = findDockItemRect(
+            in: dockElement,
+            matchingNames: [appName, bundleName],
+            matchingURL: bundleURL
+        ) {
+            let appKitRect = axRectToAppKit(axRect, primaryScreenHeight: primaryHeight)
+            return DockAnchorResolution(tileRect: appKitRect, edge: edge, isLiveAXTile: true)
+        }
+
+        return DockAnchorResolution(
+            tileRect: fallbackTileRect(edge: edge, on: screen),
+            edge: edge,
+            isLiveAXTile: false
+        )
+    }
+
+    /// Computes the Launcher panel's Blossom/capsule target rect in AppKit screen coordinates.
+    public static func launcherBlossomTargetRect(
+        session: DesktopSession,
+        anchor: ComposerPlacementAnchor = .stored,
+        on screen: NSScreen? = nil
+    ) -> CGRect {
+        let mouseLoc = NSEvent.mouseLocation
+        let targetScreen = screen
+            ?? NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = targetScreen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let panelWidth: CGFloat = 520
+        let contentInset: CGFloat = 36
+        let originX = anchor.originX(panelWidth: panelWidth, in: visible, contentInset: contentInset)
+        let midX = originX + panelWidth * 0.5
+        let topEdge = visible.maxY - CGFloat(session.preferences.composerTopOffset)
+        let side: CGFloat = 84
+        return CGRect(x: midX - side * 0.5, y: topEdge - side * 0.72, width: side, height: side)
+    }
+
+    private static func findDockItemRect(
+        in root: AXUIElement,
+        matchingNames names: [String],
+        matchingURL targetURL: URL
+    ) -> CGRect? {
+        var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        var visited = 0
+        let maxNodes = 400
+
+        while !queue.isEmpty && visited < maxNodes {
+            let (element, depth) = queue.removeFirst()
+            visited += 1
+
+            let role = copyStringAttribute(element, kAXRoleAttribute)
+            let subrole = copyStringAttribute(element, kAXSubroleAttribute)
+            if role == "AXDockItem" || subrole == "AXApplicationDockItem" {
+                let title = copyStringAttribute(element, kAXTitleAttribute)
+                let url = copyURLAttribute(element, kAXURLAttribute)?.standardizedFileURL
+                let nameMatch = title.map { candidate in
+                    names.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+                } ?? false
+                let urlMatch = (url != nil && url == targetURL)
+                if nameMatch || urlMatch {
+                    if let pos = copyPointAttribute(element, kAXPositionAttribute),
+                       let size = copySizeAttribute(element, kAXSizeAttribute),
+                       size.width > 8, size.height > 8 {
+                        return CGRect(origin: pos, size: size)
+                    }
+                }
+            }
+
+            guard depth < 4 else { continue }
+            var rawChildren: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &rawChildren) == .success,
+               let children = rawChildren as? [AXUIElement] {
+                for child in children {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func copyStringAttribute(_ element: AXUIElement, _ attr: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    private static func copyURLAttribute(_ element: AXUIElement, _ attr: String) -> URL? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success else { return nil }
+        if let url = value as? URL { return url }
+        if let str = value as? String { return URL(string: str) }
+        return nil
+    }
+
+    private static func copyPointAttribute(_ element: AXUIElement, _ attr: String) -> CGPoint? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success,
+              let ref = value,
+              CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        let axVal = unsafeBitCast(ref, to: AXValue.self)
+        guard AXValueGetType(axVal) == .cgPoint else { return nil }
+        var pt = CGPoint.zero
+        return AXValueGetValue(axVal, .cgPoint, &pt) ? pt : nil
+    }
+
+    private static func copySizeAttribute(_ element: AXUIElement, _ attr: String) -> CGSize? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success,
+              let ref = value,
+              CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        let axVal = unsafeBitCast(ref, to: AXValue.self)
+        guard AXValueGetType(axVal) == .cgSize else { return nil }
+        var size = CGSize.zero
+        return AXValueGetValue(axVal, .cgSize, &size) ? size : nil
+    }
+}
+
+/// Pure spring-eased arc trajectory for Dock-to-screen and screen-to-Dock Blossom flights.
+public struct DockFlightTrajectory: Sendable {
+    public struct Sample: Sendable {
+        public let center: CGPoint
+        public let blossomSize: CGFloat
+        public let velocity: CGVector
+        public let progress: Double
+        public let finished: Bool
+    }
+
+    public let startCenter: CGPoint
+    public let endCenter: CGPoint
+    public let startSize: CGFloat
+    public let endSize: CGFloat
+    public let duration: CFTimeInterval
+    public let arcLift: CGFloat
+
+    public init(from startRect: CGRect, to endRect: CGRect, duration: CFTimeInterval) {
+        self.startCenter = CGPoint(x: startRect.midX, y: startRect.midY)
+        self.endCenter = CGPoint(x: endRect.midX, y: endRect.midY)
+        self.startSize = max(44, min(startRect.width, startRect.height))
+        self.endSize = max(44, min(endRect.width, endRect.height))
+        self.duration = max(0.12, duration)
+
+        let dx = endCenter.x - startCenter.x
+        let dy = endCenter.y - startCenter.y
+        let dist = hypot(dx, dy)
+        // Subtle lateral curve scaled by chord length so flights look buoyant rather than linear.
+        let sign: CGFloat = dx >= 0 ? -1 : 1
+        self.arcLift = sign * min(46, dist * 0.065)
+    }
+
+    public func sample(elapsed: CFTimeInterval, previousCenter: CGPoint, dt: CGFloat) -> Sample {
+        let rawT = max(0.0, min(1.0, elapsed / duration))
+        // Spring-eased curve: brisk launch, smooth deceleration with tiny settle.
+        let eased = 1.0 - pow(1.0 - rawT, 3.1)
+        let arc = sin(.pi * rawT) * Double(arcLift)
+
+        let dx = endCenter.x - startCenter.x
+        let dy = endCenter.y - startCenter.y
+        let len = max(1, hypot(dx, dy))
+        let perpX = -dy / len
+        let perpY = dx / len
+
+        let center = CGPoint(
+            x: startCenter.x + dx * CGFloat(eased) + perpX * CGFloat(arc),
+            y: startCenter.y + dy * CGFloat(eased) + perpY * CGFloat(arc)
+        )
+        let blossomSize = startSize + (endSize - startSize) * CGFloat(eased)
+        let safeDt = max(0.001, dt)
+        let velocity = CGVector(
+            dx: (center.x - previousCenter.x) / safeDt,
+            dy: (center.y - previousCenter.y) / safeDt
+        )
+        return Sample(
+            center: center,
+            blossomSize: blossomSize,
+            velocity: velocity,
+            progress: rawT,
+            finished: rawT >= 1.0
+        )
+    }
+}
+
+/// Transparent borderless `NSPanel` hosting `DockMotionBlurMetalView` that flies the 6-petal
+/// Blossom along a spring-eased arc between the macOS Dock tile and `LauncherPanel` at 60–120fps,
+/// feeding instantaneous velocity into `DockMotionBlur.metal` for real directional shutter blur.
+@MainActor
+public final class DockFlightCarrierPanel {
+    public static let shared = DockFlightCarrierPanel()
+
+    private static let carrierSide: CGFloat = 176
+    private static let blossomTextureFillFraction: CGFloat = 0.56
+
+    private var panel: NSPanel?
+    private var metalView: DockMotionBlurMetalView?
+    private var trajectory: DockFlightTrajectory?
+    private var flightStartTime: CFTimeInterval = 0
+    private var lastFrameTime: CFTimeInterval = 0
+    private var lastCenter: CGPoint = .zero
+    private var completion: (@MainActor () -> Void)?
+    private var flightGeneration: Int = 0
+
+    public var isFlying: Bool { trajectory != nil }
+
+    private init() {}
+
+    public func flyTakeoff(
+        from dockRect: CGRect,
+        to launcherRect: CGRect,
+        onArrival: @escaping @MainActor () -> Void
+    ) {
+        startFlight(from: dockRect, to: launcherRect, duration: 0.34, onArrival: onArrival)
+    }
+
+    public func flyLanding(
+        from launcherRect: CGRect,
+        to dockRect: CGRect,
+        onArrival: @escaping @MainActor () -> Void
+    ) {
+        startFlight(from: launcherRect, to: dockRect, duration: 0.30, onArrival: onArrival)
+    }
+
+    public func cancelFlight() {
+        flightGeneration &+= 1
+        trajectory = nil
+        completion = nil
+        metalView?.isPaused = true
+        metalView?.uniforms = MotionBlurUniforms(velocity: .zero, shutter: 0, fadeEdges: 0)
+        panel?.orderOut(nil)
+    }
+
+    private func startFlight(
+        from startRect: CGRect,
+        to endRect: CGRect,
+        duration: CFTimeInterval,
+        onArrival: @escaping @MainActor () -> Void
+    ) {
+        cancelFlight()
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            onArrival()
+            return
+        }
+
+        ensurePanel()
+        guard let panel, let metalView else {
+            onArrival()
+            return
+        }
+
+        let traj = DockFlightTrajectory(from: startRect, to: endRect, duration: duration)
+        let now = CACurrentMediaTime()
+        trajectory = traj
+        flightStartTime = now
+        lastFrameTime = now
+        lastCenter = traj.startCenter
+        completion = onArrival
+        flightGeneration &+= 1
+        let gen = flightGeneration
+
+        positionCarrier(centeredAt: traj.startCenter, blossomSize: traj.startSize)
+        metalView.uniforms = MotionBlurUniforms(velocity: .zero, shutter: 0.88, fadeEdges: 1.0)
+        metalView.onBeforeDraw = { [weak self] in
+            self?.stepFlight(expectedGeneration: gen)
+        }
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        metalView.isPaused = false
+    }
+
+    private func stepFlight(expectedGeneration: Int) {
+        guard expectedGeneration == flightGeneration, let traj = trajectory, let metalView else { return }
+
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(0.05, max(0.001, now - lastFrameTime)))
+        lastFrameTime = now
+
+        let sample = traj.sample(elapsed: now - flightStartTime, previousCenter: lastCenter, dt: dt)
+        lastCenter = sample.center
+
+        positionCarrier(centeredAt: sample.center, blossomSize: sample.blossomSize)
+        // Taper shutter down in the final 15% so the Blossom lands razor-sharp.
+        let shutterFade = Float(max(0.0, min(1.0, (1.0 - sample.progress) / 0.22)))
+        metalView.uniforms = MotionBlurUniforms.from(
+            screenVelocity: sample.velocity,
+            carrierSize: CGSize(width: Self.carrierSide, height: Self.carrierSide),
+            shutter: 0.90 * shutterFade,
+            fadeEdges: 1.0
+        )
+
+        if sample.finished {
+            let arrival = completion
+            cancelFlight()
+            arrival?()
+        }
+    }
+
+    private func positionCarrier(centeredAt center: CGPoint, blossomSize: CGFloat) {
+        guard let panel, let metalView else { return }
+        let origin = CGPoint(x: center.x - Self.carrierSide * 0.5, y: center.y - Self.carrierSide * 0.5)
+        panel.setFrameOrigin(origin)
+        let visualDiameterInFullQuad = Self.carrierSide * Self.blossomTextureFillFraction
+        metalView.blossomScale = max(0.35, min(1.15, blossomSize / max(1, visualDiameterInFullQuad)))
+    }
+
+    private func ensurePanel() {
+        guard panel == nil else { return }
+        let rect = NSRect(x: 0, y: 0, width: Self.carrierSide, height: Self.carrierSide)
+        let win = NSPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.ignoresMouseEvents = true
+        win.level = .statusBar
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        win.isReleasedWhenClosed = false
+
+        let view = DockMotionBlurMetalView(frame: NSRect(origin: .zero, size: rect.size))
+        view.autoresizingMask = [.width, .height]
+        win.contentView = view
+
+        self.panel = win
+        self.metalView = view
+    }
+}
+
+// MARK: - SubmittedInk.metal Wiring & GPU Dissolve Sweep (`SubmitMotion`)
+
+/// Uniform buffer matching `SubmittedInkUniforms` in `SubmittedInk.metal`.
+public struct SubmittedInkUniforms: Sendable, Equatable {
+    public var time: Float
+    public var _pad0: Float = 0
+    public var center: SIMD2<Float>
+    public var rightExtent: Float
+    public var sourceHeight: Float
+    public var headerHeight: Float
+    public var widthScale: Float
+    public var layout: SIMD3<Float>
+
+    public init(
+        time: Float = 0,
+        center: SIMD2<Float> = SIMD2<Float>(0.5, 0.24),
+        rightExtent: Float = 0.75,
+        sourceHeight: Float = 42,
+        headerHeight: Float = 32,
+        widthScale: Float = 0.62,
+        layout: SIMD3<Float> = SIMD3<Float>(340, 42, 21)
+    ) {
+        self.time = time
+        self.center = center
+        self.rightExtent = rightExtent
+        self.sourceHeight = sourceHeight
+        self.headerHeight = headerHeight
+        self.widthScale = widthScale
+        self.layout = layout
+    }
+}
+
+/// Loads and compiles `SubmittedInk.metal` from `Bundle.module`.
+public enum SubmittedInkShaderLoader {
+    public enum LoaderError: Error, LocalizedError {
+        case resourceNotFound
+        case missingFunctions
+
+        public var errorDescription: String? {
+            switch self {
+            case .resourceNotFound: return "SubmittedInk.metal was not found in Bundle.module."
+            case .missingFunctions: return "submittedInkVertex or submittedInkFragment missing from compiled library."
+            }
+        }
+    }
+
+    public static func shaderURL() -> URL? {
+        Bundle.module.url(forResource: "SubmittedInk", withExtension: "metal", subdirectory: "Resources/Shaders")
+            ?? Bundle.module.url(forResource: "SubmittedInk", withExtension: "metal", subdirectory: "Shaders")
+            ?? Bundle.module.url(forResource: "SubmittedInk", withExtension: "metal")
+    }
+
+    public static func loadSource() throws -> String {
+        guard let url = shaderURL() else {
+            throw LoaderError.resourceNotFound
+        }
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    public static func makeLibrary(device: MTLDevice) throws -> MTLLibrary {
+        let source = try loadSource()
+        return try device.makeLibrary(source: source, options: nil)
+    }
+
+    public static func makeRenderPipeline(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws -> MTLRenderPipelineState {
+        let library = try makeLibrary(device: device)
+        guard
+            let vertexFn = library.makeFunction(name: "submittedInkVertex"),
+            let fragmentFn = library.makeFunction(name: "submittedInkFragment")
+        else {
+            throw LoaderError.missingFunctions
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFn
+        descriptor.fragmentFunction = fragmentFn
+        descriptor.colorAttachments[0].pixelFormat = pixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+}
+
+/// Real-time `MTKView` driving `SubmittedInk.metal` (`submittedInkVertex` + `submittedInkFragment`)
+/// over a rasterized snapshot of the submitted prompt string when the user presses Return.
+@MainActor
+public final class SubmittedInkMetalView: MTKView, MTKViewDelegate {
+    public var uniforms = SubmittedInkUniforms()
+
+    public var isPipelineReady: Bool {
+        pipelineState != nil
+    }
+
+    private var commandQueue: MTLCommandQueue?
+    private var pipelineState: MTLRenderPipelineState?
+    private var sourceTexture: MTLTexture?
+    private var animationStartTime: CFTimeInterval = 0
+    private var animationDuration: CFTimeInterval = 0.42
+    private var isPlaying = false
+
+    public override init(frame frameRect: NSRect, device: MTLDevice?) {
+        let mtlDevice = device ?? MTLCreateSystemDefaultDevice()
+        super.init(frame: frameRect, device: mtlDevice)
+        configureMetal()
+    }
+
+    public required init(coder: NSCoder) {
+        super.init(coder: coder)
+        self.device = MTLCreateSystemDefaultDevice()
+        configureMetal()
+    }
+
+    private func configureMetal() {
+        colorPixelFormat = .bgra8Unorm
+        clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        framebufferOnly = true
+        preferredFramesPerSecond = 120
+        enableSetNeedsDisplay = false
+        isPaused = true
+        isHidden = true
+        delegate = self
+
+        guard let device else { return }
+        commandQueue = device.makeCommandQueue()
+        pipelineState = try? SubmittedInkShaderLoader.makeRenderPipeline(device: device, pixelFormat: colorPixelFormat)
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    public func playDissolve(text: String, duration: CFTimeInterval = 0.42) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            !trimmed.isEmpty,
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            let device,
+            pipelineState != nil,
+            bounds.width > 8,
+            bounds.height > 8
+        else {
+            stopDissolve()
+            return
+        }
+
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        guard let (tex, rightExtent) = makePromptTexture(device: device, text: trimmed, size: bounds.size, scale: scale) else {
+            stopDissolve()
+            return
+        }
+
+        sourceTexture = tex
+        animationDuration = max(0.18, duration)
+        animationStartTime = CACurrentMediaTime()
+        uniforms = SubmittedInkUniforms(
+            time: 0,
+            center: SIMD2<Float>(0.5, 0.24),
+            rightExtent: rightExtent,
+            sourceHeight: Float(bounds.height),
+            headerHeight: 32.0,
+            widthScale: 0.62,
+            layout: SIMD3<Float>(Float(bounds.width), Float(bounds.height), Float(bounds.height * 0.5))
+        )
+        isPlaying = true
+        isHidden = false
+        isPaused = false
+    }
+
+    public func stopDissolve() {
+        isPlaying = false
+        isPaused = true
+        isHidden = true
+        sourceTexture = nil
+    }
+
+    private func makePromptTexture(
+        device: MTLDevice,
+        text: String,
+        size: CGSize,
+        scale: CGFloat
+    ) -> (MTLTexture, Float)? {
+        let pxW = max(16, Int(ceil(size.width * scale)))
+        let pxH = max(16, Int(ceil(size.height * scale)))
+        guard
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+            let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: pxW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ),
+            let data = ctx.data
+        else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.scaleBy(x: scale, y: scale)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .regular),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attrStr.size()
+        let drawRect = CGRect(
+            x: 20,
+            y: max(4, (size.height - min(size.height - 8, textSize.height)) * 0.5),
+            width: max(40, size.width - 68),
+            height: min(size.height - 8, max(20, textSize.height))
+        )
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        attrStr.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        NSGraphicsContext.restoreGraphicsState()
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: pxW,
+            height: pxH,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, pxW, pxH),
+            mipmapLevel: 0,
+            withBytes: data,
+            bytesPerRow: pxW * 4
+        )
+
+        let rightExtent = Float(min(1.0, max(0.18, (20.0 + min(drawRect.width, textSize.width)) / max(1.0, size.width))))
+        return (texture, rightExtent)
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        guard isPlaying else { return }
+        let elapsed = CACurrentMediaTime() - animationStartTime
+        let progress = Float(max(0.0, min(1.0, elapsed / animationDuration)))
+        uniforms.time = progress
+
+        guard
+            let pipelineState,
+            let sourceTexture,
+            let commandQueue,
+            let drawable = currentDrawable,
+            let passDescriptor = currentRenderPassDescriptor,
+            let cmdBuf = commandQueue.makeCommandBuffer(),
+            let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDescriptor)
+        else {
+            stopDissolve()
+            return
+        }
+
+        var u = uniforms
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setFragmentBytes(&u, length: MemoryLayout<SubmittedInkUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(sourceTexture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+
+        if progress >= 1.0 {
+            stopDissolve()
+        }
+    }
+}
+
+/// SwiftUI bridge hosting `SubmittedInkMetalView` over the composer capsule.
+struct SubmittedInkOverlayView: NSViewRepresentable {
+    var text: String
+    var trigger: Int
+
+    final class Coordinator {
+        var lastTrigger: Int = 0
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> SubmittedInkMetalView {
+        SubmittedInkMetalView()
+    }
+
+    func updateNSView(_ nsView: SubmittedInkMetalView, context: Context) {
+        if trigger != context.coordinator.lastTrigger {
+            context.coordinator.lastTrigger = trigger
+            nsView.playDissolve(text: text)
+        }
+    }
+}
+
+// MARK: - Dock Swipe-Up Gesture (`ComposerDockSwipe`)
+
+/// Lightweight trackpad swipe-up monitor near the macOS Dock edge when Skydive is docked and
+/// the Composer is hidden. Uses `.scrollWheel` events only (requires zero extra privacy permissions)
+/// and automatically tears down monitors on `stop()` / `deinit`.
+@MainActor
+public final class ComposerDockSwipeMonitor {
+    private let isComposerVisible: () -> Bool
+    private let onSwipeUpLaunch: () -> Void
+
+    nonisolated(unsafe) private var globalMonitor: Any?
+    nonisolated(unsafe) private var localMonitor: Any?
+
+    private var accumulatedInwardDelta: CGFloat = 0
+    private var lastEventTime: CFTimeInterval = 0
+    private var lastTriggerTime: CFTimeInterval = 0
+
+    private let triggerThreshold: CGFloat = 42
+    private let gestureTimeout: CFTimeInterval = 0.45
+    private let cooldownSeconds: CFTimeInterval = 0.80
+
+    public init(
+        isComposerVisible: @escaping () -> Bool,
+        onSwipeUpLaunch: @escaping () -> Void
+    ) {
+        self.isComposerVisible = isComposerVisible
+        self.onSwipeUpLaunch = onSwipeUpLaunch
+    }
+
+    deinit {
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+        }
+    }
+
+    public func start() {
+        guard globalMonitor == nil, localMonitor == nil else { return }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            Task { @MainActor in
+                self?.handleScrollWheel(event)
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            Task { @MainActor in
+                self?.handleScrollWheel(event)
+            }
+            return event
+        }
+    }
+
+    public func stop() {
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            self.globalMonitor = nil
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        accumulatedInwardDelta = 0
+    }
+
+    private func handleScrollWheel(_ event: NSEvent) {
+        guard NSApp?.activationPolicy() == .regular else { return }
+        guard !isComposerVisible() else {
+            accumulatedInwardDelta = 0
+            return
+        }
+        guard event.hasPreciseScrollingDeltas, event.momentumPhase == [] else { return }
+
+        let now = CACurrentMediaTime()
+        if now - lastTriggerTime < cooldownSeconds {
+            return
+        }
+
+        if event.phase == .ended || event.phase == .cancelled {
+            accumulatedInwardDelta = 0
+            return
+        }
+
+        if event.phase == .began || now - lastEventTime > gestureTimeout {
+            accumulatedInwardDelta = 0
+        }
+        lastEventTime = now
+
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else {
+            return
+        }
+
+        let anchor = ComposerDockAnchor.resolve(on: screen)
+        guard isPointerInDockLaunchZone(mouse, anchor: anchor, screen: screen) else {
+            return
+        }
+
+        let inwardDelta = inwardSwipeDelta(for: event, edge: anchor.edge)
+        guard inwardDelta > 0 else {
+            if inwardDelta < -8 {
+                accumulatedInwardDelta = 0
+            }
+            return
+        }
+
+        accumulatedInwardDelta += inwardDelta
+        if accumulatedInwardDelta >= triggerThreshold {
+            accumulatedInwardDelta = 0
+            lastTriggerTime = now
+            onSwipeUpLaunch()
+        }
+    }
+
+    private func isPointerInDockLaunchZone(_ point: CGPoint, anchor: DockAnchorResolution, screen: NSScreen) -> Bool {
+        if anchor.isLiveAXTile {
+            let expanded = anchor.tileRect.insetBy(dx: -28, dy: -32)
+            return expanded.contains(point)
+        }
+        let frame = screen.frame
+        let edgeBand: CGFloat = 96
+        switch anchor.edge {
+        case .bottom:
+            return point.y <= frame.minY + edgeBand
+        case .left:
+            return point.x <= frame.minX + edgeBand
+        case .right:
+            return point.x >= frame.maxX - edgeBand
+        }
+    }
+
+    private func inwardSwipeDelta(for event: NSEvent, edge: DockEdge) -> CGFloat {
+        switch edge {
+        case .bottom:
+            // Convert scrollingDeltaY into physical upward finger travel regardless of Natural Scrolling.
+            return event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
+        case .left:
+            return event.isDirectionInvertedFromDevice ? -event.scrollingDeltaX : event.scrollingDeltaX
+        case .right:
+            return event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
+        }
+    }
+}
+

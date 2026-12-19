@@ -86,17 +86,53 @@ public actor RealtimeVoiceTransceiver {
         return req
     }
 
+    public static func reasoningGuidance(for effort: ReasoningEffort) -> String? {
+        switch effort {
+        case .none:
+            return "Reasoning depth: Instant — respond immediately with minimal deliberation and direct actions."
+        case .low:
+            return "Reasoning depth: Low — keep analysis brief and act quickly."
+        case .medium:
+            return nil
+        case .high:
+            return "Reasoning depth: High — think through screen state and edge cases carefully before acting."
+        case .extraHigh:
+            return "Reasoning depth: Extra High — verify visual details, UI hierarchy, and potential side effects thoroughly before each step."
+        case .max:
+            return "Reasoning depth: Max — perform deep multi-step verification and double-check coordinates and state transitions before acting."
+        case .pro:
+            return "Reasoning depth: Pro — apply exhaustive, deliberate verification across screen context, accessibility state, and recovery paths before acting."
+        }
+    }
+
+    public static func instructionsWithReasoningEffort(
+        systemPrompt: String,
+        reasoningEffort: ReasoningEffort
+    ) -> String {
+        guard let guidance = reasoningGuidance(for: reasoningEffort) else {
+            return systemPrompt
+        }
+        return systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? guidance
+            : "\(systemPrompt)\n\n\(guidance)"
+    }
+
     public static func buildOpenAISessionUpdatePayload(
         systemPrompt: String,
         voiceName: String,
+        reasoningEffort: ReasoningEffort = .medium,
         tools: [[String: Any]] = SkydiveToolSchemas.openAITools(forRealtime: true)
     ) -> [String: Any] {
-        [
+        let effectiveInstructions = instructionsWithReasoningEffort(
+            systemPrompt: systemPrompt,
+            reasoningEffort: reasoningEffort
+        )
+        return [
             "type": "session.update",
             "session": [
                 "type": "realtime",
                 "output_modalities": ["audio"],
-                "instructions": systemPrompt,
+                "instructions": effectiveInstructions,
                 "audio": [
                     "input": [
                         "format": [
@@ -123,6 +159,38 @@ public actor RealtimeVoiceTransceiver {
                 ],
                 "tools": tools,
                 "tool_choice": "auto"
+            ]
+        ]
+    }
+
+    public static func buildGeminiLiveSetupPayload(
+        model: String,
+        voiceName: String,
+        systemPrompt: String,
+        reasoningEffort: ReasoningEffort = .medium,
+        functionDeclarations: [[String: Any]] = SkydiveToolSchemas.geminiFunctionDeclarations()
+    ) -> [String: Any] {
+        let effectiveInstructions = instructionsWithReasoningEffort(
+            systemPrompt: systemPrompt,
+            reasoningEffort: reasoningEffort
+        )
+        return [
+            "setup": [
+                "model": model,
+                "generationConfig": [
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": [
+                        "voiceConfig": [
+                            "prebuiltVoiceConfig": ["voiceName": voiceName]
+                        ]
+                    ]
+                ],
+                "systemInstruction": [
+                    "parts": [["text": effectiveInstructions]]
+                ],
+                "tools": [
+                    ["functionDeclarations": functionDeclarations]
+                ]
             ]
         ]
     }
@@ -244,30 +312,18 @@ public actor RealtimeVoiceTransceiver {
         case .openAIRealtime:
             let bootstrap = Self.buildOpenAISessionUpdatePayload(
                 systemPrompt: systemPrompt,
-                voiceName: profile.voiceName
+                voiceName: profile.voiceName,
+                reasoningEffort: profile.reasoningEffort
             )
             try await sendJSON(bootstrap)
 
         case .geminiLive:
-            let setup: [String: Any] = [
-                "setup": [
-                    "model": profile.model,
-                    "generationConfig": [
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": [
-                            "voiceConfig": [
-                                "prebuiltVoiceConfig": ["voiceName": profile.voiceName]
-                            ]
-                        ]
-                    ],
-                    "systemInstruction": [
-                        "parts": [["text": systemPrompt]]
-                    ],
-                    "tools": [
-                        ["functionDeclarations": SkydiveToolSchemas.geminiFunctionDeclarations()]
-                    ]
-                ]
-            ]
+            let setup = Self.buildGeminiLiveSetupPayload(
+                model: profile.model,
+                voiceName: profile.voiceName,
+                systemPrompt: systemPrompt,
+                reasoningEffort: profile.reasoningEffort
+            )
             try await sendJSON(setup)
 
         default:

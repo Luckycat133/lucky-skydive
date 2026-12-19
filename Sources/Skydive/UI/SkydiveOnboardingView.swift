@@ -438,8 +438,7 @@ struct SkydiveOnboardingView: View {
                         )
                         .font(.system(size: 12, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .skydiveSecondaryGlassButton()
                 }
             }
             .padding(14)
@@ -516,8 +515,7 @@ struct SkydiveOnboardingView: View {
                 Button("Back") {
                     step = Step(rawValue: step.rawValue - 1) ?? .welcome
                 }
-                .buttonStyle(.bordered)
-                .tint(.white)
+                .skydiveSecondaryGlassButton()
             } else {
                 Spacer().frame(width: 60)
             }
@@ -533,8 +531,7 @@ struct SkydiveOnboardingView: View {
                     Button("Skip Practice") {
                         step = .ready
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .skydiveSecondaryGlassButton()
                 }
 
                 if step == .ready {
@@ -717,8 +714,7 @@ private struct OnboardingMicrophoneStep: View {
                 Button(micStatus == .notDetermined ? "Allow Microphone" : "Open System Settings") {
                     session.permissions.request(.microphone)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(cobalt)
+                .skydiveProminentGlassButton(tint: cobalt)
             }
         }
     }
@@ -769,8 +765,7 @@ private struct OnboardingMicrophoneStep: View {
                 Button(probe.isRunning ? "Stop Test" : "Test Microphone") {
                     if probe.isRunning { probe.stop() } else { probe.start() }
                 }
-                .buttonStyle(.bordered)
-                .tint(.white)
+                .skydiveSecondaryGlassButton()
                 .disabled(!isGranted)
             }
         }
@@ -884,14 +879,8 @@ private struct OnboardingPrimaryButton: View {
     let action: () -> Void
 
     var body: some View {
-        if #available(macOS 26.0, *) {
-            Button(title, action: action)
-                .buttonStyle(.glassProminent)
-                .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
-        } else {
-            Button(title, action: action)
-                .buttonStyle(.borderedProminent)
-        }
+        Button(title, action: action)
+            .skydiveProminentGlassButton()
     }
 }
 
@@ -947,14 +936,28 @@ struct PracticeLabWindowView: View {
 private extension View {
     @ViewBuilder
     func onboardingGlassCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         if #available(macOS 26.0, *) {
             self
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(Color.white.opacity(0.07), in: shape)
+                .glassEffect(.clear.tint(Color.white.opacity(0.06)), in: shape)
+                .clipShape(shape)
+                .overlay(
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.30), Color.white.opacity(0.14)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                )
         } else {
             self
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(.ultraThinMaterial, in: shape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    shape
                         .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 )
         }

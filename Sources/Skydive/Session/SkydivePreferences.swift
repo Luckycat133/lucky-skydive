@@ -86,8 +86,8 @@ public final class SkydivePreferences {
         didSet { defaults.set(showsDeveloperSettings, forKey: "skydive.showsDeveloperSettings") }
     }
 
-    /// Dock presence (`.regular` activation policy) showing the live 7-petal Blossom icon.
-    /// Defaults to `true` so the 7-petal Dock icon appears out of the box.
+    /// Dock presence (`.regular` activation policy) showing the live 6-petal Blossom icon.
+    /// Defaults to `true` so the 6-petal Dock icon appears out of the box.
     public var showInDock: Bool {
         didSet { defaults.set(showInDock, forKey: "skydive.showInDock") }
     }

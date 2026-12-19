@@ -77,13 +77,29 @@ public struct PermissionSnapshot: Equatable, Sendable {
         case .microphone: return microphone
         }
     }
+
+    public var nextMissingCorePermission: SkydivePermissionKind? {
+        if !screenRecording { return .screenRecording }
+        if !accessibility { return .accessibility }
+        return nil
+    }
 }
 
 @MainActor
 @Observable
 public final class PermissionManager {
     public private(set) var snapshot: PermissionSnapshot = PermissionSnapshot()
+    public internal(set) var activeGuidePermission: SkydivePermissionKind?
+    @ObservationIgnored public let guideCoordinator = SystemSettingsAccessCoordinator()
     private var pollTask: Task<Void, Never>?
+
+    public var isGuideActive: Bool {
+        activeGuidePermission != nil
+    }
+
+    public var nextMissingCorePermission: SkydivePermissionKind? {
+        snapshot.nextMissingCorePermission
+    }
 
     public init() {
         refresh()
@@ -114,12 +130,12 @@ public final class PermissionManager {
     public func request(_ kind: SkydivePermissionKind) {
         switch kind {
         case .screenRecording:
-            _ = CGRequestScreenCaptureAccess()
-            openSystemSettings(for: .screenRecording)
+            // Lead cleanly with System Settings + Companion Guide instead of popping a colliding
+            // CGRequestScreenCaptureAccess() modal on top of System Settings.
+            openGuidedApproval(for: .screenRecording)
         case .accessibility:
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-            openSystemSettings(for: .accessibility)
+            // Lead cleanly with System Settings + Companion Guide without a colliding system modal.
+            openGuidedApproval(for: .accessibility)
         case .microphone:
             let status = AVCaptureDevice.authorizationStatus(for: .audio)
             if status == .notDetermined {
@@ -135,8 +151,45 @@ public final class PermissionManager {
         refresh()
     }
 
+    public func openGuidedApproval(for kind: SkydivePermissionKind) {
+        switch kind {
+        case .screenRecording, .accessibility:
+            openSystemSettings(for: kind)
+            guideCoordinator.beginGuide(for: kind, manager: self)
+        case .microphone:
+            openSystemSettings(for: .microphone)
+        }
+    }
+
+    public func dismissGuide(reactivateSkydive: Bool = false) {
+        guideCoordinator.dismissGuide(reactivateSkydive: reactivateSkydive)
+    }
+
+    internal func prepareSystemPromptIfNeeded(for kind: SkydivePermissionKind) {
+        switch kind {
+        case .accessibility where !snapshot.accessibility:
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        case .accessibility, .screenRecording, .microphone:
+            break
+        }
+    }
+
     public func openSystemSettings(for kind: SkydivePermissionKind) {
         guard let url = kind.settingsURL else { return }
-        NSWorkspace.shared.open(url)
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open(url, configuration: config) { _, _ in
+            Task { @MainActor in
+                if let settingsApp = SystemSettingsApp.runningApplication() {
+                    NSApplication.shared.yieldActivation(to: settingsApp)
+                    settingsApp.activate()
+                }
+            }
+        }
+        if let settingsApp = SystemSettingsApp.runningApplication() {
+            NSApplication.shared.yieldActivation(to: settingsApp)
+            settingsApp.activate()
+        }
     }
 }

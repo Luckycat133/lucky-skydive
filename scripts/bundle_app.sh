@@ -42,7 +42,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" \
 cp "$BIN_DIR/Skydive" "$APP_BUNDLE/Contents/MacOS/Skydive"
 cp "$BIN_DIR/SkydiveHelper" "$HELPER_BUNDLE/Contents/MacOS/SkydiveHelper"
 
-echo "==> Rendering procedural 7-petal Blossom app icon..."
+echo "==> Rendering procedural 6-petal cloud Blossom app icon..."
 ICON_WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$ICON_WORK_DIR"' EXIT
 swift "$ROOT_DIR/scripts/generate_app_icon.swift" "$ICON_WORK_DIR/SkydiveAppIcon.icns"

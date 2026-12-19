@@ -19,9 +19,44 @@ public struct PermissionGuidePanel: View {
                 PermissionRowCard(
                     kind: kind,
                     isGranted: manager.snapshot.isGranted(kind),
+                    isInProgress: manager.activeGuidePermission == kind,
                     onRequest: { manager.request(kind) },
+                    onFocusGuide: { manager.openGuidedApproval(for: kind) },
                     onOpenSettings: { manager.openSystemSettings(for: kind) }
                 )
+            }
+
+            if let nextCore = manager.nextMissingCorePermission {
+                HStack(spacing: 10) {
+                    Button {
+                        if let active = manager.activeGuidePermission {
+                            manager.openGuidedApproval(for: active)
+                        } else {
+                            manager.openGuidedApproval(for: nextCore)
+                        }
+                    } label: {
+                        Label(
+                            manager.isGuideActive
+                                ? "Focus Guided Setup in System Settings"
+                                : "Launch Guided Setup beside System Settings",
+                            systemImage: "sidebar.right"
+                        )
+                        .font(.system(size: 12, weight: .semibold))
+                    }
+                    .skydiveSecondaryGlassButton()
+                    .controlSize(.small)
+
+                    Spacer(minLength: 0)
+
+                    if manager.isGuideActive {
+                        Button("Hide Guide") {
+                            manager.dismissGuide(reactivateSkydive: false)
+                        }
+                        .skydiveSecondaryGlassButton()
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.top, 2)
             }
         }
         .onAppear {
@@ -37,7 +72,9 @@ public struct PermissionGuidePanel: View {
 private struct PermissionRowCard: View {
     let kind: SkydivePermissionKind
     let isGranted: Bool
+    let isInProgress: Bool
     let onRequest: () -> Void
+    let onFocusGuide: () -> Void
     let onOpenSettings: () -> Void
 
     private let cobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
@@ -71,17 +108,35 @@ private struct PermissionRowCard: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(Color.green.opacity(0.16), in: Capsule())
+            } else if isInProgress {
+                Button(action: onFocusGuide) {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Waiting in Settings…")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(red: 0.48, green: 0.78, blue: 1.0))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(cobalt.opacity(0.18), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(cobalt.opacity(0.45), lineWidth: 0.9)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Re-focus System Settings & Guide")
             } else {
                 HStack(spacing: 6) {
                     Button("Allow", action: onRequest)
-                        .buttonStyle(.borderedProminent)
-                        .tint(cobalt)
+                        .skydiveProminentGlassButton(tint: cobalt)
                         .controlSize(.small)
 
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape")
                     }
-                    .buttonStyle(.bordered)
+                    .skydiveSecondaryGlassButton()
                     .controlSize(.small)
                     .help("Open System Settings")
                 }
@@ -93,18 +148,52 @@ private struct PermissionRowCard: View {
     }
 }
 
+public extension View {
+    @ViewBuilder
+    func skydiveSecondaryGlassButton() -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .buttonStyle(.glass)
+        } else {
+            self
+                .buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    func skydiveProminentGlassButton(
+        tint: Color = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
+    ) -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .buttonStyle(.glassProminent)
+                .tint(tint)
+        } else {
+            self
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+        }
+    }
+}
+
 private extension View {
     @ViewBuilder
     func permissionCardSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         if #available(macOS 26.0, *) {
             self
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .glassEffect(.regular, in: shape)
+                .clipShape(shape)
+                .overlay(
+                    shape
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.85)
+                )
         } else {
             self
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(.regularMaterial, in: shape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9)
+                    shape
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9)
                 )
         }
     }

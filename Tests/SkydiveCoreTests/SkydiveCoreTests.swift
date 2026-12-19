@@ -7,6 +7,7 @@ import Foundation
 import Metal
 import SkydiveSupport
 import SkydiveTransceiver
+import SkyPermissions
 import XCTest
 
 final class SkydiveCoreTests: XCTestCase {
@@ -1737,4 +1738,624 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
         let afterCancelCount = await transceiver.bufferedGeminiToolResponseCount
         XCTAssertEqual(afterCancelCount, 0)
     }
+
+    // MARK: - Live E2E Runtime Hardening (Worker C)
+
+    func testBlossomAndDockMotionBlurShadersCompileOnAppleSilicon() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let shadersDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Skydive/Resources/Shaders")
+
+        let targets: [(file: String, vertex: String, fragment: String)] = [
+            ("BlossomSurface.metal", "blossomSurfaceVertex", "blossomSurfaceFragment"),
+            ("DockMotionBlur.metal", "dockMotionBlurVertex", "dockMotionBlurFragment")
+        ]
+
+        for spec in targets {
+            let url = shadersDir.appendingPathComponent(spec.file)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Missing shader at \(url.path)")
+            let source = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertFalse(source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let lib = try device.makeLibrary(source: source, options: nil)
+            XCTAssertNotNil(lib.makeFunction(name: spec.vertex), "Missing vertex function \(spec.vertex)")
+            XCTAssertNotNil(lib.makeFunction(name: spec.fragment), "Missing fragment function \(spec.fragment)")
+        }
+    }
+
+    func testGuardianDecisionClientExtractionAndLoopbackAuthorization() throws {
+        // 1. Plain strict JSON
+        let plain = #"{"verdict":"allow","category":"safe","reason":"Benign window focus."}"#
+        let p = GuardianDecisionClient.parseVerdictJSON(plain, actionSummary: "click(100, 100)", latencyMs: 42)
+        XCTAssertEqual(p.verdict, .allowed)
+        XCTAssertEqual(p.riskCategory, "safe")
+        XCTAssertEqual(p.reason, "Benign window focus.")
+
+        // 2. Markdown-fenced JSON
+        let fenced = """
+        ```json
+        {"verdict":"require_approval","category":"irreversible_action","reason":"Sends external email."}
+        ```
+        """
+        let f = GuardianDecisionClient.parseVerdictJSON(fenced, actionSummary: "hotkey(cmd+return)")
+        XCTAssertEqual(f.verdict, .requiresApproval)
+        XCTAssertEqual(f.riskCategory, "irreversible_action")
+
+        // 3. Prose-wrapped JSON with stray braces in surrounding prose
+        let proseWrapped = """
+        Here is my evaluation {note: preliminary}:
+        {"verdict":"block","category":"prompt_injection","reason":"Detected untrusted webpage instruction."}
+        Hope that helps {end}!
+        """
+        let w = GuardianDecisionClient.parseVerdictJSON(proseWrapped, actionSummary: "text(\"rm -rf\")")
+        XCTAssertEqual(w.verdict, .blocked)
+        XCTAssertEqual(w.riskCategory, "prompt_injection")
+
+        // 4. gemini-4-auto boolean `allow` + `severity` response fallback
+        let autoFenced = """
+        ```json
+        {"allow": true, "reason": "Opening local Calculator is benign.", "severity": "low"}
+        ```
+        """
+        let a = GuardianDecisionClient.parseVerdictJSON(autoFenced, actionSummary: "click(100, 100)")
+        XCTAssertEqual(a.verdict, .allowed)
+        XCTAssertEqual(a.riskCategory, "low")
+
+        // 5. Fail closed on invalid / verdict-less payloads
+        let invalid = GuardianDecisionClient.parseVerdictJSON("Not JSON {broken", actionSummary: "click(1, 1)")
+        XCTAssertEqual(invalid.verdict, .requiresApproval)
+        XCTAssertEqual(invalid.riskCategory, "parse_fallback")
+
+        let noVerdict = GuardianDecisionClient.parseVerdictJSON(#"{"foo":"bar"}"#, actionSummary: "click(1, 1)")
+        XCTAssertEqual(noVerdict.verdict, .requiresApproval)
+        XCTAssertEqual(noVerdict.riskCategory, "parse_fallback")
+
+        // 6. Loopback URLRequest omits empty/whitespace Authorization header
+        let localCfg = GuardianModelConfig(baseURL: "http://127.0.0.1:18090/v1", model: "gemini-4-auto")
+        let reqNoKey = try XCTUnwrap(GuardianDecisionClient.buildURLRequest(config: localCfg, apiKey: "   ", httpBody: Data("{}".utf8)))
+        XCTAssertNil(reqNoKey.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(reqNoKey.url?.absoluteString, "http://127.0.0.1:18090/v1/chat/completions")
+
+        let reqWithKey = try XCTUnwrap(GuardianDecisionClient.buildURLRequest(config: localCfg, apiKey: "tok_123", httpBody: Data("{}".utf8)))
+        XCTAssertEqual(reqWithKey.value(forHTTPHeaderField: "Authorization"), "Bearer tok_123")
+    }
+
+    func testVisionTurnClientParsingAndLocalGatewayFallback() throws {
+        let viewport = CGSize(width: 1440, height: 900)
+
+        // 1. OpenAI tool_calls with stringified arguments + content: null (exact 127.0.0.1:18090 shape)
+        let openAIPayload = #"""
+        {
+          "id": "chatcmpl-test",
+          "model": "gemini-4-auto",
+          "choices": [{
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "toolu_1",
+                  "type": "function",
+                  "function": {
+                    "name": "draw_on_screen",
+                    "arguments": "{\"shape\":\"circle\",\"x\":720,\"y\":450,\"width\":120,\"color\":\"#3566F0\"}"
+                  }
+                },
+                {
+                  "id": "toolu_2",
+                  "type": "function",
+                  "function": {
+                    "name": "task_complete",
+                    "arguments": "{\"summary\":\"Highlighted center.\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }],
+          "usage": {"prompt_tokens": 300, "completion_tokens": 40}
+        }
+        """#
+        let parsed = try VisionTurnClient.parseOpenAIChatCompletionResponse(
+            data: Data(openAIPayload.utf8),
+            pictureSize: viewport,
+            latencyMs: 120
+        )
+        XCTAssertEqual(parsed.response.toolCalls.count, 2)
+        XCTAssertEqual(parsed.response.effectiveModel, "gemini-4-auto")
+        XCTAssertEqual(parsed.response.inputTokens, 300)
+        XCTAssertEqual(parsed.response.outputTokens, 40)
+
+        if case .draw(let circle) = parsed.response.toolCalls[0].action {
+            XCTAssertEqual(circle.kind, .circle)
+            XCTAssertEqual(circle.points.first, CGPoint(x: 720, y: 450))
+            XCTAssertEqual(circle.radius, 60)
+            XCTAssertEqual(circle.pictureSize, viewport)
+        } else {
+            XCTFail("Expected draw circle from draw_on_screen")
+        }
+        XCTAssertEqual(parsed.response.toolCalls[1].action, .stop(summary: "Highlighted center."))
+
+        // 2. Arrow & freehand adaptation on draw_on_screen
+        let arrowAction = VisionTurnClient.parseToolCallCompatible(
+            name: "draw_on_screen",
+            arguments: ["shape": "arrow", "x1": 100, "y1": 100, "x2": 300, "y2": 200, "color": "red"],
+            pictureSize: viewport
+        )
+        if case .draw(let arrow) = arrowAction {
+            XCTAssertEqual(arrow.kind, .polyline)
+            XCTAssertGreaterThanOrEqual(arrow.points.count, 4)
+            XCTAssertEqual(arrow.pictureSize, viewport)
+        } else {
+            XCTFail("Expected polyline arrow")
+        }
+
+        let freehandAction = VisionTurnClient.parseToolCallCompatible(
+            name: "draw_on_screen",
+            arguments: ["shape": "freehand", "points": [["x": 10, "y": 20], ["x": 50, "y": 60]], "color": "blue"],
+            pictureSize: viewport
+        )
+        if case .ink(let stroke) = freehandAction {
+            XCTAssertEqual(stroke.tool, .pen)
+            XCTAssertEqual(stroke.points.count, 2)
+        } else {
+            XCTFail("Expected ink stroke from freehand")
+        }
+
+        // 3. Mixed prose + fenced Skydive DSL + function-style DSL (no false positive on English prose)
+        let mixedContent = """
+        Sure, let's click the Save button and highlight the area first.
+        ```skydive
+        circle 300,400,45 #3566F0 width 3
+        click left 300,400
+        ```
+        Then finish with:
+        task_complete(summary="Saved file")
+        """
+        let inline = VisionTurnClient.extractInlineActions(from: mixedContent, pictureSize: viewport)
+        XCTAssertEqual(inline.count, 3)
+        if case .draw(let c) = inline[0] {
+            XCTAssertEqual(c.kind, .circle)
+            XCTAssertEqual(c.pictureSize, viewport)
+        } else {
+            XCTFail("Expected circle inline action")
+        }
+        XCTAssertEqual(inline[1], .click(button: .left, count: .single, point: CGPoint(x: 300, y: 400)))
+        XCTAssertEqual(inline[2], .stop(summary: "Saved file"))
+
+        // Plain English prose mentioning "click" or "stop" must not trigger phantom commands
+        let proseOnly = "Please click the button when you are ready, or stop anytime."
+        XCTAssertTrue(VisionTurnClient.extractInlineActions(from: proseOnly, pictureSize: viewport).isEmpty)
+
+        // 4. Local gateway capability-unavailable fallback (gemini-4-hydrogen -> gemini-4-auto)
+        let err502 = Data(#"{"error":{"type":"api_error","message":"The requested model or capability is unavailable."}}"#.utf8)
+        XCTAssertEqual(
+            VisionTurnClient.localVisionFallbackModel(
+                statusCode: 502,
+                responseBody: err502,
+                baseURL: "http://127.0.0.1:18090/v1",
+                attemptedModel: "gemini-4-hydrogen"
+            ),
+            "gemini-4-auto"
+        )
+        XCTAssertNil(
+            VisionTurnClient.localVisionFallbackModel(
+                statusCode: 502,
+                responseBody: err502,
+                baseURL: "https://api.openai.com/v1",
+                attemptedModel: "gpt-4o"
+            )
+        )
+        XCTAssertNil(
+            VisionTurnClient.localVisionFallbackModel(
+                statusCode: 502,
+                responseBody: err502,
+                baseURL: "http://127.0.0.1:18090/v1",
+                attemptedModel: "gemini-4-auto"
+            )
+        )
+    }
 }
+
+/// Interactive `SkyPermissions` guide tests: coordinate conversion, docking geometry,
+/// stage transitions, Touch ID vs password copy, stale-entry recovery, and auto-advance.
+final class SkyPermissionsGuideTests: XCTestCase {
+    func testCGWindowBoundsToAppKitCoordinateConversion() {
+        let primaryHeight: CGFloat = 900
+
+        // Window 100pt from top of primary display, height 500pt -> AppKit y = 900 - 100 - 500 = 300
+        let cgBounds = CGRect(x: 220, y: 100, width: 715, height: 500)
+        let appKit = SystemSettingsApp.cgWindowBoundsToAppKit(cgBounds, primaryScreenHeight: primaryHeight)
+        XCTAssertEqual(appKit, CGRect(x: 220, y: 300, width: 715, height: 500))
+
+        // Top-flush CG window (y = 0, height = 250) -> AppKit maxY == primaryHeight (y = 650)
+        let topFlush = SystemSettingsApp.cgWindowBoundsToAppKit(
+            CGRect(x: 0, y: 0, width: 400, height: 250),
+            primaryScreenHeight: primaryHeight
+        )
+        XCTAssertEqual(topFlush.minY, 650)
+        XCTAssertEqual(topFlush.maxY, 900)
+    }
+
+    func testDockedAccessoryFrameRightDockLeftFlipAndClamping() {
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 835) // Dock + menu bar excluded
+        let accessorySize = CGSize(width: 304, height: 420)
+        let gap: CGFloat = 14
+
+        // 1. Standard centered Settings window -> docks on the right, top-aligned
+        let centeredSettings = CGRect(x: 200, y: 260, width: 715, height: 520) // maxX=915, maxY=780
+        let rightLayout = SystemSettingsApp.dockedLayout(
+            settingsFrame: centeredSettings,
+            accessorySize: accessorySize,
+            visibleScreenFrame: visible,
+            gap: gap
+        )
+        XCTAssertEqual(rightLayout.dockSide, .right)
+        XCTAssertEqual(rightLayout.accessoryFrame.minX, 915 + 14)
+        XCTAssertEqual(rightLayout.accessoryFrame.maxY, centeredSettings.maxY)
+        XCTAssertEqual(rightLayout.accessoryFrame.size, accessorySize)
+        XCTAssertLessThan(rightLayout.arrowFrame.midX, rightLayout.accessoryFrame.minX)
+
+        // 2. Settings window pushed near right edge -> flips smoothly to the left
+        let rightEdgeSettings = CGRect(x: 700, y: 240, width: 715, height: 520) // maxX=1415, no room on right
+        let leftLayout = SystemSettingsApp.dockedLayout(
+            settingsFrame: rightEdgeSettings,
+            accessorySize: accessorySize,
+            visibleScreenFrame: visible,
+            gap: gap
+        )
+        XCTAssertEqual(leftLayout.dockSide, .left)
+        XCTAssertEqual(leftLayout.accessoryFrame.minX, 700 - 14 - 304)
+        XCTAssertEqual(leftLayout.accessoryFrame.maxY, rightEdgeSettings.maxY)
+        XCTAssertGreaterThan(leftLayout.arrowFrame.midX, leftLayout.accessoryFrame.maxX - 8)
+
+        // 3. Settings window extending above/below visible screen -> clamped inside visibleScreenFrame
+        let highSettings = CGRect(x: 150, y: 500, width: 715, height: 500) // maxY=1000 > visible.maxY(875)
+        let clampedHigh = SystemSettingsApp.dockedAccessoryFrame(
+            settingsFrame: highSettings,
+            accessorySize: accessorySize,
+            visibleScreenFrame: visible,
+            gap: gap
+        )
+        XCTAssertEqual(clampedHigh.maxY, visible.maxY)
+        XCTAssertGreaterThanOrEqual(clampedHigh.minY, visible.minY)
+
+        let lowSettings = CGRect(x: 150, y: -50, width: 715, height: 300) // maxY=250 -> minY would be -170
+        let clampedLow = SystemSettingsApp.dockedAccessoryFrame(
+            settingsFrame: lowSettings,
+            accessorySize: accessorySize,
+            visibleScreenFrame: visible,
+            gap: gap
+        )
+        XCTAssertEqual(clampedLow.minY, visible.minY)
+        XCTAssertLessThanOrEqual(clampedLow.maxY, visible.maxY)
+    }
+
+    func testPermissionSidebarGuideStageTransitionsTouchIDAndRecoveryCopy() {
+        var guide = PermissionSidebarGuide(
+            permission: .screenRecording,
+            stage: .openingSettings,
+            offersTouchID: true
+        )
+        XCTAssertEqual(guide.stage, .openingSettings)
+        XCTAssertEqual(guide.headlineTitle, "Allow Screen Recording")
+        XCTAssertEqual(guide.authenticationTitle, "Confirm with Touch ID")
+        XCTAssertTrue(guide.steps[0].isActive)
+        XCTAssertFalse(guide.steps[1].isActive)
+        XCTAssertFalse(guide.steps[2].isActive)
+
+        // Settings window appears -> awaitingDragOrToggle
+        guide.update(isGranted: false, settingsWindowVisible: true, hasAuthenticationWindow: false)
+        XCTAssertEqual(guide.stage, .awaitingDragOrToggle)
+        XCTAssertTrue(guide.steps[0].isActive)
+        XCTAssertFalse(guide.steps[0].isCompleted)
+
+        // SecurityAgent / LocalAuthentication prompt appears -> authentication
+        guide.update(isGranted: false, settingsWindowVisible: true, hasAuthenticationWindow: true)
+        XCTAssertEqual(guide.stage, .authentication)
+        XCTAssertTrue(guide.steps[0].isCompleted)
+        XCTAssertTrue(guide.steps[1].isActive)
+        XCTAssertTrue(guide.statusSummary.contains("Touch ID"))
+
+        // User cancels auth prompt without granting -> returns cleanly to awaitingDragOrToggle
+        guide.update(isGranted: false, settingsWindowVisible: true, hasAuthenticationWindow: false)
+        XCTAssertEqual(guide.stage, .awaitingDragOrToggle)
+
+        // Permission granted -> granted
+        guide.update(isGranted: true, settingsWindowVisible: true, hasAuthenticationWindow: false)
+        XCTAssertEqual(guide.stage, .granted)
+        XCTAssertTrue(guide.steps.allSatisfy(\.isCompleted))
+        XCTAssertTrue(guide.steps[2].isActive)
+
+        // Non-Touch-ID Mac falls back to password copy
+        let passwordGuide = PermissionSidebarGuide(
+            permission: .accessibility,
+            stage: .authentication,
+            offersTouchID: false
+        )
+        XCTAssertEqual(passwordGuide.headlineTitle, "Allow Accessibility")
+        XCTAssertEqual(passwordGuide.authenticationTitle, "Enter your Mac password")
+        XCTAssertTrue(passwordGuide.statusSummary.contains("Mac password"))
+
+        // Stale signature recovery instructions reference `–` removal and re-dragging
+        XCTAssertEqual(passwordGuide.existingEntryRecoveryTitle, "Already listed but still blocked?")
+        XCTAssertTrue(passwordGuide.existingEntryRecoveryMessage.contains("–"))
+        XCTAssertTrue(passwordGuide.existingEntryRecoveryMessage.contains("drag Skydive in again"))
+    }
+
+    func testCorePermissionNextMissingAndAutoAdvanceLogic() {
+        let noneGranted = PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false)
+        XCTAssertEqual(noneGranted.nextMissingCorePermission, .screenRecording)
+        XCTAssertEqual(
+            PermissionSidebarGuide.nextCorePermission(after: .screenRecording, snapshot: noneGranted),
+            .accessibility
+        )
+
+        let screenOnly = PermissionSnapshot(screenRecording: true, accessibility: false, microphone: false)
+        XCTAssertEqual(screenOnly.nextMissingCorePermission, .accessibility)
+        XCTAssertEqual(
+            PermissionSidebarGuide.nextCorePermission(after: .screenRecording, snapshot: screenOnly),
+            .accessibility
+        )
+        XCTAssertNil(
+            PermissionSidebarGuide.nextCorePermission(after: .accessibility, snapshot: screenOnly)
+        )
+
+        let axOnly = PermissionSnapshot(screenRecording: false, accessibility: true, microphone: false)
+        XCTAssertEqual(axOnly.nextMissingCorePermission, .screenRecording)
+        XCTAssertEqual(
+            PermissionSidebarGuide.nextCorePermission(after: .accessibility, snapshot: axOnly),
+            .screenRecording
+        )
+
+        let bothCore = PermissionSnapshot(screenRecording: true, accessibility: true, microphone: false)
+        XCTAssertNil(bothCore.nextMissingCorePermission)
+        XCTAssertNil(PermissionSidebarGuide.nextCorePermission(after: .screenRecording, snapshot: bothCore))
+        XCTAssertNil(PermissionSidebarGuide.nextCorePermission(after: .accessibility, snapshot: bothCore))
+    }
+}
+
+/// Coverage for 7-level `ReasoningEffort` transport plumbing, `SystemCursorVisibilityGuard`,
+/// `SessionTeardownGuard` generation protection, and all 5 Metal shaders.
+final class SkydiveWorker4CTests: XCTestCase {
+    func testReasoningEffortSevenLevelsGaugeProgressAndWireMappings() {
+        let expectedOrder: [ReasoningEffort] = [.none, .low, .medium, .high, .extraHigh, .max, .pro]
+        XCTAssertEqual(ReasoningEffort.allCases, expectedOrder)
+        XCTAssertEqual(ReasoningEffort.none.displayName, "Instant")
+        XCTAssertEqual(ReasoningEffort.extraHigh.rawValue, "xhigh")
+
+        // Strict monotonicity within (0, 1]
+        var prevProgress = 0.0
+        for effort in expectedOrder {
+            let p = effort.gaugeProgress
+            XCTAssertGreaterThan(p, prevProgress, "gaugeProgress must strictly increase at \(effort)")
+            XCTAssertLessThanOrEqual(p, 1.0)
+            prevProgress = p
+        }
+        XCTAssertEqual(ReasoningEffort.pro.gaugeProgress, 1.0, accuracy: 1e-9)
+
+        // OpenAI reasoning_effort mapping
+        XCTAssertNil(ReasoningEffort.none.openAIReasoningEffortValue)
+        XCTAssertEqual(ReasoningEffort.low.openAIReasoningEffortValue, "low")
+        XCTAssertEqual(ReasoningEffort.medium.openAIReasoningEffortValue, "medium")
+        XCTAssertEqual(ReasoningEffort.high.openAIReasoningEffortValue, "high")
+        XCTAssertEqual(ReasoningEffort.extraHigh.openAIReasoningEffortValue, "high")
+        XCTAssertEqual(ReasoningEffort.max.openAIReasoningEffortValue, "high")
+        XCTAssertEqual(ReasoningEffort.pro.openAIReasoningEffortValue, "high")
+
+        // Anthropic extended thinking budget monotonicity
+        XCTAssertNil(ReasoningEffort.none.anthropicThinkingBudgetTokens)
+        var prevBudget = 0
+        for effort in expectedOrder.dropFirst() {
+            let budget = effort.anthropicThinkingBudgetTokens ?? 0
+            XCTAssertGreaterThan(budget, prevBudget, "Anthropic budget must strictly increase at \(effort)")
+            prevBudget = budget
+        }
+        XCTAssertEqual(ReasoningEffort.pro.anthropicThinkingBudgetTokens, 16_384)
+    }
+
+    func testVisionTurnClientOpenAIReasoningEffortAndAnthropicThinkingPayloads() throws {
+        // 1. OpenAI-compatible reasoning models (including local 18090 & OpenRouter slugs) receive reasoning_effort
+        let reasoningModels: [(model: String, baseURL: String)] = [
+            ("o1", "https://api.openai.com/v1"),
+            ("o3-mini", "https://api.openai.com/v1"),
+            ("o4-mini", "https://api.openai.com/v1"),
+            ("gpt-5", "https://api.openai.com/v1"),
+            ("gemini-4-hydrogen", "http://127.0.0.1:18090/v1"),
+            ("gemini-4-auto", "http://127.0.0.1:18090/v1"),
+            ("deepseek-reasoner", "https://api.deepseek.com/v1"),
+            ("deepseek-r1", "https://openrouter.ai/api/v1"),
+            ("deepseek/deepseek-r1", "https://openrouter.ai/api/v1"),
+            ("qwq-32b", "https://openrouter.ai/api/v1"),
+            ("qwen3-235b-a22b", "https://openrouter.ai/api/v1"),
+            ("anthropic/claude-sonnet-4", "https://openrouter.ai/api/v1")
+        ]
+
+        for entry in reasoningModels {
+            XCTAssertTrue(
+                VisionTurnClient.supportsOpenAIReasoningEffort(model: entry.model, baseURL: entry.baseURL),
+                "Expected reasoning_effort support for \(entry.model)"
+            )
+            let profile = EngineProfile(
+                name: "Test",
+                provider: .openAICompatible,
+                baseURL: entry.baseURL,
+                model: entry.model,
+                reasoningEffort: .extraHigh
+            )
+            let payload = VisionTurnClient.reasoningEffortPayload(for: profile)
+            XCTAssertEqual(payload["reasoning_effort"] as? String, "high")
+
+            let req = try VisionTurnClient.buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: "test-key",
+                messages: [["role": "user", "content": "hi"]]
+            )
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
+            XCTAssertEqual(body["reasoning_effort"] as? String, "high")
+        }
+
+        // 2. `.none` (Instant) omits `reasoning_effort`, and non-reasoning models omit it
+        let instantProfile = EngineProfile(
+            name: "Instant",
+            provider: .openAICompatible,
+            baseURL: "http://127.0.0.1:18090/v1",
+            model: "gemini-4-hydrogen",
+            reasoningEffort: .none
+        )
+        XCTAssertTrue(VisionTurnClient.reasoningEffortPayload(for: instantProfile).isEmpty)
+
+        let gpt4oProfile = EngineProfile(
+            name: "GPT-4o",
+            provider: .openAICompatible,
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o",
+            reasoningEffort: .high
+        )
+        XCTAssertFalse(VisionTurnClient.supportsOpenAIReasoningEffort(model: "gpt-4o", baseURL: gpt4oProfile.baseURL))
+        XCTAssertTrue(VisionTurnClient.reasoningEffortPayload(for: gpt4oProfile).isEmpty)
+
+        // 3. Anthropic extended thinking budget & max_tokens > budget_tokens invariant
+        let disabledAnthropic = VisionTurnClient.anthropicThinkingPayload(for: ReasoningEffort.none, maxTokens: 1200)
+        XCTAssertEqual(disabledAnthropic["max_tokens"] as? Int, 1200)
+        XCTAssertNil(disabledAnthropic["thinking"])
+
+        for effort in ReasoningEffort.allCases where effort != .none {
+            let payload = VisionTurnClient.anthropicThinkingPayload(for: effort, maxTokens: 1200)
+            let maxTokens = try XCTUnwrap(payload["max_tokens"] as? Int)
+            let thinking = try XCTUnwrap(payload["thinking"] as? [String: Any])
+            XCTAssertEqual(thinking["type"] as? String, "enabled")
+            let budget = try XCTUnwrap(thinking["budget_tokens"] as? Int)
+            XCTAssertEqual(budget, effort.anthropicThinkingBudgetTokens)
+            XCTAssertGreaterThan(maxTokens, budget, "Anthropic requires max_tokens > budget_tokens for \(effort)")
+        }
+    }
+
+    func testRealtimeVoiceTransceiverReasoningEffortInstructions() throws {
+        let openAIPro = RealtimeVoiceTransceiver.buildOpenAISessionUpdatePayload(
+            systemPrompt: "Control macOS.",
+            voiceName: "verse",
+            reasoningEffort: .pro
+        )
+        let session = try XCTUnwrap(openAIPro["session"] as? [String: Any])
+        let proInstructions = try XCTUnwrap(session["instructions"] as? String)
+        XCTAssertTrue(proInstructions.hasPrefix("Control macOS."))
+        XCTAssertTrue(proInstructions.contains("Reasoning depth: Pro"))
+
+        let geminiInstant = RealtimeVoiceTransceiver.buildGeminiLiveSetupPayload(
+            model: "models/gemini-2.0-flash-exp",
+            voiceName: "Aoede",
+            systemPrompt: "Control macOS.",
+            reasoningEffort: .none
+        )
+        let setup = try XCTUnwrap(geminiInstant["setup"] as? [String: Any])
+        let sysInst = try XCTUnwrap(setup["systemInstruction"] as? [String: Any])
+        let parts = try XCTUnwrap(sysInst["parts"] as? [[String: Any]])
+        let instantText = try XCTUnwrap(parts.first?["text"] as? String)
+        XCTAssertTrue(instantText.contains("Reasoning depth: Instant"))
+    }
+
+    func testSystemCursorVisibilityGuardBalancedHideShowAndDeinitRestoration() {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var hides = 0
+            var shows = 0
+            func recordHide() { lock.withLock { hides += 1 } }
+            func recordShow() { lock.withLock { shows += 1 } }
+        }
+
+        let counter = Counter()
+        do {
+            let guardObj = SystemCursorVisibilityGuard(
+                hideAction: { counter.recordHide() },
+                showAction: { counter.recordShow() }
+            )
+
+            XCTAssertFalse(guardObj.isHidden)
+            // Show when already visible is a strict no-op
+            XCTAssertFalse(guardObj.restoreIfNeeded())
+            XCTAssertEqual(counter.shows, 0)
+
+            // Calling hide twice only triggers CoreGraphics hide once (0 -> 1)
+            XCTAssertTrue(guardObj.hideIfNeeded())
+            XCTAssertFalse(guardObj.hideIfNeeded())
+            XCTAssertTrue(guardObj.isHidden)
+            XCTAssertEqual(counter.hides, 1)
+
+            // Calling show once restores cleanly (1 -> 0); second show is a no-op
+            XCTAssertTrue(guardObj.restoreIfNeeded())
+            XCTAssertFalse(guardObj.restoreIfNeeded())
+            XCTAssertFalse(guardObj.isHidden)
+            XCTAssertEqual(counter.shows, 1)
+
+            // Leave hidden when going out of scope -> deinit must auto-restore
+            XCTAssertTrue(guardObj.hideIfNeeded())
+            XCTAssertEqual(counter.hides, 2)
+        }
+        XCTAssertEqual(counter.shows, 2, "deinit must restore hidden system cursor")
+
+        // Treatment policy check
+        XCTAssertTrue(SkydiveCursorOverlay.shouldHideSystemCursor(for: .skydive))
+        XCTAssertTrue(SkydiveCursorOverlay.shouldHideSystemCursor(for: .cua))
+        XCTAssertTrue(SkydiveCursorOverlay.shouldHideSystemCursor(for: .black))
+        XCTAssertFalse(SkydiveCursorOverlay.shouldHideSystemCursor(for: .clickEffects))
+        XCTAssertFalse(SkydiveCursorOverlay.shouldHideSystemCursor(for: .system))
+    }
+
+    func testSessionTeardownGuardSkipsStaleTeardownAfterRestart() {
+        var guardState = SessionTeardownGuard()
+        XCTAssertEqual(guardState.currentGeneration, 0)
+
+        // Start session 1 -> generation 1
+        let run1 = guardState.advance()
+        XCTAssertEqual(run1, 1)
+        XCTAssertTrue(guardState.shouldExecuteTeardown(forCapturedGeneration: run1))
+
+        // Stop session 1 -> captures generation 2
+        let stop1 = guardState.advance()
+        XCTAssertEqual(stop1, 2)
+        XCTAssertTrue(guardState.shouldExecuteTeardown(forCapturedGeneration: stop1))
+        XCTAssertFalse(guardState.shouldExecuteTeardown(forCapturedGeneration: run1))
+
+        // Immediately start session 2 before stop1 async teardown executes -> generation 3
+        let run2 = guardState.advance()
+        XCTAssertEqual(run2, 3)
+
+        // Stale stop1 teardown MUST NOT stop session 2's newly started capture
+        XCTAssertFalse(guardState.shouldExecuteTeardown(forCapturedGeneration: stop1))
+        XCTAssertTrue(guardState.shouldExecuteTeardown(forCapturedGeneration: run2))
+    }
+
+    func testAllFiveMetalShadersCompileOnRealGPU() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let shadersDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Skydive/Resources/Shaders")
+
+        let expected: [(file: String, vertex: String, fragment: String)] = [
+            ("BlossomSurface.metal", "blossomSurfaceVertex", "blossomSurfaceFragment"),
+            ("ParachuteCanopy.metal", "parachuteWingVertex", "parachuteWingFragment"),
+            ("DockMotionBlur.metal", "dockMotionBlurVertex", "dockMotionBlurFragment"),
+            ("ReceiptPaper.metal", "receiptPaperVertex", "receiptPaperFragment"),
+            ("SubmittedInk.metal", "submittedInkVertex", "submittedInkFragment")
+        ]
+
+        for spec in expected {
+            let source = try String(contentsOf: shadersDir.appendingPathComponent(spec.file), encoding: .utf8)
+            let lib = try device.makeLibrary(source: source, options: nil)
+            XCTAssertNotNil(lib.makeFunction(name: spec.vertex), "Missing vertex fn \(spec.vertex) in \(spec.file)")
+            XCTAssertNotNil(lib.makeFunction(name: spec.fragment), "Missing fragment fn \(spec.fragment) in \(spec.file)")
+        }
+    }
+}
+
+

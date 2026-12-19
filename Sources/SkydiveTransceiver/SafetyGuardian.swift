@@ -293,17 +293,13 @@ public actor GuardianDecisionClient {
             )
         }
 
-        let isLocal = config.baseURL.contains("127.0.0.1") || config.baseURL.contains("localhost")
-        if apiKey.isEmpty && !isLocal {
+        let trimmedAPIKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLocal = Self.isLocalLoopbackEndpoint(config.baseURL)
+        if trimmedAPIKey.isEmpty && !isLocal {
             return unverified("no API key is configured for the remote decision model")
         }
 
         let startTs = SessionTimestamp()
-        let trimmedBase = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
-        guard let url = URL(string: endpoint) else {
-            return unverified("the decision model URL is invalid")
-        }
 
         let systemPrompt = """
         You are Skydive's Safety Guardian (a fast security decision model for macOS computer use).
@@ -368,14 +364,9 @@ public actor GuardianDecisionClient {
             return unverified("the request could not be encoded")
         }
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = max(3.0, min(45.0, config.timeoutSeconds))
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        guard let req = Self.buildURLRequest(config: config, apiKey: trimmedAPIKey, httpBody: httpBody) else {
+            return unverified("the decision model URL is invalid")
         }
-        req.httpBody = httpBody
 
         do {
             let (data, resp) = try await session.data(for: req)
@@ -406,6 +397,34 @@ public actor GuardianDecisionClient {
         }
     }
 
+    public static func isLocalLoopbackEndpoint(_ baseURL: String) -> Bool {
+        guard let host = URLComponents(string: baseURL)?.host?.lowercased() else {
+            return false
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local")
+    }
+
+    public static func buildURLRequest(
+        config: GuardianModelConfig,
+        apiKey: String,
+        httpBody: Data
+    ) -> URLRequest? {
+        let trimmedBase = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
+        guard let url = URL(string: endpoint) else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = max(3.0, min(45.0, config.timeoutSeconds))
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.httpBody = httpBody
+        return req
+    }
+
     public static func parseVerdictJSON(
         _ raw: String,
         actionSummary: String,
@@ -424,8 +443,10 @@ public actor GuardianDecisionClient {
             )
         }
 
-        let rawVerdict = (dict["verdict"] as? String ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        let category = (dict["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVerdict = ((dict["verdict"] as? String) ?? (dict["decision"] as? String) ?? "")
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let category = (dict["category"] as? String ?? dict["severity"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reason = (dict["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let verdict: GuardianAssessment.Verdict
@@ -434,6 +455,21 @@ public actor GuardianDecisionClient {
             verdict = .allowed
         case "block", "blocked", "deny", "denied":
             verdict = .blocked
+        case "require_approval", "requires_approval", "ask", "confirm", "review":
+            verdict = .requiresApproval
+        case "":
+            if let allowBool = dict["allow"] as? Bool {
+                verdict = allowBool ? .allowed : .requiresApproval
+            } else {
+                return GuardianAssessment(
+                    verdict: .requiresApproval,
+                    actionSummary: actionSummary,
+                    reason: "Safety Guardian returned JSON without a verdict — please confirm before continuing.",
+                    source: .semanticLLM,
+                    riskCategory: "parse_fallback",
+                    latencyMs: latencyMs
+                )
+            }
         default:
             verdict = .requiresApproval
         }
@@ -456,10 +492,72 @@ public actor GuardianDecisionClient {
     }
 
     private static func extractJSONObject(from text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}") , start <= end {
-            return String(trimmed[start...end])
+        var candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let openFence = candidate.range(of: "```"),
+           let closeFence = candidate.range(of: "```", range: openFence.upperBound..<candidate.endIndex) {
+            let inside = String(candidate[openFence.upperBound..<closeFence.lowerBound])
+            if let nl = inside.firstIndex(of: "\n") {
+                let firstLine = String(inside[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if firstLine.isEmpty || firstLine == "json" {
+                    candidate = String(inside[inside.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    candidate = inside.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else {
+                candidate = inside.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
-        return trimmed
+
+        guard var start = candidate.firstIndex(of: "{") else {
+            return candidate
+        }
+        var firstBalanced: String?
+        while start < candidate.endIndex {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var idx = start
+            var foundBalanced: String?
+            while idx < candidate.endIndex {
+                let ch = candidate[idx]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if ch == "\"" {
+                        inString = true
+                    } else if ch == "{" {
+                        depth += 1
+                    } else if ch == "}" {
+                        depth -= 1
+                        if depth == 0 {
+                            foundBalanced = String(candidate[start...idx])
+                            break
+                        }
+                    }
+                }
+                idx = candidate.index(after: idx)
+            }
+
+            if let balanced = foundBalanced {
+                if firstBalanced == nil { firstBalanced = balanced }
+                if let data = balanced.data(using: .utf8),
+                   (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+                    return balanced
+                }
+                let nextIndex = candidate.index(after: idx)
+                if let nextOpen = candidate[nextIndex...].firstIndex(of: "{") {
+                    start = nextOpen
+                    continue
+                }
+            }
+            break
+        }
+        return firstBalanced ?? candidate
     }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env swift
 // Procedurally renders the Skydive macOS app icon (clean-room CoreGraphics artwork):
-// a deep-navy continuous-corner squircle holding the 7-petal cobalt Liquid-Glass Blossom
-// with a sculpted Skydive dart diving through its centre. Every iconset slice (16…1024 px)
-// is drawn natively at its pixel size, then compiled with `iconutil -c icns`.
+// a deep-indigo twilight squircle holding the 6-petal icy-cyan cloud Blossom with
+// a frosted white-ice rim and centered soft-cornered dark-navy diving dart matching
+// BlossomSurface.metal and the Skydive.app visual identity.
 //
 // Usage: swift scripts/generate_app_icon.swift <out.icns>
 
@@ -29,14 +29,13 @@ func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor
     CGColor(colorSpace: sRGB, components: [r, g, b, a])!
 }
 
-let cobalt = (r: 53.0 / 255.0, g: 102.0 / 255.0, b: 240.0 / 255.0)
-let petalCount = 7 // Canonical Skydive Blossom; keep in sync with GlassDockTileController.petalCount.
+let petalCount = 6
 
 func gradient(_ colors: [CGColor], _ locations: [CGFloat]) -> CGGradient {
     CGGradient(colorsSpace: sRGB, colors: colors as CFArray, locations: locations)!
 }
 
-// MARK: - Geometry helpers
+// MARK: - Geometry Helpers
 
 /// Apple-style continuous-curvature squircle (superellipse, n = 5) inside `rect`.
 func squirclePath(in rect: CGRect) -> CGPath {
@@ -56,37 +55,81 @@ func squirclePath(in rect: CGRect) -> CGPath {
     return path
 }
 
-/// Pillowy teardrop petal pointing along +X, base at the origin.
-func petalPath(length: CGFloat, width: CGFloat, transform: CGAffineTransform) -> CGPath {
-    let path = CGMutablePath()
-    let half = width / 2
-    path.move(to: .zero)
-    path.addCurve(
-        to: CGPoint(x: length, y: 0),
-        control1: CGPoint(x: length * 0.18, y: half * 1.25),
-        control2: CGPoint(x: length * 0.98, y: half * 1.05)
-    )
-    path.addCurve(
-        to: .zero,
-        control1: CGPoint(x: length * 0.98, y: -half * 1.05),
-        control2: CGPoint(x: length * 0.18, y: -half * 1.25)
-    )
-    path.closeSubpath()
-    var t = transform
-    return path.copy(using: &t) ?? path
+func smin(_ a: CGFloat, _ b: CGFloat, _ k: CGFloat) -> CGFloat {
+    let h = max(0, min(1, 0.5 + 0.5 * (b - a) / max(k, 1e-4)))
+    return b * (1 - h) + a * h - k * h * (1 - h)
 }
 
-/// Sculpted swept-wing dart pointing "down-left" (diving), centred on the origin.
-func dartPath(scale s: CGFloat, transform: CGAffineTransform) -> CGPath {
+/// Exact 6-petal smooth-union SDF matching `BlossomSurface.metal`.
+func sdBlossom(x: CGFloat, y: CGFloat, radius R: CGFloat) -> CGFloat {
+    var d = hypot(x, y) - R * 0.54
+    let ringR = R * 0.535
+    let lobeR = R * 0.365
+    let smoothK = R * 0.240
+    for i in 0..<petalCount {
+        let theta = CGFloat(i) / CGFloat(petalCount) * 2 * .pi + .pi / 2
+        let cx = cos(theta) * ringR
+        let cy = sin(theta) * ringR
+        d = smin(d, hypot(x - cx, y - cy) - lobeR, smoothK)
+    }
+    return d
+}
+
+/// Builds a smooth Catmull-Rom closed CGPath tracing the zero isocontour of `sdBlossom`.
+func blossomCloudPath(center: CGPoint, radius R: CGFloat) -> CGPath {
+    let sampleCount = 144
+    var pts: [CGPoint] = []
+    pts.reserveCapacity(sampleCount)
+
+    for i in 0..<sampleCount {
+        let angle = CGFloat(i) / CGFloat(sampleCount) * 2 * .pi
+        let dx = cos(angle), dy = sin(angle)
+        var lo: CGFloat = R * 0.5
+        var hi: CGFloat = R * 1.15
+        for _ in 0..<20 {
+            let mid = (lo + hi) * 0.5
+            if sdBlossom(x: dx * mid, y: dy * mid, radius: R) < 0 {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let r = (lo + hi) * 0.5
+        pts.append(CGPoint(x: center.x + dx * r, y: center.y + dy * r))
+    }
+
     let path = CGMutablePath()
-    path.move(to: CGPoint(x: 0, y: 1.0 * s))            // nose
-    path.addQuadCurve(to: CGPoint(x: 0.56 * s, y: -0.78 * s), control: CGPoint(x: 0.22 * s, y: -0.05 * s))
-    path.addQuadCurve(to: CGPoint(x: 0, y: -0.42 * s), control: CGPoint(x: 0.22 * s, y: -0.50 * s))
-    path.addQuadCurve(to: CGPoint(x: -0.56 * s, y: -0.78 * s), control: CGPoint(x: -0.22 * s, y: -0.50 * s))
-    path.addQuadCurve(to: CGPoint(x: 0, y: 1.0 * s), control: CGPoint(x: -0.22 * s, y: -0.05 * s))
+    guard pts.count >= 4 else { return path }
+    path.move(to: pts[0])
+    for i in 0..<sampleCount {
+        let p0 = pts[(i - 1 + sampleCount) % sampleCount]
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % sampleCount]
+        let p3 = pts[(i + 2) % sampleCount]
+        let cp1 = CGPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
+        let cp2 = CGPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
+        path.addCurve(to: p2, control1: cp1, control2: cp2)
+    }
     path.closeSubpath()
-    var t = transform
-    return path.copy(using: &t) ?? path
+    return path
+}
+
+/// Centered soft-cornered dark-navy diving dart tilted ~22 deg clockwise pointing right-down
+/// (CGContext is y-up, so metal y is negated).
+func centerDartPath(center: CGPoint, radius R: CGFloat) -> CGPath {
+    let tip = CGPoint(x: center.x + 0.255 * R, y: center.y - 0.102 * R)
+    let topLeft = CGPoint(x: center.x - 0.038 * R, y: center.y + 0.265 * R)
+    let bottomLeft = CGPoint(x: center.x - 0.215 * R, y: center.y - 0.162 * R)
+    let cornerRadius = 0.072 * R
+
+    let midBottom = CGPoint(x: (tip.x + bottomLeft.x) * 0.5, y: (tip.y + bottomLeft.y) * 0.5)
+    let path = CGMutablePath()
+    path.move(to: midBottom)
+    path.addArc(tangent1End: bottomLeft, tangent2End: topLeft, radius: cornerRadius)
+    path.addArc(tangent1End: topLeft, tangent2End: tip, radius: cornerRadius)
+    path.addArc(tangent1End: tip, tangent2End: bottomLeft, radius: cornerRadius)
+    path.closeSubpath()
+    return path
 }
 
 // MARK: - Artwork
@@ -98,13 +141,13 @@ func drawIcon(in ctx: CGContext, side: CGFloat) {
     let bodySize = body.width
     let center = CGPoint(x: body.midX, y: body.midY)
     let squircle = squirclePath(in: body)
-    let tiny = side <= 32 // Simplify detail at Finder list sizes so the silhouette stays crisp.
+    let tiny = side <= 32
 
-    // 1. Grounding drop shadow + base.
+    // 1. Grounding drop shadow + twilight backdrop squircle.
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.014), blur: side * 0.032, color: rgba(0, 0, 0, 0.42))
+    ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.014), blur: side * 0.032, color: rgba(0, 0, 0, 0.40))
     ctx.addPath(squircle)
-    ctx.setFillColor(rgba(0.03, 0.05, 0.13))
+    ctx.setFillColor(rgba(0.06, 0.09, 0.24))
     ctx.fillPath()
     ctx.restoreGState()
 
@@ -112,180 +155,143 @@ func drawIcon(in ctx: CGContext, side: CGFloat) {
     ctx.addPath(squircle)
     ctx.clip()
 
-    // Deep twilight glass body.
+    // Deep indigo-to-horizon twilight sky gradient matching welcome_2.png atmosphere.
     ctx.drawLinearGradient(
-        gradient([rgba(0.09, 0.14, 0.34), rgba(0.04, 0.06, 0.17), rgba(0.015, 0.02, 0.07)], [0, 0.55, 1]),
+        gradient([rgba(0.04, 0.07, 0.22), rgba(0.14, 0.22, 0.50), rgba(0.32, 0.42, 0.72)], [0, 0.58, 1]),
         start: CGPoint(x: center.x, y: body.maxY),
         end: CGPoint(x: center.x, y: body.minY),
         options: []
     )
 
-    // Warm horizon haze along the bottom edge (dawn over the drop zone).
+    // Subtle warm sunset blush near the bottom horizon.
     ctx.drawRadialGradient(
-        gradient([rgba(0.96, 0.62, 0.48, 0.30), rgba(0.96, 0.62, 0.48, 0)], [0, 1]),
-        startCenter: CGPoint(x: center.x, y: body.minY - bodySize * 0.12),
+        gradient([rgba(0.95, 0.72, 0.60, 0.28), rgba(0.95, 0.72, 0.60, 0)], [0, 1]),
+        startCenter: CGPoint(x: center.x + bodySize * 0.12, y: body.minY - bodySize * 0.14),
         startRadius: 0,
-        endCenter: CGPoint(x: center.x, y: body.minY - bodySize * 0.12),
-        endRadius: bodySize * 0.62,
+        endCenter: CGPoint(x: center.x + bodySize * 0.12, y: body.minY - bodySize * 0.14),
+        endRadius: bodySize * 0.64,
         options: []
     )
 
-    // Cobalt bloom behind the Blossom.
+    // Airy icy-cyan ambient bloom behind the 6-petal Blossom.
     ctx.drawRadialGradient(
-        gradient([rgba(cobalt.r, cobalt.g, cobalt.b, 0.62), rgba(cobalt.r, cobalt.g, cobalt.b, 0)], [0, 1]),
+        gradient([rgba(0.26, 0.76, 1.0, 0.48), rgba(0.26, 0.76, 1.0, 0)], [0, 1]),
         startCenter: center,
         startRadius: 0,
         endCenter: center,
-        endRadius: bodySize * 0.48,
+        endRadius: bodySize * 0.46,
         options: []
     )
 
-    // Faint star field (deterministic) for large sizes only.
-    if side >= 128 {
-        var seed: UInt64 = 0x5EED_CAFE
-        func next() -> CGFloat {
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            return CGFloat((seed >> 33) & 0xFFFF) / CGFloat(0xFFFF)
-        }
-        for _ in 0..<26 {
-            let p = CGPoint(x: body.minX + next() * bodySize, y: body.midY + next() * bodySize * 0.5)
-            let r = side * (0.0018 + next() * 0.0026)
-            ctx.setFillColor(rgba(0.85, 0.90, 1.0, 0.25 + next() * 0.45))
-            ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-        }
+    // 2. Six-petal billowing icy-cyan cloud Blossom.
+    let blossomR = bodySize * 0.375
+    let cloudPath = blossomCloudPath(center: center, radius: blossomR)
+
+    // Soft contact shadow behind the cloud.
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.010), blur: side * 0.030, color: rgba(0.02, 0.12, 0.34, 0.46))
+    ctx.addPath(cloudPath)
+    ctx.setFillColor(rgba(0.24, 0.74, 0.99, 0.95))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Clip inside the 6-petal cloud for luminous cyan interior + frosted white-ice rim.
+    ctx.saveGState()
+    ctx.addPath(cloudPath)
+    ctx.clip()
+
+    // Base vibrant sky-cyan / turquoise interior.
+    ctx.drawLinearGradient(
+        gradient([rgba(0.46, 0.90, 1.00), rgba(0.24, 0.74, 0.99), rgba(0.11, 0.48, 0.95)], [0, 0.52, 1]),
+        start: CGPoint(x: center.x - blossomR * 0.4, y: center.y + blossomR * 0.8),
+        end: CGPoint(x: center.x + blossomR * 0.5, y: center.y - blossomR * 0.8),
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    )
+
+    // Upper-left luminous turquoise pool.
+    let upperPool = CGPoint(x: center.x - blossomR * 0.22, y: center.y + blossomR * 0.28)
+    ctx.drawRadialGradient(
+        gradient([rgba(0.58, 0.94, 1.00, 0.76), rgba(0.58, 0.94, 1.00, 0)], [0, 1]),
+        startCenter: upperPool,
+        startRadius: 0,
+        endCenter: upperPool,
+        endRadius: blossomR * 0.68,
+        options: []
+    )
+
+    // Lower-right vibrant electric azure pool (never dark/black).
+    let lowerPool = CGPoint(x: center.x + blossomR * 0.20, y: center.y - blossomR * 0.28)
+    ctx.drawRadialGradient(
+        gradient([rgba(0.08, 0.38, 0.92, 0.62), rgba(0.08, 0.38, 0.92, 0)], [0, 1]),
+        startCenter: lowerPool,
+        startRadius: 0,
+        endCenter: lowerPool,
+        endRadius: blossomR * 0.65,
+        options: []
+    )
+
+    // Translucent frosted white-ice outer rim glow (feathered inward strokes inside clip).
+    let rimPasses: [(widthFrac: CGFloat, alpha: CGFloat)] = tiny
+        ? [(0.18, 0.38), (0.08, 0.55)]
+        : [(0.26, 0.20), (0.17, 0.28), (0.10, 0.38), (0.045, 0.58)]
+    for pass in rimPasses {
+        ctx.saveGState()
+        ctx.addPath(cloudPath)
+        ctx.setStrokeColor(rgba(0.92, 0.98, 1.00, pass.alpha))
+        ctx.setLineWidth(blossomR * pass.widthFrac)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
     }
 
-    // 2. Seven-petal Liquid-Glass Blossom.
-    let petalLength = bodySize * 0.33
-    let petalWidth = bodySize * 0.205
-    let petalBase = bodySize * 0.035
-    for i in 0..<petalCount {
-        let angle = CGFloat(i) * 2 * .pi / CGFloat(petalCount) + .pi / 2
-        let transform = CGAffineTransform(translationX: center.x, y: center.y)
-            .rotated(by: angle)
-            .translatedBy(x: petalBase, y: 0)
-        let petal = petalPath(length: petalLength, width: petalWidth, transform: transform)
-        let base = CGPoint(x: center.x + cos(angle) * petalBase, y: center.y + sin(angle) * petalBase)
-        let tip = CGPoint(
-            x: center.x + cos(angle) * (petalBase + petalLength),
-            y: center.y + sin(angle) * (petalBase + petalLength)
-        )
-
-        // Soft contact shadow.
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.006), blur: side * 0.018, color: rgba(0, 0.02, 0.12, 0.5))
-        ctx.addPath(petal)
-        ctx.setFillColor(rgba(cobalt.r, cobalt.g, cobalt.b, 0.62))
-        ctx.fillPath()
-        ctx.restoreGState()
-
-        // Glass body: deep cobalt core → luminous sky-tinted tip.
-        ctx.saveGState()
-        ctx.addPath(petal)
-        ctx.clip()
-        ctx.drawLinearGradient(
-            gradient(
-                [rgba(0.10, 0.22, 0.70, 0.92), rgba(cobalt.r, cobalt.g, cobalt.b, 0.90), rgba(0.62, 0.80, 1.0, 0.95)],
-                [0, 0.48, 1]
-            ),
-            start: base,
-            end: tip,
+    if !tiny {
+        // Soft top-left glassy caustic highlight.
+        let sheenCenter = CGPoint(x: center.x - blossomR * 0.28, y: center.y + blossomR * 0.42)
+        ctx.drawRadialGradient(
+            gradient([rgba(1, 1, 1, 0.34), rgba(1, 1, 1, 0)], [0, 1]),
+            startCenter: sheenCenter,
+            startRadius: 0,
+            endCenter: sheenCenter,
+            endRadius: blossomR * 0.58,
             options: []
         )
-        if !tiny {
-            // Inner refraction caustic across the petal.
-            let mid = CGPoint(x: (base.x + tip.x) / 2, y: (base.y + tip.y) / 2)
-            ctx.drawRadialGradient(
-                gradient([rgba(0.80, 0.92, 1.0, 0.34), rgba(0.80, 0.92, 1.0, 0)], [0, 1]),
-                startCenter: mid,
-                startRadius: 0,
-                endCenter: mid,
-                endRadius: petalWidth * 0.55,
-                options: []
-            )
-        }
-        ctx.restoreGState()
-
-        if !tiny {
-            // Hairline glass rim.
-            ctx.saveGState()
-            ctx.addPath(petal)
-            ctx.setStrokeColor(rgba(1, 1, 1, 0.42))
-            ctx.setLineWidth(max(0.5, side * 0.0035))
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            // Specular highlight near the tip.
-            let hl = CGPath(
-                ellipseIn: CGRect(x: petalLength * 0.56, y: petalWidth * 0.08, width: petalLength * 0.28, height: petalWidth * 0.17),
-                transform: [transform]
-            )
-            ctx.addPath(hl)
-            ctx.setFillColor(rgba(1, 1, 1, 0.36))
-            ctx.fillPath()
-        }
     }
 
-    // 3. Sculpted Skydive dart diving through the Blossom centre.
-    let dartScale = bodySize * 0.20
-    let dartTransform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: .pi * 0.80)
-    let dart = dartPath(scale: dartScale, transform: dartTransform)
-
+    // 3. Centered soft-cornered dark-navy diving dart recessed inside the cyan cloud.
+    let dart = centerDartPath(center: center, radius: blossomR)
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.008), blur: side * 0.03, color: rgba(0.30, 0.55, 1.0, 0.9))
+    ctx.setShadow(offset: CGSize(width: 0, height: -side * 0.004), blur: side * 0.012, color: rgba(0.08, 0.32, 0.64, 0.42))
     ctx.addPath(dart)
-    ctx.setFillColor(rgba(1, 1, 1, 0.98))
+    ctx.setFillColor(rgba(0.05, 0.14, 0.30, 0.94))
     ctx.fillPath()
     ctx.restoreGState()
 
     if !tiny {
-        // Bevel: shade one wing so the dart reads as sculpted, not flat.
         ctx.saveGState()
         ctx.addPath(dart)
         ctx.clip()
-        let noseDir = CGPoint(x: -sin(.pi * 0.80), y: cos(.pi * 0.80))
-        let side1 = CGPoint(x: center.x - noseDir.y * dartScale, y: center.y + noseDir.x * dartScale)
-        let side2 = CGPoint(x: center.x + noseDir.y * dartScale, y: center.y - noseDir.x * dartScale)
         ctx.drawLinearGradient(
-            gradient([rgba(0.78, 0.86, 1.0, 0), rgba(0.78, 0.86, 1.0, 0), rgba(0.55, 0.68, 0.98, 0.55)], [0, 0.5, 0.51]),
-            start: side1,
-            end: side2,
-            options: [.drawsAfterEndLocation]
-        )
-        ctx.restoreGState()
-
-        // Contrail streaming behind the dart.
-        let tail = CGPoint(x: center.x - noseDir.x * dartScale * 0.5, y: center.y - noseDir.y * dartScale * 0.5)
-        let trailEnd = CGPoint(x: center.x - noseDir.x * bodySize * 0.46, y: center.y - noseDir.y * bodySize * 0.46)
-        ctx.saveGState()
-        ctx.setLineCap(.round)
-        ctx.setLineWidth(side * 0.012)
-        ctx.setBlendMode(.screen)
-        ctx.move(to: tail)
-        ctx.addLine(to: trailEnd)
-        ctx.replacePathWithStrokedPath()
-        ctx.clip()
-        ctx.drawLinearGradient(
-            gradient([rgba(0.85, 0.93, 1.0, 0.75), rgba(0.85, 0.93, 1.0, 0)], [0, 1]),
-            start: tail,
-            end: trailEnd,
+            gradient([rgba(0.09, 0.24, 0.46, 0.55), rgba(0.04, 0.12, 0.28, 0.92)], [0, 1]),
+            start: CGPoint(x: center.x - blossomR * 0.20, y: center.y + blossomR * 0.22),
+            end: CGPoint(x: center.x + blossomR * 0.22, y: center.y - blossomR * 0.16),
             options: []
         )
         ctx.restoreGState()
     }
 
-    // 4. Top glass sheen.
+    ctx.restoreGState() // end cloud clip
+
+    // 4. Squircle top glass sheen + hairline rim.
     ctx.drawLinearGradient(
-        gradient([rgba(1, 1, 1, 0.20), rgba(1, 1, 1, 0)], [0, 1]),
+        gradient([rgba(1, 1, 1, 0.16), rgba(1, 1, 1, 0)], [0, 1]),
         start: CGPoint(x: center.x, y: body.maxY),
-        end: CGPoint(x: center.x, y: body.midY + bodySize * 0.12),
+        end: CGPoint(x: center.x, y: body.midY + bodySize * 0.14),
         options: []
     )
     ctx.restoreGState()
 
-    // 5. Hairline rim.
     ctx.addPath(squircle)
-    ctx.setStrokeColor(rgba(1, 1, 1, 0.22))
+    ctx.setStrokeColor(rgba(1, 1, 1, 0.24))
     ctx.setLineWidth(max(0.5, side * 0.0035))
     ctx.strokePath()
 }
@@ -319,7 +325,7 @@ func renderPNG(pixels: Int, to url: URL) throws {
     }
 }
 
-// MARK: - Iconset → icns
+// MARK: - Iconset -> icns
 
 let fm = FileManager.default
 let workDir = fm.temporaryDirectory.appendingPathComponent("SkydiveIcon-\(UUID().uuidString)", isDirectory: true)

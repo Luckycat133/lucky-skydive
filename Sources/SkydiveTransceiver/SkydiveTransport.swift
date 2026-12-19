@@ -18,11 +18,25 @@ public struct ProposedToolCall: Sendable, Identifiable {
     }
 }
 
+public struct UnparsedToolCall: Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let error: String
+
+    public init(id: String, name: String, error: String) {
+        self.id = id
+        self.name = name
+        self.error = error
+    }
+}
+
 public struct ModelTurnResponse: Sendable {
     public let assistantText: String
     public let reasoningText: String?
     public let toolCalls: [ProposedToolCall]
     public let inlineActions: [DesktopAction]
+    public let unparsedToolCalls: [UnparsedToolCall]
+    public let effectiveModel: String
     public let inputTokens: Int
     public let outputTokens: Int
     public let latencyMs: Double
@@ -32,6 +46,8 @@ public struct ModelTurnResponse: Sendable {
         reasoningText: String? = nil,
         toolCalls: [ProposedToolCall] = [],
         inlineActions: [DesktopAction] = [],
+        unparsedToolCalls: [UnparsedToolCall] = [],
+        effectiveModel: String = "",
         inputTokens: Int = 0,
         outputTokens: Int = 0,
         latencyMs: Double = 0
@@ -40,6 +56,8 @@ public struct ModelTurnResponse: Sendable {
         self.reasoningText = reasoningText
         self.toolCalls = toolCalls
         self.inlineActions = inlineActions
+        self.unparsedToolCalls = unparsedToolCalls
+        self.effectiveModel = effectiveModel
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.latencyMs = latencyMs
@@ -74,10 +92,11 @@ public actor VisionTurnClient {
     private let session: URLSession
     private var openAIMessages: [[String: Any]] = []
     private var anthropicMessages: [[String: Any]] = []
+    private var resolvedOpenAIModel: String?
 
     public init(profile: EngineProfile, apiKey: String) {
         self.profile = profile
-        self.apiKey = apiKey
+        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 90
         config.timeoutIntervalForResource = 180
@@ -87,6 +106,7 @@ public actor VisionTurnClient {
     public func resetHistory() {
         openAIMessages.removeAll()
         anthropicMessages.removeAll()
+        resolvedOpenAIModel = nil
     }
 
     public func sendTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
@@ -102,6 +122,7 @@ public actor VisionTurnClient {
 
     private func sendOpenAICompatibleTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
+        let viewportSize = input.frame.primaryViewportSize
 
         if openAIMessages.isEmpty {
             openAIMessages.append(["role": "system", "content": systemPrompt])
@@ -127,7 +148,7 @@ public actor VisionTurnClient {
             textHeader += "User request: \(prompt)\n\n"
         }
         textHeader += """
-        Display: \(Int(input.frame.pictureSize.width))x\(Int(input.frame.pictureSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
+        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
         Accessibility context:
         \(input.accessibilityText)
         """
@@ -141,82 +162,249 @@ public actor VisionTurnClient {
         ])
         openAIMessages.append(["role": "user", "content": contentBlocks])
 
-        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var activeModel = resolvedOpenAIModel ?? profile.model
+        let primaryRequest = try Self.buildOpenAIChatRequest(
+            profile: profile,
+            apiKey: apiKey,
+            messages: openAIMessages,
+            modelOverride: activeModel
+        )
+
+        var (data, response) = try await session.data(for: primaryRequest)
+        guard var http = response as? HTTPURLResponse else {
+            throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
+        }
+
+        if !(200...299).contains(http.statusCode),
+           let fallbackModel = Self.localVisionFallbackModel(
+               statusCode: http.statusCode,
+               responseBody: data,
+               baseURL: profile.baseURL,
+               attemptedModel: activeModel
+           ) {
+            let fallbackRequest = try Self.buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: apiKey,
+                messages: openAIMessages,
+                modelOverride: fallbackModel
+            )
+            let (retryData, retryResponse) = try await session.data(for: fallbackRequest)
+            if let retryHTTP = retryResponse as? HTTPURLResponse, (200...299).contains(retryHTTP.statusCode) {
+                data = retryData
+                http = retryHTTP
+                activeModel = fallbackModel
+                resolvedOpenAIModel = fallbackModel
+            } else {
+                // Keep original error if fallback didn't succeed, unless fallback gave a clearer one
+                if let retryHTTP = retryResponse as? HTTPURLResponse {
+                    data = retryData
+                    http = retryHTTP
+                    activeModel = fallbackModel
+                }
+            }
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            throw SkydiveError.providerError("HTTP \(http.statusCode) (\(activeModel)): \(errText.prefix(400))")
+        }
+
+        let elapsed = startTs.elapsedMilliseconds(to: SessionTimestamp())
+        let parsed = try Self.parseOpenAIChatCompletionResponse(
+            data: data,
+            pictureSize: viewportSize,
+            latencyMs: elapsed,
+            effectiveModel: activeModel
+        )
+        openAIMessages.append(parsed.rawMessage)
+        return parsed.response
+    }
+
+    public static func isLocalLoopbackEndpoint(_ baseURL: String) -> Bool {
+        guard let host = URLComponents(string: baseURL)?.host?.lowercased() else {
+            return baseURL.contains("127.0.0.1") || baseURL.contains("localhost")
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local")
+    }
+
+    /// On the local Gemini Web gateway (`127.0.0.1:18090`), `gemini-4-hydrogen` supports text+tools
+    /// but returns HTTP 502 ("The requested model or capability is unavailable.") for `image_url`
+    /// vision turns, whereas `gemini-4-auto` handles multimodal `image_url` + `tools` cleanly.
+    public static func localVisionFallbackModel(
+        statusCode: Int,
+        responseBody: Data,
+        baseURL: String,
+        attemptedModel: String
+    ) -> String? {
+        guard isLocalLoopbackEndpoint(baseURL) else { return nil }
+        guard [400, 404, 422, 502, 503].contains(statusCode) else { return nil }
+        guard attemptedModel != "gemini-4-auto" else { return nil }
+        let bodyLower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        let isCapabilityMismatch = bodyLower.contains("capability is unavailable")
+            || bodyLower.contains("model or capability")
+            || bodyLower.contains("unavailable")
+            || bodyLower.contains("image")
+            || bodyLower.contains("vision")
+            || bodyLower.contains("multimodal")
+            || bodyLower.contains("unsupported")
+        return isCapabilityMismatch ? "gemini-4-auto" : nil
+    }
+
+    public static func supportsOpenAIReasoningEffort(model: String, baseURL: String) -> Bool {
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowerModel.isEmpty else { return false }
+
+        let supportedPrefixes = [
+            "o1", "o3", "o4", "gpt-5",
+            "gemini-", "deepseek-r", "qwq", "qwen3", "claude-"
+        ]
+        if supportedPrefixes.contains(where: { lowerModel.hasPrefix($0) }) || lowerModel == "deepseek-reasoner" {
+            return true
+        }
+        if let slashIndex = lowerModel.lastIndex(of: "/") {
+            let slug = String(lowerModel[lowerModel.index(after: slashIndex)...])
+            if supportedPrefixes.contains(where: { slug.hasPrefix($0) }) || slug == "deepseek-reasoner" {
+                return true
+            }
+        }
+        // Local 127.0.0.1:18090 gateway accepts `reasoning_effort` on gemini-* models (verified HTTP 200 OK).
+        return lowerModel.contains("gpt-5") || lowerModel.contains("reasoner")
+    }
+
+    public static func reasoningEffortPayload(
+        for profile: EngineProfile,
+        modelOverride: String? = nil
+    ) -> [String: Any] {
+        let model = modelOverride ?? profile.model
+        guard let effortValue = profile.reasoningEffort.openAIReasoningEffortValue,
+              supportsOpenAIReasoningEffort(model: model, baseURL: profile.baseURL) else {
+            return [:]
+        }
+        return ["reasoning_effort": effortValue]
+    }
+
+    public static func anthropicThinkingPayload(
+        for effort: ReasoningEffort,
+        maxTokens: Int = 1200
+    ) -> [String: Any] {
+        guard let budget = effort.anthropicThinkingBudgetTokens else {
+            return ["max_tokens": maxTokens]
+        }
+        let effectiveMaxTokens = max(maxTokens, budget + 1200)
+        return [
+            "max_tokens": effectiveMaxTokens,
+            "thinking": [
+                "type": "enabled",
+                "budget_tokens": budget
+            ]
+        ]
+    }
+
+    public static func anthropicThinkingPayload(
+        for profile: EngineProfile,
+        maxTokens: Int = 1200
+    ) -> [String: Any] {
+        anthropicThinkingPayload(for: profile.reasoningEffort, maxTokens: maxTokens)
+    }
+
+    public static func buildOpenAIChatRequest(
+        profile: EngineProfile,
+        apiKey: String,
+        messages: [[String: Any]],
+        modelOverride: String? = nil
+    ) throws -> URLRequest {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
         guard let url = URL(string: endpointString) else {
             throw SkydiveError.invalidConfiguration("Invalid endpoint URL: \(endpointString)")
         }
 
+        let model = modelOverride ?? profile.model
         var body: [String: Any] = [
-            "model": profile.model,
-            "messages": openAIMessages,
+            "model": model,
+            "messages": messages,
             "tools": SkydiveToolSchemas.openAITools(forRealtime: false),
             "tool_choice": "auto",
             "max_tokens": 1200
         ]
-        if profile.reasoningEffort != .none,
-           (profile.model.hasPrefix("o1") || profile.model.hasPrefix("o3") || profile.model.hasPrefix("o4") || profile.model.contains("gpt-5")) {
-            body["reasoning_effort"] = profile.reasoningEffort.rawValue
+        for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
+            body[key] = value
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SkydiveError.wire("Non-HTTP response from \(endpointString)")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw SkydiveError.providerError("HTTP \(http.statusCode): \(errText.prefix(400))")
-        }
-
+    public static func parseOpenAIChatCompletionResponse(
+        data: Data,
+        pictureSize: CGSize,
+        latencyMs: Double = 0,
+        effectiveModel: String = ""
+    ) throws -> (response: ModelTurnResponse, rawMessage: [String: Any]) {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
               let first = choices.first,
-              let message = first["message"] as? [String: Any] else {
+              var message = first["message"] as? [String: Any] else {
             throw SkydiveError.wire("Malformed chat completion JSON response.")
         }
 
-        openAIMessages.append(message)
+        if message["role"] == nil {
+            message["role"] = "assistant"
+        }
 
-        let assistantText = (message["content"] as? String) ?? ""
+        let assistantText = extractMessageText(from: message["content"])
         let reasoningText = message["reasoning_content"] as? String ?? message["reasoning"] as? String
 
         var proposedCalls: [ProposedToolCall] = []
+        var unparsedCalls: [UnparsedToolCall] = []
         if let rawCalls = message["tool_calls"] as? [[String: Any]] {
             for call in rawCalls {
                 let callID = (call["id"] as? String) ?? UUID().uuidString
                 guard let fn = call["function"] as? [String: Any],
-                      let name = fn["name"] as? String else { continue }
-                let argStr = (fn["arguments"] as? String) ?? "{}"
-                let argDict = (try? JSONSerialization.jsonObject(with: Data(argStr.utf8))) as? [String: Any] ?? [:]
-                if let action = DesktopCommandParser.parseToolCall(name: name, arguments: argDict, pictureSize: input.frame.pictureSize) {
-                    proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: argStr))
+                      let name = fn["name"] as? String else {
+                    unparsedCalls.append(UnparsedToolCall(id: callID, name: "unknown", error: "Missing function object or name"))
+                    continue
+                }
+                let (argDict, rawArgStr) = decodeToolArguments(fn["arguments"])
+                if let action = parseToolCallCompatible(name: name, arguments: argDict, pictureSize: pictureSize) {
+                    proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawArgStr))
+                } else {
+                    unparsedCalls.append(UnparsedToolCall(
+                        id: callID,
+                        name: name,
+                        error: "Could not parse tool '\(name)' with arguments: \(rawArgStr.prefix(200))"
+                    ))
                 }
             }
         }
 
-        let inlineActions = proposedCalls.isEmpty ? extractSkydiveFencedCommands(from: assistantText, pictureSize: input.frame.pictureSize) : []
+        let inlineActions = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
+            ? extractInlineActions(from: assistantText, pictureSize: pictureSize)
+            : []
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["prompt_tokens"] as? Int) ?? 0
         let outTok = (usage?["completion_tokens"] as? Int) ?? 0
-        let elapsed = startTs.elapsedMilliseconds(to: SessionTimestamp())
+        let responseModel = (json["model"] as? String) ?? effectiveModel
 
-        return ModelTurnResponse(
+        let turn = ModelTurnResponse(
             assistantText: assistantText,
             reasoningText: reasoningText,
             toolCalls: proposedCalls,
             inlineActions: inlineActions,
+            unparsedToolCalls: unparsedCalls,
+            effectiveModel: responseModel,
             inputTokens: inTok,
             outputTokens: outTok,
-            latencyMs: elapsed
+            latencyMs: latencyMs
         )
+        return (turn, message)
     }
 
     private func pruneOldOpenAIImages() {
@@ -254,7 +442,8 @@ public actor VisionTurnClient {
         if let prompt = input.userPrompt, !prompt.isEmpty {
             textHeader += "User request: \(prompt)\n\n"
         }
-        textHeader += "Display: \(Int(input.frame.pictureSize.width))x\(Int(input.frame.pictureSize.height))\n\(input.accessibilityText)"
+        let viewportSize = input.frame.primaryViewportSize
+        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height))\n\(input.accessibilityText)"
         userBlocks.append(["type": "text", "text": textHeader])
         userBlocks.append([
             "type": "image",
@@ -272,13 +461,15 @@ public actor VisionTurnClient {
             throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": profile.model,
-            "max_tokens": 1200,
             "system": systemPrompt,
             "tools": SkydiveToolSchemas.anthropicTools(),
             "messages": anthropicMessages
         ]
+        for (key, value) in Self.anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+            body[key] = value
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -303,6 +494,7 @@ public actor VisionTurnClient {
         var textParts: [String] = []
         var thinkingParts: [String] = []
         var proposedCalls: [ProposedToolCall] = []
+        var unparsedCalls: [UnparsedToolCall] = []
 
         for block in content {
             let bType = block["type"] as? String
@@ -316,14 +508,18 @@ public actor VisionTurnClient {
                       let inputDict = block["input"] as? [String: Any] {
                 let rawData = try? JSONSerialization.data(withJSONObject: inputDict)
                 let rawStr = rawData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                if let action = DesktopCommandParser.parseToolCall(name: name, arguments: inputDict, pictureSize: input.frame.pictureSize) {
+                if let action = Self.parseToolCallCompatible(name: name, arguments: inputDict, pictureSize: viewportSize) {
                     proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawStr))
+                } else {
+                    unparsedCalls.append(UnparsedToolCall(id: callID, name: name, error: "Could not parse tool '\(name)'"))
                 }
             }
         }
 
         let fullText = textParts.joined(separator: "\n")
-        let inlineActions = proposedCalls.isEmpty ? extractSkydiveFencedCommands(from: fullText, pictureSize: input.frame.pictureSize) : []
+        let inlineActions = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
+            ? Self.extractInlineActions(from: fullText, pictureSize: viewportSize)
+            : []
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["input_tokens"] as? Int) ?? 0
         let outTok = (usage?["output_tokens"] as? Int) ?? 0
@@ -333,22 +529,454 @@ public actor VisionTurnClient {
             reasoningText: thinkingParts.isEmpty ? nil : thinkingParts.joined(separator: "\n"),
             toolCalls: proposedCalls,
             inlineActions: inlineActions,
+            unparsedToolCalls: unparsedCalls,
+            effectiveModel: profile.model,
             inputTokens: inTok,
             outputTokens: outTok,
             latencyMs: startTs.elapsedMilliseconds(to: SessionTimestamp())
         )
     }
 
-    private func extractSkydiveFencedCommands(from text: String, pictureSize: CGSize) -> [DesktopAction] {
-        guard text.contains("```skydive") else { return [] }
-        let segments = text.components(separatedBy: "```skydive")
-        var all: [DesktopAction] = []
-        for seg in segments.dropFirst() {
-            if let endRange = seg.range(of: "```") {
-                let block = String(seg[..<endRange.lowerBound])
-                all.append(contentsOf: DesktopCommandParser.parseLines(block, pictureSize: pictureSize))
+    // MARK: - Tool & Inline DSL Parsing Helpers
+
+    public static func parseToolCallCompatible(
+        name: String,
+        arguments: [String: Any],
+        pictureSize: CGSize
+    ) -> DesktopAction? {
+        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if normalizedName == "task_complete" || normalizedName == "complete_task" {
+            let summary = (arguments["summary"] as? String)
+                ?? (arguments["message"] as? String)
+                ?? (arguments["result"] as? String)
+            return .stop(summary: summary)
+        }
+
+        if normalizedName == "draw_on_screen" || normalizedName == "annotate_screen" || normalizedName == "draw" {
+            let rawKind = ((arguments["kind"] as? String) ?? (arguments["shape"] as? String) ?? (arguments["type"] as? String) ?? "box")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+
+            if rawKind == "freehand" || rawKind == "pen" {
+                var inkArgs = arguments
+                inkArgs["tool"] = "pen"
+                if let action = DesktopCommandParser.parseToolCall(name: "ink_stroke", arguments: inkArgs, pictureSize: pictureSize) {
+                    return action
+                }
+            }
+
+            if rawKind == "arrow" {
+                if let x1 = num(arguments["x1"] ?? arguments["x"] ?? arguments["from_x"]),
+                   let y1 = num(arguments["y1"] ?? arguments["y"] ?? arguments["from_y"]),
+                   let x2 = num(arguments["x2"] ?? arguments["to_x"]),
+                   let y2 = num(arguments["y2"] ?? arguments["to_y"]) {
+                    let dx = x2 - x1
+                    let dy = y2 - y1
+                    let len = hypot(dx, dy)
+                    var pts = [CGPoint(x: x1, y: y1), CGPoint(x: x2, y: y2)]
+                    if len > 8 {
+                        let ux = dx / len
+                        let uy = dy / len
+                        let headLen = min(18.0, max(10.0, len * 0.24))
+                        let wing = headLen * 0.52
+                        let pLeft = CGPoint(x: x2 - ux * headLen - uy * wing, y: y2 - uy * headLen + ux * wing)
+                        let pRight = CGPoint(x: x2 - ux * headLen + uy * wing, y: y2 - uy * headLen - ux * wing)
+                        pts.append(contentsOf: [pLeft, CGPoint(x: x2, y: y2), pRight])
+                    }
+                    return .draw(DesktopDrawing(
+                        id: (arguments["id"] as? String) ?? UUID().uuidString,
+                        kind: .polyline,
+                        points: pts,
+                        color: arguments["color"] as? String,
+                        fillColor: arguments["fill"] as? String,
+                        strokeColor: arguments["stroke"] as? String,
+                        width: num(arguments["width"]) ?? 3.5,
+                        text: arguments["text"] as? String,
+                        pictureSize: pictureSize
+                    ))
+                }
+            }
+
+            // Normalize draw_on_screen shape/x/y/width/height into annotate_screen schema
+            var adapted = arguments
+            adapted["kind"] = rawKind
+            if adapted["x1"] == nil, let x = num(adapted["x"]) {
+                adapted["x1"] = x
+            }
+            if adapted["y1"] == nil, let y = num(adapted["y"]) {
+                adapted["y1"] = y
+            }
+            if rawKind == "circle" {
+                if adapted["radius"] == nil, let w = num(adapted["width"]) {
+                    adapted["radius"] = max(8.0, w * 0.5)
+                }
+            } else if adapted["x2"] == nil || adapted["y2"] == nil,
+                      let x1 = num(adapted["x1"]),
+                      let y1 = num(adapted["y1"]),
+                      let w = num(adapted["width"]),
+                      let h = num(adapted["height"]) {
+                adapted["x2"] = x1 + w
+                adapted["y2"] = y1 + h
+            }
+            return DesktopCommandParser.parseToolCall(name: "annotate_screen", arguments: adapted, pictureSize: pictureSize)
+        }
+
+        return DesktopCommandParser.parseToolCall(name: normalizedName, arguments: arguments, pictureSize: pictureSize)
+    }
+
+    /// Extracts inline desktop actions from `message.content` when native `tool_calls` were not emitted:
+    /// 1. ` ```skydive ... ``` ` fenced DSL blocks (supporting both Skydive line syntax & function calls)
+    /// 2. Generic/unlabeled fenced blocks (` ``` ... ``` `, ` ```dsl ... ``` `) containing valid commands
+    /// 3. ` ```json ... ``` ` fenced blocks containing `{"name":..., "arguments":...}` or tool arrays
+    /// 4. Unambiguous function-call lines (`draw_on_screen(...)`, `click(...)`, `task_complete(...)`)
+    ///    or coordinate-bearing DSL lines in mixed prose (without false-matching English sentences).
+    public static func extractInlineActions(from text: String, pictureSize: CGSize) -> [DesktopAction] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var actions: [DesktopAction] = []
+        var fencedRanges: [Range<String.Index>] = []
+
+        // Parse fenced code blocks first
+        var searchStart = trimmed.startIndex
+        while let openRange = trimmed.range(of: "```", range: searchStart..<trimmed.endIndex) {
+            guard let closeRange = trimmed.range(of: "```", range: openRange.upperBound..<trimmed.endIndex) else {
+                break
+            }
+            fencedRanges.append(openRange.lowerBound..<closeRange.upperBound)
+            let inner = String(trimmed[openRange.upperBound..<closeRange.lowerBound])
+            let firstNewline = inner.firstIndex(of: "\n")
+            let langTag = firstNewline.map { String(inner[..<$0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            let body = firstNewline.map { String(inner[inner.index(after: $0)...]) } ?? inner
+
+            if langTag == "json" {
+                actions.append(contentsOf: parseJSONToolCallsBlock(body, pictureSize: pictureSize))
+            } else if langTag == "skydive" || langTag == "dsl" || langTag.isEmpty || langTag == "text" || langTag == "plaintext" {
+                for rawLine in body.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("//") else { continue }
+                    if let fnAction = parseFunctionStyleCall(line, pictureSize: pictureSize) {
+                        actions.append(fnAction)
+                    } else if let lineAction = DesktopCommandParser.parseSingleLine(line, pictureSize: pictureSize) {
+                        actions.append(lineAction)
+                    }
+                }
+            }
+            searchStart = closeRange.upperBound
+        }
+
+        // Also scan non-fenced text for unambiguous function calls (`draw_on_screen(...)`, `click(...)`,
+        // `task_complete(...)`) and unambiguous coordinate-bearing DSL lines in mixed prose.
+        var outsideText = ""
+        var cursor = trimmed.startIndex
+        for range in fencedRanges {
+            if cursor < range.lowerBound {
+                outsideText.append(contentsOf: trimmed[cursor..<range.lowerBound])
+                outsideText.append("\n")
+            }
+            cursor = range.upperBound
+        }
+        if cursor < trimmed.endIndex {
+            outsideText.append(contentsOf: trimmed[cursor..<trimmed.endIndex])
+        }
+
+        for rawLine in outsideText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if let fnAction = parseFunctionStyleCall(line, pictureSize: pictureSize) {
+                actions.append(fnAction)
+            } else if isUnambiguousStandaloneDSLLine(line),
+                      let lineAction = DesktopCommandParser.parseSingleLine(line, pictureSize: pictureSize) {
+                actions.append(lineAction)
             }
         }
-        return all
+
+        return actions
+    }
+
+    private static func isUnambiguousStandaloneDSLLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        if lower.hasPrefix("move") || lower.hasPrefix("scroll") || lower.hasPrefix("drag ") {
+            return line.contains(",")
+        }
+        if lower.hasPrefix("click ") || lower.hasPrefix("doubleclick ") || lower.hasPrefix("tripleclick ") || lower.hasPrefix("rightclick ") {
+            return line.contains(",")
+        }
+        if lower.hasPrefix("circle ") || lower.hasPrefix("box ") || lower.hasPrefix("rect ") || lower.hasPrefix("fill ") || lower.hasPrefix("platter ") || lower.hasPrefix("polyline ") {
+            return line.contains(",")
+        }
+        if lower.hasPrefix("label ") {
+            return line.contains(",") && line.contains(":")
+        }
+        if lower.hasPrefix("hotkey ") || lower.hasPrefix("symbolic_hotkey ") || lower.hasPrefix("clearannotations") || lower.hasPrefix("clear_annotations") {
+            return true
+        }
+        return false
+    }
+
+    private static func parseJSONToolCallsBlock(_ raw: String, pictureSize: CGSize) -> [DesktopAction] {
+        let cleaned = extractBalancedJSON(from: raw)
+        guard let data = cleaned.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+
+        let items: [[String: Any]]
+        if let dict = parsed as? [String: Any] {
+            if let list = dict["tool_calls"] as? [[String: Any]] {
+                items = list
+            } else {
+                items = [dict]
+            }
+        } else if let arr = parsed as? [[String: Any]] {
+            items = arr
+        } else {
+            return []
+        }
+
+        var out: [DesktopAction] = []
+        for item in items {
+            if let fn = item["function"] as? [String: Any], let name = fn["name"] as? String {
+                let (args, _) = decodeToolArguments(fn["arguments"])
+                if let action = parseToolCallCompatible(name: name, arguments: args, pictureSize: pictureSize) {
+                    out.append(action)
+                }
+            } else if let name = (item["name"] as? String) ?? (item["tool"] as? String) {
+                let rawArgs = item["arguments"] ?? item["args"] ?? item["input"] ?? item
+                let (args, _) = decodeToolArguments(rawArgs)
+                if let action = parseToolCallCompatible(name: name, arguments: args, pictureSize: pictureSize) {
+                    out.append(action)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func parseFunctionStyleCall(_ line: String, pictureSize: CGSize) -> DesktopAction? {
+        // Match `tool_name(key=value, ...)` either alone on a line or embedded after prose
+        let pattern = #"([A-Za-z_][A-Za-z0-9_]*)\(([^()\n]*)\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let nameRange = Range(match.range(at: 1), in: line),
+              let argsRange = Range(match.range(at: 2), in: line) else {
+            return nil
+        }
+
+        let name = String(line[nameRange])
+        let supportedNames: Set<String> = [
+            "draw_on_screen", "annotate_screen", "draw",
+            "click", "click_mouse", "move", "move_mouse",
+            "drag", "drag_mouse", "scroll", "scroll_screen",
+            "type_text", "text", "press_key", "press", "hotkey",
+            "wait", "sleep", "clear_annotations", "switch_display",
+            "memory_note", "task_complete", "complete_task", "finish_task", "stop"
+        ]
+        guard supportedNames.contains(name.lowercased()) else { return nil }
+
+        let argsRaw = String(line[argsRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var dict: [String: Any] = [:]
+
+        if argsRaw.hasPrefix("{") && argsRaw.hasSuffix("}"),
+           let data = argsRaw.data(using: .utf8),
+           let jsonDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            dict = jsonDict
+        } else if !argsRaw.isEmpty {
+            let parts = splitKeyValueArguments(argsRaw)
+            var positional: [String] = []
+            for part in parts {
+                if let eq = part.firstIndex(of: "=") {
+                    let k = String(part[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let vRaw = String(part[part.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    dict[k] = parseScalarLiteral(vRaw)
+                } else {
+                    positional.append(part.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+            if !positional.isEmpty {
+                let lowerName = name.lowercased()
+                if (lowerName == "click" || lowerName == "click_mouse" || lowerName == "move" || lowerName == "move_mouse"),
+                   positional.count >= 2 {
+                    dict["x"] = parseScalarLiteral(positional[0])
+                    dict["y"] = parseScalarLiteral(positional[1])
+                } else if (lowerName == "task_complete" || lowerName == "complete_task" || lowerName == "finish_task" || lowerName == "stop"),
+                          let first = positional.first {
+                    dict["summary"] = parseScalarLiteral(first)
+                } else if (lowerName == "type_text" || lowerName == "text"), let first = positional.first {
+                    dict["text"] = parseScalarLiteral(first)
+                }
+            }
+        }
+
+        return parseToolCallCompatible(name: name, arguments: dict, pictureSize: pictureSize)
+    }
+
+    private static func splitKeyValueArguments(_ raw: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var quoteChar: Character?
+        var escaped = false
+        var bracketDepth = 0
+
+        for ch in raw {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && quoteChar != nil {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if let q = quoteChar {
+                current.append(ch)
+                if ch == q { quoteChar = nil }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                quoteChar = ch
+                current.append(ch)
+            } else if ch == "[" || ch == "{" {
+                bracketDepth += 1
+                current.append(ch)
+            } else if ch == "]" || ch == "}" {
+                bracketDepth = max(0, bracketDepth - 1)
+                current.append(ch)
+            } else if ch == "," && bracketDepth == 0 {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            parts.append(current)
+        }
+        return parts
+    }
+
+    private static func parseScalarLiteral(_ raw: String) -> Any {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"")) || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")),
+           trimmed.count >= 2 {
+            return String(trimmed.dropFirst().dropLast())
+        }
+        if trimmed.lowercased() == "true" { return true }
+        if trimmed.lowercased() == "false" { return false }
+        if let i = Int(trimmed) { return i }
+        if let d = Double(trimmed) { return d }
+        if (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) || (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            return obj
+        }
+        return trimmed
+    }
+
+    private static func decodeToolArguments(_ raw: Any?) -> ([String: Any], String) {
+        if let dict = raw as? [String: Any] {
+            let data = try? JSONSerialization.data(withJSONObject: dict)
+            let str = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return (dict, str)
+        }
+        if let str = raw as? String {
+            let cleaned = extractBalancedJSON(from: str)
+            if let data = cleaned.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return (dict, cleaned)
+            }
+            return ([:], str)
+        }
+        return ([:], "{}")
+    }
+
+    private static func extractMessageText(from content: Any?) -> String {
+        if let s = content as? String {
+            return s
+        }
+        if let blocks = content as? [[String: Any]] {
+            return blocks.compactMap { block in
+                if let text = block["text"] as? String { return text }
+                return nil
+            }.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private static func extractBalancedJSON(from text: String) -> String {
+        var candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = candidate.range(of: "```"),
+           let close = candidate.range(of: "```", range: open.upperBound..<candidate.endIndex) {
+            let inner = String(candidate[open.upperBound..<close.lowerBound])
+            if let nl = inner.firstIndex(of: "\n") {
+                let firstLine = String(inner[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if firstLine.isEmpty || firstLine == "json" {
+                    candidate = String(inner[inner.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        guard let start = candidate.firstIndex(where: { $0 == "{" || $0 == "[" }) else {
+            return candidate
+        }
+        let openChar = candidate[start]
+        let closeChar: Character = openChar == "{" ? "}" : "]"
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = start
+        while idx < candidate.endIndex {
+            let ch = candidate[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == openChar {
+                    depth += 1
+                } else if ch == closeChar {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(candidate[start...idx])
+                    }
+                }
+            }
+            idx = candidate.index(after: idx)
+        }
+        return candidate
+    }
+
+    private static func num(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let s = any as? String { return Double(s) }
+        return nil
+    }
+}
+
+/// Monotonic generation guard ensuring an older asynchronous session teardown
+/// cannot stop newly started capture or recording streams after a rapid restart.
+public struct SessionTeardownGuard: Sendable, Equatable {
+    public private(set) var currentGeneration: UInt64
+
+    public init(initialGeneration: UInt64 = 0) {
+        self.currentGeneration = initialGeneration
+    }
+
+    @discardableResult
+    public mutating func advance() -> UInt64 {
+        currentGeneration &+= 1
+        return currentGeneration
+    }
+
+    public func shouldExecuteTeardown(forCapturedGeneration capturedGeneration: UInt64) -> Bool {
+        capturedGeneration == currentGeneration
     }
 }

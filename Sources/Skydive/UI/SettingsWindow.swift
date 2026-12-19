@@ -51,28 +51,45 @@ struct SkydiveSettingsView: View {
     @Bindable var session: DesktopSession
     var onOpenOnboarding: () -> Void
 
-    @State private var selectedPage: SettingsPage = .general
+    @State private var selectedPage: SettingsPage? = .general
     @State private var showResetMemoryAlert = false
 
+    private var activePage: SettingsPage {
+        selectedPage ?? .general
+    }
+
     var body: some View {
-        NavigationSplitView {
-            List(SettingsPage.allCases, selection: $selectedPage) { page in
-                HStack(spacing: 10) {
-                    Image(systemName: page.icon)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 24, height: 24)
-                        .background(page.iconTint.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    Text(page.title)
-                        .font(.system(size: 13, weight: .medium))
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            List(selection: Binding<SettingsPage?>(
+                get: { activePage },
+                set: { newValue in
+                    if let newValue {
+                        selectedPage = newValue
+                    }
                 }
-                .padding(.vertical, 2)
-                .tag(page)
+            )) {
+                ForEach(SettingsPage.allCases) { page in
+                    HStack(spacing: 10) {
+                        Image(systemName: page.icon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(page.iconTint.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Text(page.title)
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel(page.title)
+                    .tag(page)
+                }
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 196, max: 220)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 230)
         } detail: {
             Group {
-                switch selectedPage {
+                switch activePage {
                 case .general:
                     GeneralSettingsTab(session: session, onOpenOnboarding: onOpenOnboarding, showResetMemoryAlert: $showResetMemoryAlert)
                 case .localMac:
@@ -85,7 +102,7 @@ struct SkydiveSettingsView: View {
                     AppearanceSettingsTab(session: session)
                 }
             }
-            .navigationTitle(selectedPage.title)
+            .navigationTitle(activePage.title)
         }
         .frame(minWidth: 740, minHeight: 540)
         .alert("Reset Skydive's Memory?", isPresented: $showResetMemoryAlert) {
@@ -344,7 +361,7 @@ private struct RuntimeDiagnosticsSection: View {
                     .textSelection(.enabled)
             }
 
-            Toggle("Show Skydive in Dock (live 7-petal Blossom icon)", isOn: Binding(
+            Toggle("Show Skydive in Dock (live 6-petal Blossom icon)", isOn: Binding(
                 get: { session.preferences.showInDock },
                 set: { val in
                     session.preferences.showInDock = val
