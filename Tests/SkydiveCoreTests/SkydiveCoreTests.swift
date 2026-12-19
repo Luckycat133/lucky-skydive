@@ -4,10 +4,12 @@ import CoreGraphics
 import DesktopCapture
 import DesktopControl
 import Foundation
+import ImageIO
 import Metal
 import SkydiveSupport
 import SkydiveTransceiver
 import SkyPermissions
+import UniformTypeIdentifiers
 import XCTest
 
 final class SkydiveCoreTests: XCTestCase {
@@ -2354,6 +2356,611 @@ final class SkydiveWorker4CTests: XCTestCase {
             let lib = try device.makeLibrary(source: source, options: nil)
             XCTAssertNotNil(lib.makeFunction(name: spec.vertex), "Missing vertex fn \(spec.vertex) in \(spec.file)")
             XCTAssertNotNil(lib.makeFunction(name: spec.fragment), "Missing fragment fn \(spec.fragment) in \(spec.file)")
+        }
+    }
+}
+
+/// Comprehensive verification suite for Swarm Wave 5 deliverables:
+/// 1) Composer attachments (`ComposerAttachment`, `ComposerAttachmentQueue`, `SessionUsageSummary`, `VisionTurnClient` multimodal payloads)
+/// 2) `AXTreeCache`, `SkydiveWindowPin`, `WindowPinResolver`, window-pinned capture & coordinate mapping
+/// 3) `SkyPermissions` matched-geometry arc/radius interpolation, `FolderGuideInstruction`, `SystemSettingsApp` context & auth heuristics
+/// 4) Real Apple Silicon GPU compilation + render pipeline validation for all 5 Metal shaders
+final class SkydiveSwarmVerificationTests: XCTestCase {
+
+    // MARK: - Helper: Synthetic PNG Generator
+
+    private func makeSyntheticPNG(width: Int, height: Int, hasAlpha: Bool = true) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = hasAlpha
+            ? CGImageAlphaInfo.premultipliedLast.rawValue
+            : CGImageAlphaInfo.noneSkipLast.rawValue
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.setFillColor(CGColor(red: 0.21, green: 0.40, blue: 0.94, alpha: hasAlpha ? 0.65 : 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+
+    private func decodedImageDimensions(_ data: Data) -> CGSize? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        return CGSize(width: w, height: h)
+    }
+
+    // MARK: - 1. ComposerAttachment, ComposerAttachmentQueue & SessionUsageSummary
+
+    func testComposerAttachmentImageDownscalingTextTruncationAndClassification() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-attachments-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1a. Oversized RGBA PNG (2000x1000) -> downscaled max 1280px JPEG with flattened alpha
+        let bigPNG = try makeSyntheticPNG(width: 2000, height: 1000, hasAlpha: true)
+        let imgURL = tempDir.appendingPathComponent("hero.png")
+        try bigPNG.write(to: imgURL)
+
+        let imgAttachment = try XCTUnwrap(ComposerAttachment.fromFileURL(imgURL))
+        XCTAssertEqual(imgAttachment.kind, .image)
+        XCTAssertTrue(imgAttachment.isImage)
+        XCTAssertEqual(imgAttachment.mimeType, "image/jpeg")
+        XCTAssertEqual(imgAttachment.displayName, "hero.png")
+        let jpegData = try XCTUnwrap(imgAttachment.imageJPEGData)
+        XCTAssertEqual(imgAttachment.byteCount, jpegData.count)
+        XCTAssertNotNil(imgAttachment.base64JPEG)
+        let dims = try XCTUnwrap(decodedImageDimensions(jpegData))
+        XCTAssertEqual(Int(dims.width), 1280)
+        XCTAssertEqual(Int(dims.height), 640)
+
+        // 1b. In-memory image attachment with fallback name
+        let memImg = try XCTUnwrap(ComposerAttachment.fromImageData(bigPNG, name: "   "))
+        XCTAssertEqual(memImg.displayName, "Image.jpg")
+        XCTAssertEqual(memImg.kind, .image)
+        XCTAssertNil(memImg.fileURL)
+
+        // 1c. Large multi-byte UTF-8 text file (> 16 KB) -> boundary-safe truncation <= 16 KB
+        let bigText = String(repeating: "空降Skydive🚀\n", count: 2200)
+        let textURL = tempDir.appendingPathComponent("notes.md")
+        try bigText.write(to: textURL, atomically: true, encoding: .utf8)
+
+        let textAttachment = try XCTUnwrap(ComposerAttachment.fromFileURL(textURL))
+        XCTAssertEqual(textAttachment.kind, .textFile)
+        XCTAssertTrue(textAttachment.isText)
+        let preview = try XCTUnwrap(textAttachment.textPreview)
+        XCTAssertLessThanOrEqual(preview.utf8.count, ComposerAttachment.maxTextPreviewBytes)
+        XCTAssertGreaterThan(preview.utf8.count, 15_000)
+        XCTAssertGreaterThan(textAttachment.byteCount, preview.utf8.count)
+
+        // 1d. Binary file with NUL bytes -> classified as `.file` with nil textPreview
+        let binURL = tempDir.appendingPathComponent("archive.bin")
+        try Data([0x00, 0x01, 0x02, 0xFF, 0x00, 0x42]).write(to: binURL)
+        let binAttachment = try XCTUnwrap(ComposerAttachment.fromFileURL(binURL))
+        XCTAssertEqual(binAttachment.kind, .file)
+        XCTAssertNil(binAttachment.textPreview)
+        XCTAssertNil(binAttachment.imageJPEGData)
+        XCTAssertEqual(binAttachment.byteCount, 6)
+
+        // 1e. Directory URL is rejected; empty text snippet is rejected
+        XCTAssertNil(ComposerAttachment.fromFileURL(tempDir))
+        XCTAssertNil(ComposerAttachment.fromTextSnippet("   \n\t "))
+
+        let snippet = try XCTUnwrap(ComposerAttachment.fromTextSnippet("let x = 42", name: "code.swift"))
+        XCTAssertEqual(snippet.kind, .textFile)
+        XCTAssertEqual(snippet.displayName, "code.swift")
+        XCTAssertEqual(snippet.textPreview, "let x = 42")
+    }
+
+    func testComposerAttachmentQueueLimitsDedupRemoveAndDrain() {
+        var queue = ComposerAttachmentQueue(maxCount: 3, maxTotalBytes: 1_000)
+        let urlA = URL(fileURLWithPath: "/tmp/skydive-a.txt")
+        let urlB = URL(fileURLWithPath: "/tmp/skydive-b.txt")
+        let urlC = URL(fileURLWithPath: "/tmp/skydive-c.txt")
+        let urlD = URL(fileURLWithPath: "/tmp/skydive-d.txt")
+
+        let a1 = ComposerAttachment(kind: .textFile, displayName: "a.txt", mimeType: "text/plain", byteCount: 300, fileURL: urlA, textPreview: "a")
+        let aDupURL = ComposerAttachment(kind: .textFile, displayName: "a.txt", mimeType: "text/plain", byteCount: 300, fileURL: urlA, textPreview: "a2")
+        let b = ComposerAttachment(kind: .textFile, displayName: "b.txt", mimeType: "text/plain", byteCount: 300, fileURL: urlB, textPreview: "b")
+        let tooBig = ComposerAttachment(kind: .file, displayName: "huge.bin", mimeType: "application/octet-stream", byteCount: 500, fileURL: urlC)
+        let c = ComposerAttachment(kind: .textFile, displayName: "c.txt", mimeType: "text/plain", byteCount: 300, fileURL: urlC, textPreview: "c")
+        let d = ComposerAttachment(kind: .textFile, displayName: "d.txt", mimeType: "text/plain", byteCount: 50, fileURL: urlD, textPreview: "d")
+
+        XCTAssertEqual(queue.add(a1), .added)
+        XCTAssertEqual(queue.add(a1), .duplicate)
+        XCTAssertEqual(queue.add(aDupURL), .duplicate)
+        XCTAssertEqual(queue.add(b), .added)
+        XCTAssertEqual(queue.add(tooBig), .maxTotalBytesReached(maxTotalBytes: 1_000))
+        XCTAssertEqual(queue.add(c), .added)
+        XCTAssertEqual(queue.add(d), .maxCountReached(maxCount: 3))
+        XCTAssertEqual(queue.count, 3)
+        XCTAssertEqual(queue.totalByteCount, 900)
+
+        queue.remove(id: b.id)
+        XCTAssertEqual(queue.count, 2)
+        XCTAssertEqual(queue.totalByteCount, 600)
+
+        let drained = queue.drain()
+        XCTAssertEqual(drained.map(\.id), [a1.id, c.id])
+        XCTAssertTrue(queue.isEmpty)
+
+        // Default constants match spec (max 6 attachments, max 12 MB total)
+        XCTAssertEqual(ComposerAttachmentQueue.defaultMaxCount, 6)
+        XCTAssertEqual(ComposerAttachmentQueue.defaultMaxTotalBytes, 12 * 1024 * 1024)
+    }
+
+    func testVisionTurnClientMultimodalAttachmentPayloadsOpenAIAndAnthropic() throws {
+        let png = try makeSyntheticPNG(width: 64, height: 64, hasAlpha: false)
+        let imgAtt = try XCTUnwrap(ComposerAttachment.fromImageData(png, name: "diagram.png"))
+        let textAtt = ComposerAttachment(
+            kind: .textFile,
+            displayName: "spec \"v1\" & notes.txt",
+            mimeType: "text/plain",
+            byteCount: 20_000,
+            fileURL: URL(fileURLWithPath: "/tmp/spec.txt"),
+            textPreview: "Line 1\nLine 2"
+        )
+        let binAtt = ComposerAttachment(
+            kind: .file,
+            displayName: "blob.dat",
+            mimeType: "application/octet-stream",
+            byteCount: 2048,
+            fileURL: URL(fileURLWithPath: "/tmp/blob.dat")
+        )
+
+        let frame = CapturedFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            pictureSize: CGSize(width: 1440, height: 900),
+            displayBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            displayID: 1,
+            displayUUID: "MAIN-DISPLAY",
+            cursorLocation: CGPoint(x: 500, y: 300)
+        )
+
+        let input: VisionTurnInput = VisionTurnInput(
+            userPrompt: "Inspect the attached files",
+            frame: frame,
+            accessibilityText: "Focused: Finder",
+            attachments: [imgAtt, textAtt, binAtt]
+        )
+
+        // 1. OpenAI user content blocks: header text + live screenshot + attached image_url + 2 attached_file text blocks
+        let openAIBlocks = VisionTurnClient.buildOpenAIUserContentBlocks(for: input)
+        XCTAssertEqual(openAIBlocks.count, 5)
+        let headerText = try XCTUnwrap(openAIBlocks[0]["text"] as? String)
+        XCTAssertTrue(headerText.contains("Inspect the attached files"))
+        XCTAssertTrue(headerText.contains("diagram.png"))
+
+        XCTAssertEqual(openAIBlocks[1]["type"] as? String, "image_url")
+        XCTAssertEqual(openAIBlocks[2]["type"] as? String, "image_url")
+        let attachedImageObj = try XCTUnwrap(openAIBlocks[2]["image_url"] as? [String: Any])
+        let attachedImageURL = try XCTUnwrap(attachedImageObj["url"] as? String)
+        XCTAssertTrue(attachedImageURL.hasPrefix("data:image/jpeg;base64,"))
+        XCTAssertTrue(attachedImageURL.contains(try XCTUnwrap(imgAtt.base64JPEG)))
+
+        let textBlock = try XCTUnwrap(openAIBlocks[3]["text"] as? String)
+        XCTAssertTrue(textBlock.contains("<attached_file name=\"spec &quot;v1&quot; &amp; notes.txt\">"))
+        XCTAssertTrue(textBlock.contains("Line 1\nLine 2"))
+        XCTAssertTrue(textBlock.contains("[Truncated at 16 KB of"))
+        XCTAssertTrue(textBlock.contains("</attached_file>"))
+
+        let binBlock = try XCTUnwrap(openAIBlocks[4]["text"] as? String)
+        XCTAssertTrue(binBlock.contains("<attached_file name=\"blob.dat\">"))
+        XCTAssertTrue(binBlock.contains("Binary file: application/octet-stream"))
+
+        // 2. Anthropic user content blocks + request serialization
+        let anthropicBlocks = VisionTurnClient.buildAnthropicUserContentBlocks(for: input)
+        XCTAssertEqual(anthropicBlocks.count, 5)
+        XCTAssertEqual(anthropicBlocks[1]["type"] as? String, "image")
+        XCTAssertEqual(anthropicBlocks[2]["type"] as? String, "image")
+        let anthSrc = try XCTUnwrap(anthropicBlocks[2]["source"] as? [String: Any])
+        XCTAssertEqual(anthSrc["media_type"] as? String, "image/jpeg")
+        XCTAssertEqual(anthSrc["data"] as? String, imgAtt.base64JPEG)
+        let anthText = try XCTUnwrap(anthropicBlocks[3]["text"] as? String)
+        XCTAssertTrue(anthText.contains("<attached_file name=\"spec &quot;v1&quot; &amp; notes.txt\">"))
+
+        let anthProfile = EngineProfile(
+            name: "Claude",
+            provider: .anthropic,
+            baseURL: "https://api.anthropic.com/v1",
+            model: "claude-sonnet-4-20250514",
+            reasoningEffort: .medium
+        )
+        let anthReq = try VisionTurnClient.buildAnthropicMessagesRequest(
+            profile: anthProfile,
+            apiKey: "test-key",
+            systemPrompt: "Control macOS.",
+            messages: [["role": "user", "content": anthropicBlocks]]
+        )
+        XCTAssertEqual(anthReq.url?.absoluteString, "https://api.anthropic.com/v1/messages")
+        let anthBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(anthReq.httpBody)) as? [String: Any])
+        let msgs = try XCTUnwrap(anthBody["messages"] as? [[String: Any]])
+        let firstContent = try XCTUnwrap(msgs.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(firstContent.count, 5)
+    }
+
+    func testSessionUsageSummaryFormattingAndFactory() {
+        let idle = SessionUsageSummary(turns: 0, inputTokens: 0, outputTokens: 0, modelName: "openai/gpt-5")
+        XCTAssertEqual(idle.shortModelName, "gpt-5")
+        XCTAssertEqual(idle.badgeLabel, "gpt-5 · Ready")
+
+        let active = SessionUsageSummary(
+            turns: 4,
+            inputTokens: 10_200,
+            outputTokens: 2_300,
+            cachedTokens: 4_500,
+            estimatedActiveSeconds: 125,
+            modelName: "gemini-4-auto"
+        )
+        XCTAssertEqual(active.totalTokens, 12_500)
+        XCTAssertEqual(active.formattedTotalTokens, "12.5K")
+        XCTAssertEqual(active.formattedActiveDuration, "2m 5s")
+        XCTAssertEqual(active.badgeLabel, "4 turns · 12.5K tok · 4.5K cached")
+
+        let singleTurn = SessionUsageSummary(
+            turns: 1,
+            inputTokens: 400,
+            outputTokens: 200,
+            cachedTokens: 0,
+            estimatedActiveSeconds: 38,
+            modelName: ""
+        )
+        XCTAssertEqual(singleTurn.shortModelName, "Model")
+        XCTAssertEqual(singleTurn.badgeLabel, "1 turn · 600 tok · 38s")
+
+        var stats = EngineStatisticsSnapshot()
+        stats.turns = 2
+        stats.inputTokens = 1_000_000
+        stats.outputTokens = 250_000
+        let fromStats = SessionUsageSummary.from(statistics: stats, modelName: "anthropic/claude-opus-4", cachedTokens: 0, estimatedActiveSeconds: 3660)
+        XCTAssertEqual(fromStats.shortModelName, "claude-opus-4")
+        XCTAssertEqual(fromStats.formattedTotalTokens, "1.25M")
+        XCTAssertEqual(fromStats.formattedActiveDuration, "1h 01m")
+    }
+
+    // MARK: - 2. AXTreeCache, SkydiveWindowPin & Window-Pinned Capture
+
+    func testAXTreeCacheTTLHitMissFocusChangeAndInvalidation() {
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: TimeInterval = 100.0
+            var now: TimeInterval {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+
+        let clock = FakeClock()
+        let cache = AXTreeCache(ttlSeconds: 0.22, clock: { clock.now })
+        let keyA = AXTreeCacheKey(pid: 42, windowTitle: "Document A")
+        let keyB = AXTreeCacheKey(pid: 42, windowTitle: "Document B")
+        let presA = AccessibilityTreePresentation(text: "Tree A", focus: nil, nodeCount: 12)
+
+        // Pure AXTreeCacheEntry boundary checks
+        let entry = AXTreeCacheEntry(key: keyA, presentation: presA, capturedAt: 100.0)
+        XCTAssertTrue(entry.isValid(for: keyA, at: 100.20, ttlSeconds: 0.22))
+        XCTAssertFalse(entry.isValid(for: keyA, at: 100.25, ttlSeconds: 0.22))
+        XCTAssertFalse(entry.isValid(for: keyB, at: 100.05, ttlSeconds: 0.22))
+        XCTAssertFalse(entry.isValid(for: keyA, at: 99.9, ttlSeconds: 0.22))
+
+        // Cold lookup -> miss
+        XCTAssertNil(cache.lookup(for: keyA))
+        XCTAssertEqual(cache.stats, AXTreeCacheStats(hits: 0, misses: 1))
+
+        // Store and hit within TTL
+        cache.store(presA, for: keyA)
+        clock.now = 100.18
+        XCTAssertEqual(cache.lookup(for: keyA), presA)
+        XCTAssertEqual(cache.hits, 1)
+        XCTAssertEqual(cache.misses, 1)
+
+        // Focus/window change invalidates automatically -> miss
+        XCTAssertNil(cache.lookup(for: keyB))
+        XCTAssertNil(cache.currentEntry)
+        XCTAssertEqual(cache.misses, 2)
+
+        // Re-store and expire past TTL -> miss
+        cache.store(presA, for: keyA)
+        clock.now = 100.45 // 0.27s > 0.22s
+        XCTAssertNil(cache.lookup(for: keyA))
+        XCTAssertEqual(cache.misses, 3)
+
+        // Explicit invalidate + resetStats
+        cache.store(presA, for: keyA)
+        cache.invalidate(resetStats: false)
+        XCTAssertNil(cache.currentEntry)
+        XCTAssertEqual(cache.hits, 1)
+        cache.invalidate(resetStats: true)
+        XCTAssertEqual(cache.stats, AXTreeCacheStats(hits: 0, misses: 0))
+    }
+
+    func testSkydiveWindowPinResolverCaptureSettingsAndCoordinateMapper() throws {
+        let pin = SkydiveWindowPin(
+            windowID: 888,
+            ownerPID: 501,
+            ownerName: "Safari",
+            ownerBundleIdentifier: "com.apple.Safari",
+            windowTitle: "Apple",
+            bounds: CGRect(x: 100, y: 120, width: 1000, height: 700),
+            pinnedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let moved = pin.updating(bounds: CGRect(x: 200, y: 150, width: 1000, height: 700), windowTitle: "Apple - Home")
+        XCTAssertEqual(moved.windowID, 888)
+        XCTAssertEqual(moved.windowTitle, "Apple - Home")
+        XCTAssertEqual(moved.bounds.origin, CGPoint(x: 200, y: 150))
+
+        // Codable round-trip
+        let encodedPin = try JSONEncoder().encode(moved)
+        let decodedPin = try JSONDecoder().decode(SkydiveWindowPin.self, from: encodedPin)
+        XCTAssertEqual(decodedPin, moved)
+
+        // WindowPinResolver pure dictionary parsing (filters own PID, offscreen, tiny, transparent, non-layer-0)
+        let boundsDictA = CGRect(x: 120, y: 80, width: 900, height: 600).dictionaryRepresentation
+        let boundsDictOwn = CGRect(x: 0, y: 0, width: 400, height: 200).dictionaryRepresentation
+        let boundsDictTiny = CGRect(x: 10, y: 10, width: 30, height: 20).dictionaryRepresentation
+        let rawList: [[String: Any]] = [
+            [
+                kCGWindowNumber as String: NSNumber(value: 101 as UInt32),
+                kCGWindowLayer as String: NSNumber(value: 0),
+                kCGWindowOwnerPID as String: NSNumber(value: 999 as Int32),
+                kCGWindowOwnerName as String: "Skydive",
+                kCGWindowName as String: "HUD",
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowIsOnscreen as String: NSNumber(value: true),
+                kCGWindowBounds as String: boundsDictOwn
+            ],
+            [
+                kCGWindowNumber as String: NSNumber(value: 202 as UInt32),
+                kCGWindowLayer as String: NSNumber(value: 0),
+                kCGWindowOwnerPID as String: NSNumber(value: 501 as Int32),
+                kCGWindowOwnerName as String: "Safari",
+                kCGWindowName as String: "Docs",
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowIsOnscreen as String: NSNumber(value: true),
+                kCGWindowBounds as String: boundsDictA
+            ],
+            [
+                kCGWindowNumber as String: NSNumber(value: 303 as UInt32),
+                kCGWindowLayer as String: NSNumber(value: 0),
+                kCGWindowOwnerPID as String: NSNumber(value: 502 as Int32),
+                kCGWindowOwnerName as String: "Tiny",
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: boundsDictTiny
+            ],
+            [
+                kCGWindowNumber as String: NSNumber(value: 404 as UInt32),
+                kCGWindowLayer as String: NSNumber(value: 25),
+                kCGWindowOwnerPID as String: NSNumber(value: 503 as Int32),
+                kCGWindowOwnerName as String: "Overlay",
+                kCGWindowAlpha as String: NSNumber(value: 1.0),
+                kCGWindowBounds as String: boundsDictA
+            ]
+        ]
+
+        let pinnable = WindowPinResolver.parsePinnableWindows(from: rawList, excludingOwnProcess: true, ownPID: 999)
+        XCTAssertEqual(pinnable.count, 1)
+        XCTAssertEqual(pinnable[0].windowID, 202)
+        XCTAssertEqual(pinnable[0].ownerName, "Safari")
+        XCTAssertEqual(pinnable[0].windowTitle, "Docs")
+        XCTAssertEqual(WindowPinResolver.parseBounds(from: rawList, matchingWindowID: 202), CGRect(x: 120, y: 80, width: 900, height: 600))
+        XCTAssertNil(WindowPinResolver.parseBounds(from: rawList, matchingWindowID: 99999))
+
+        // Backward-compatible ScreenCaptureSettings Codable (legacy JSON without pinnedWindowID decodes cleanly)
+        let legacyJSON = Data(#"{"fps":3.0,"maxDimension":1280}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ScreenCaptureSettings.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.fps, 3.0)
+        XCTAssertEqual(decodedLegacy.maxDimension, 1280)
+        XCTAssertNil(decodedLegacy.pinnedWindowID)
+        XCTAssertNil(decodedLegacy.pinnedWindowTitle)
+
+        // CapturedFrame window-pinned flag & WindowPinCoordinateMapper
+        let pinnedFrame = CapturedFrame(
+            jpegData: Data([0xFF, 0xD8]),
+            pictureSize: CGSize(width: 900, height: 600),
+            displayBounds: CGRect(x: 120, y: 80, width: 900, height: 600),
+            displayID: 1,
+            displayUUID: "MAIN",
+            cursorLocation: CGPoint(x: 450, y: 300),
+            pinnedWindowID: 202,
+            pinnedWindowTitle: "Docs"
+        )
+        XCTAssertTrue(pinnedFrame.isWindowPinned)
+
+        let mapper = WindowPinCoordinateMapper(
+            windowID: 202,
+            windowTitle: "Docs",
+            windowBounds: CGRect(x: 120, y: 80, width: 900, height: 600),
+            pictureSize: CGSize(width: 450, height: 300)
+        )
+        XCTAssertEqual(mapper.desktopPoint(fromPicturePoint: CGPoint(x: 225, y: 150)), CGPoint(x: 570, y: 380))
+        XCTAssertEqual(mapper.desktopPoint(fromPicturePoint: CGPoint(x: 999, y: -50), clampToWindow: true), CGPoint(x: 1020, y: 80))
+        XCTAssertTrue(mapper.contains(desktopPoint: CGPoint(x: 570, y: 380)))
+        XCTAssertFalse(mapper.contains(desktopPoint: CGPoint(x: 10, y: 10)))
+    }
+
+    // MARK: - 3. SkyPermissions Morph Geometry, FolderGuideInstruction & SystemSettingsApp
+
+    @MainActor
+    func testPermissionRowTransitionGeometryRegistryAndReduceMotion() {
+        let src = CGRect(x: 100, y: 200, width: 320, height: 72)
+        let dst = CGRect(x: 740, y: 260, width: 304, height: 420)
+
+        // Endpoints exact, midpoint lifts vertically by exact arcHeight
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedFrame(from: src, to: dst, progress: 0, arcHeight: 40), src)
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedFrame(from: src, to: dst, progress: 1, arcHeight: 40), dst)
+        let mid = PermissionRowTransitionGeometry.interpolatedFrame(from: src, to: dst, progress: 0.5, arcHeight: 40)
+        XCTAssertEqual(mid.origin.x, 420, accuracy: 1e-6)
+        XCTAssertEqual(mid.origin.y, 230 + 40, accuracy: 1e-6)
+        XCTAssertEqual(mid.size.width, 312, accuracy: 1e-6)
+        XCTAssertEqual(mid.size.height, 246, accuracy: 1e-6)
+
+        // Out-of-bounds progress clamps cleanly
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedFrame(from: src, to: dst, progress: -0.5, arcHeight: 40), src)
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedFrame(from: src, to: dst, progress: 1.8, arcHeight: 40), dst)
+
+        // Corner radius interpolation 16 -> 24 forward, 24 -> 16 reverse
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedCornerRadius(progress: 0), 16, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedCornerRadius(progress: 0.5), 20, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedCornerRadius(progress: 1), 24, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.interpolatedCornerRadius(from: 24, to: 16, progress: 0.25), 22, accuracy: 1e-6)
+
+        // Spring ease monotonic from 0 -> 1
+        var prev: CGFloat = -0.01
+        for step in 0...10 {
+            let v = PermissionRowTransitionGeometry.springEase(CGFloat(step) / 10.0)
+            XCTAssertGreaterThanOrEqual(v, prev)
+            prev = v
+        }
+        XCTAssertEqual(PermissionRowTransitionGeometry.springEase(0), 0, accuracy: 1e-9)
+        XCTAssertEqual(PermissionRowTransitionGeometry.springEase(1), 1, accuracy: 1e-9)
+
+        // Cross-fade opacities & recommended arc height clamping
+        XCTAssertEqual(PermissionRowTransitionGeometry.sourceContentOpacity(progress: 0), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.sourceContentOpacity(progress: 0.6), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.destinationContentOpacity(progress: 0.25), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(PermissionRowTransitionGeometry.destinationContentOpacity(progress: 1.0), 1.0, accuracy: 1e-6)
+        let arc = PermissionRowTransitionGeometry.recommendedArcHeight(from: src, to: dst)
+        XCTAssertGreaterThanOrEqual(arc, 22)
+        XCTAssertLessThanOrEqual(arc, 64)
+
+        // Registry rejects degenerate frames, stores valid frames
+        let registry = PermissionRowSourceRegistry()
+        registry.register(frame: CGRect(x: 0, y: 0, width: 5, height: 5), for: .screenRecording)
+        XCTAssertNil(registry.frame(for: .screenRecording))
+        registry.register(frame: src, for: .screenRecording)
+        XCTAssertEqual(registry.frame(for: .screenRecording), src)
+        registry.unregister(for: .screenRecording)
+        XCTAssertNil(registry.frame(for: .screenRecording))
+
+        // Transition controller skips animation immediately under Reduce Motion
+        let controller = SystemSettingsAccessoryTransitionController(reduceMotionProvider: { true })
+        var didComplete = false
+        controller.animateForward(for: .screenRecording, from: src, to: dst) {
+            didComplete = true
+        }
+        XCTAssertTrue(didComplete)
+        XCTAssertFalse(controller.isAnimating)
+    }
+
+    func testFolderGuideInstructionAndSystemSettingsAppHeuristics() {
+        // FolderGuideInstruction scopes & deep-links
+        let docs = FolderGuideInstruction(scope: .documents)
+        XCTAssertFalse(docs.requiresFullDiskAccess)
+        XCTAssertEqual(docs.privacyURL?.absoluteString, "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
+        XCTAssertEqual(docs.settingsPaneTitle, "Files & Folders")
+        XCTAssertEqual(docs.headlineTitle, "Allow Access to Documents")
+        XCTAssertEqual(docs.steps.count, 3)
+
+        let library = FolderGuideInstruction(scope: .library, showsRecovery: true)
+        XCTAssertTrue(library.requiresFullDiskAccess)
+        XCTAssertTrue(library.showsRecovery)
+        XCTAssertEqual(library.privacyURL?.absoluteString, "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        XCTAssertEqual(library.settingsPaneTitle, "Full Disk Access")
+
+        let fullDisk = FolderGuideInstruction(scope: .fullDisk)
+        XCTAssertEqual(fullDisk.headlineTitle, "Allow Full Disk Access")
+        XCTAssertTrue(fullDisk.requiresFullDiskAccess)
+
+        let inferredMail = FolderGuideInstruction(folderName: "Mail")
+        XCTAssertTrue(inferredMail.requiresFullDiskAccess)
+        XCTAssertEqual(inferredMail.privacyURL, FolderGuideInstruction.fullDiskAccessURL)
+
+        // SystemSettingsApp.isSettingsContextActive
+        XCTAssertTrue(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: "com.apple.systempreferences", skydiveBundleID: "com.skydive.app", hasAuthWindow: false))
+        XCTAssertTrue(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: "com.skydive.app", skydiveBundleID: "com.skydive.app", hasAuthWindow: false))
+        XCTAssertTrue(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: "com.apple.SecurityAgent", skydiveBundleID: "com.skydive.app", hasAuthWindow: false))
+        XCTAssertTrue(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: "com.apple.Safari", skydiveBundleID: "com.skydive.app", hasAuthWindow: true))
+        XCTAssertFalse(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: "com.apple.Safari", skydiveBundleID: "com.skydive.app", hasAuthWindow: false))
+        XCTAssertFalse(SystemSettingsApp.isSettingsContextActive(frontmostBundleID: nil, skydiveBundleID: "com.skydive.app", hasAuthWindow: false))
+
+        // SystemSettingsApp.isAuthenticationWindowCandidate
+        let normalAuthBounds = CGRect(x: 400, y: 260, width: 420, height: 240)
+        XCTAssertTrue(SystemSettingsApp.isAuthenticationWindowCandidate(
+            ownerName: "SecurityAgent",
+            layer: 1000,
+            bounds: normalAuthBounds,
+            alpha: 1.0,
+            isSystemSettingsRunning: true
+        ))
+        XCTAssertTrue(SystemSettingsApp.isAuthenticationWindowCandidate(
+            ownerName: "LocalAuthentication",
+            layer: 25,
+            bounds: normalAuthBounds,
+            alpha: 0.95,
+            isSystemSettingsRunning: true
+        ))
+        XCTAssertFalse(SystemSettingsApp.isAuthenticationWindowCandidate(
+            ownerName: "SecurityAgent",
+            layer: 1000,
+            bounds: normalAuthBounds,
+            alpha: 1.0,
+            isSystemSettingsRunning: false
+        ))
+        XCTAssertFalse(SystemSettingsApp.isAuthenticationWindowCandidate(
+            ownerName: "Safari",
+            layer: 0,
+            bounds: normalAuthBounds,
+            alpha: 1.0,
+            isSystemSettingsRunning: true
+        ))
+        XCTAssertFalse(SystemSettingsApp.isAuthenticationWindowCandidate(
+            ownerName: "SecurityAgent",
+            layer: 1000,
+            bounds: CGRect(x: 0, y: 0, width: 40, height: 40),
+            alpha: 1.0,
+            isSystemSettingsRunning: true
+        ))
+    }
+
+    // MARK: - 4. All 5 Metal Shaders Compile + Build Render Pipelines on Real Apple Silicon GPU
+
+    func testAllFiveMetalShadersCompileAndBuildPipelinesOnAppleSiliconGPU() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let shadersDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Skydive/Resources/Shaders")
+
+        let expected: [(file: String, vertex: String, fragment: String, needsDepth: Bool)] = [
+            ("BlossomSurface.metal", "blossomSurfaceVertex", "blossomSurfaceFragment", false),
+            ("ParachuteCanopy.metal", "parachuteWingVertex", "parachuteWingFragment", true),
+            ("DockMotionBlur.metal", "dockMotionBlurVertex", "dockMotionBlurFragment", false),
+            ("ReceiptPaper.metal", "receiptPaperVertex", "receiptPaperFragment", false),
+            ("SubmittedInk.metal", "submittedInkVertex", "submittedInkFragment", false)
+        ]
+
+        for spec in expected {
+            let source = try String(contentsOf: shadersDir.appendingPathComponent(spec.file), encoding: .utf8)
+            let lib = try device.makeLibrary(source: source, options: nil)
+            let vf = try XCTUnwrap(lib.makeFunction(name: spec.vertex), "Missing vertex fn \(spec.vertex) in \(spec.file)")
+            let ff = try XCTUnwrap(lib.makeFunction(name: spec.fragment), "Missing fragment fn \(spec.fragment) in \(spec.file)")
+
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vf
+            desc.fragmentFunction = ff
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            if spec.needsDepth {
+                desc.depthAttachmentPixelFormat = .depth32Float
+            }
+            let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+            XCTAssertNotNil(pipeline, "Failed to build render pipeline for \(spec.file)")
         }
     }
 }

@@ -211,6 +211,263 @@ public enum SixPetalBlossomArtwork {
         CGColor(srgbRed: r, green: g, blue: b, alpha: a)
     }
 
+    /// Canonical geometry parameters for the 6-petal scalloped Blossom & recessed Dock cavity mask.
+    private static func lobeCenters(center: CGPoint, radius: CGFloat) -> (centers: [CGPoint], ringRadius: CGFloat, lobeRadius: CGFloat, baseAngle: CGFloat) {
+        let ringRadius = radius * 0.48
+        let lobeRadius = radius * 0.44
+        let baseAngle: CGFloat = .pi * 0.08 // subtle organic tilt matching welcome_2.png
+        var centers: [CGPoint] = []
+        centers.reserveCapacity(petalCount)
+        for i in 0..<petalCount {
+            let theta = baseAngle + CGFloat(i) * (2 * .pi / CGFloat(petalCount))
+            centers.append(CGPoint(
+                x: center.x + cos(theta) * ringRadius,
+                y: center.y + sin(theta) * ringRadius
+            ))
+        }
+        return (centers, ringRadius, lobeRadius, baseAngle)
+    }
+
+    /// Builds a single seamless closed outer contour `CGPath` for the 6-petal scalloped cloud Blossom
+    /// (`DockPetalMask`), free of internal overlapping circle edges so strokes, inner shadows, and
+    /// recessed cavity halos trace the exact 6-petal perimeter cleanly.
+    public static func makePetalMaskPath(center: CGPoint, radius: CGFloat) -> CGPath {
+        let geom = lobeCenters(center: center, radius: radius)
+        let cosAlpha = max(-0.999, min(0.999, geom.ringRadius / (2.0 * geom.lobeRadius)))
+        let halfSweep = (2.0 * .pi / 3.0) - acos(cosAlpha)
+
+        let path = CGMutablePath()
+        for (i, c) in geom.centers.enumerated() {
+            let theta = geom.baseAngle + CGFloat(i) * (2 * .pi / CGFloat(petalCount))
+            path.addArc(
+                center: c,
+                radius: geom.lobeRadius,
+                startAngle: theta - halfSweep,
+                endAngle: theta + halfSweep,
+                clockwise: false
+            )
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    /// Renders a standalone white-on-transparent `DockPetalMask` silhouette image matching
+    /// the 6-petal Blossom contour.
+    public static func makePetalMaskImage(side: CGFloat = GlassDockTileController.iconSide) -> NSImage {
+        let px = max(16, Int(side.rounded()))
+        guard
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+            let ctx = CGContext(
+                data: nil,
+                width: px,
+                height: px,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        else {
+            return NSImage(size: NSSize(width: side, height: side))
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: px, height: px))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        let inset = side * 0.0977
+        let bodySize = side - inset * 2
+        let center = CGPoint(x: side * 0.5, y: side * 0.5)
+        let path = makePetalMaskPath(center: center, radius: bodySize * 0.33)
+        ctx.addPath(path)
+        ctx.setFillColor(rgba(1, 1, 1, 1))
+        ctx.fillPath()
+
+        guard let cgImage = ctx.makeImage() else {
+            return NSImage(size: NSSize(width: side, height: side))
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: side, height: side))
+    }
+
+    /// Draws the recessed frosted translucent 6-petal cavity/slot (`open` and `running` Dock tiles),
+    /// with physical inner shadow, delicate frosty glass bevel lip, and an optional living cyan/cobalt
+    /// glowing inner halo pulse when active (`running`).
+    public static func drawPetalCavity(
+        in ctx: CGContext,
+        center: CGPoint,
+        radius: CGFloat,
+        colorSpace: CGColorSpace,
+        isRunning: Bool = false,
+        pulse: CGFloat = 0.5,
+        voiceActive: Bool = false
+    ) {
+        guard radius > 1 else { return }
+        let petalPath = makePetalMaskPath(center: center, radius: radius)
+        let breath: CGFloat = isRunning ? (0.5 + 0.5 * sin(pulse * .pi * 2.0)) : 0.0
+
+        ctx.saveGState()
+
+        // 1. Subtle lower-lip catch-light outside the recessed edge (simulates top-down key light
+        // hitting the bottom bevel of a milled glass cavity).
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: -max(1.0, radius * 0.022))
+        ctx.addPath(petalPath)
+        ctx.setStrokeColor(rgba(0.80, 0.92, 1.0, isRunning ? (0.28 + 0.14 * breath) : 0.24))
+        ctx.setLineWidth(max(1.2, radius * 0.030))
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 2. Deep recessed frosted glass well fill.
+        ctx.saveGState()
+        ctx.addPath(petalPath)
+        ctx.clip()
+
+        let cavityTop = isRunning
+            ? rgba(0.015, 0.040, 0.12, 0.94)
+            : rgba(0.012, 0.025, 0.075, 0.92)
+        let cavityMid = isRunning
+            ? rgba(0.035, 0.095 + 0.04 * breath, 0.24, 0.90)
+            : rgba(0.030, 0.062, 0.155, 0.88)
+        let cavityBot = isRunning
+            ? rgba(0.070, 0.19 + 0.07 * breath, 0.40, 0.86)
+            : rgba(0.068, 0.135, 0.275, 0.84)
+        if let wellGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [cavityTop, cavityMid, cavityBot] as CFArray,
+            locations: [0.0, 0.55, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                wellGrad,
+                start: CGPoint(x: center.x, y: center.y + radius),
+                end: CGPoint(x: center.x, y: center.y - radius),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        // Subtle frosted glass floor veil so the recessed slot reads as translucent satin glass.
+        if let frostVeil = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                rgba(0.62, 0.84, 1.0, isRunning ? (0.22 + 0.14 * breath) : 0.14),
+                rgba(0.32, 0.60, 0.95, isRunning ? (0.10 + 0.06 * breath) : 0.05),
+                rgba(0.10, 0.24, 0.55, 0.0)
+            ] as CFArray,
+            locations: [0.0, 0.55, 1.0]
+        ) {
+            ctx.drawRadialGradient(
+                frostVeil,
+                startCenter: CGPoint(x: center.x, y: center.y - radius * 0.20),
+                startRadius: 0,
+                endCenter: center,
+                endRadius: radius * 0.98,
+                options: []
+            )
+        }
+
+        // 3. Carved physical inner shadow via inverted even-odd path.
+        let pad = radius * 1.4
+        let outerRect = petalPath.boundingBox.insetBy(dx: -pad, dy: -pad)
+        let inverted = CGMutablePath()
+        inverted.addRect(outerRect)
+        inverted.addPath(petalPath)
+
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -radius * 0.10),
+            blur: radius * 0.18,
+            color: rgba(0.0, 0.008, 0.04, 0.88)
+        )
+        ctx.addPath(inverted)
+        ctx.setFillColor(rgba(0.0, 0.01, 0.05, 1.0))
+        ctx.fillPath(using: .evenOdd)
+        ctx.restoreGState()
+
+        // Tight secondary contact shadow along the milled edge for crisp depth.
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -radius * 0.032),
+            blur: radius * 0.06,
+            color: rgba(0.0, 0.015, 0.06, 0.72)
+        )
+        ctx.addPath(inverted)
+        ctx.setFillColor(rgba(0.0, 0.01, 0.05, 1.0))
+        ctx.fillPath(using: .evenOdd)
+        ctx.restoreGState()
+
+        // 4. Living cyan/cobalt inner halo pulse when running (working or voice while Blossom is away).
+        if isRunning {
+            let glowR: CGFloat = voiceActive ? 0.34 : 0.20
+            let glowG: CGFloat = voiceActive ? 0.92 : 0.76
+            let glowB: CGFloat = 1.0
+
+            // Inner pulsing cyan rim glow radiating into the 6-petal cavity walls.
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: .zero,
+                blur: radius * (0.14 + 0.09 * breath),
+                color: rgba(glowR, glowG, glowB, 0.78 + 0.20 * breath)
+            )
+            ctx.addPath(petalPath)
+            ctx.setStrokeColor(rgba(glowR, glowG, glowB, 0.65 + 0.30 * breath))
+            ctx.setLineWidth(max(1.8, radius * (0.042 + 0.016 * breath)))
+            ctx.setLineJoin(.round)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Soft luminous cobalt/cyan heartbeat core inside the cavity.
+            if let corePulse = CGGradient(
+                colorsSpace: colorSpace,
+                colors: [
+                    rgba(glowR, glowG, glowB, 0.26 + 0.22 * breath),
+                    rgba(0.18, 0.50, 0.98, 0.10 + 0.09 * breath),
+                    rgba(0.08, 0.22, 0.70, 0.0)
+                ] as CFArray,
+                locations: [0.0, 0.58, 1.0]
+            ) {
+                ctx.drawRadialGradient(
+                    corePulse,
+                    startCenter: center,
+                    startRadius: 0,
+                    endCenter: center,
+                    endRadius: radius * (0.82 + 0.14 * breath),
+                    options: []
+                )
+            }
+        }
+
+        ctx.restoreGState() // end cavity clip
+
+        // 5. Outer luminous cyan rim halo (running state only).
+        if isRunning {
+            let rimR: CGFloat = voiceActive ? 0.44 : 0.26
+            let rimG: CGFloat = voiceActive ? 0.95 : 0.82
+            let rimB: CGFloat = 1.0
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: .zero,
+                blur: radius * (0.13 + 0.08 * breath),
+                color: rgba(rimR, rimG, rimB, 0.75 + 0.22 * breath)
+            )
+            ctx.addPath(petalPath)
+            ctx.setStrokeColor(rgba(0.68, 0.95, 1.0, 0.55 + 0.35 * breath))
+            ctx.setLineWidth(max(1.4, radius * (0.028 + 0.010 * breath)))
+            ctx.setLineJoin(.round)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        // 6. Delicate frosty translucent perimeter lip defining the empty 6-petal slot.
+        ctx.saveGState()
+        ctx.addPath(petalPath)
+        ctx.setStrokeColor(rgba(0.84, 0.94, 1.0, isRunning ? (0.48 + 0.24 * breath) : 0.34))
+        ctx.setLineWidth(max(1.0, radius * 0.022))
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        ctx.restoreGState()
+    }
+
     /// Draws the scalloped 6-petal icy-cyan frosted cloud Blossom centered at `center` with outer
     /// radius `radius` in a standard CG context (`+y` up; row 0 in memory is top-of-image).
     public static func drawBlossom(
@@ -227,39 +484,11 @@ public enum SixPetalBlossomArtwork {
         ctx.saveGState()
         ctx.setAlpha(opacity)
 
-        // 1. Build the 6-petal cloud silhouette using 6 plump overlapping lobes + central core.
-        let lobeCount = petalCount
-        let ringRadius = radius * 0.48
-        let lobeRadius = radius * 0.44
-        let baseAngle: CGFloat = .pi * 0.08 // subtle organic tilt matching welcome_2.png
-
-        var lobeCenters: [CGPoint] = []
-        lobeCenters.reserveCapacity(lobeCount)
-        for i in 0..<lobeCount {
-            let theta = baseAngle + CGFloat(i) * (2 * .pi / CGFloat(lobeCount))
-            lobeCenters.append(CGPoint(
-                x: center.x + cos(theta) * ringRadius,
-                y: center.y + sin(theta) * ringRadius
-            ))
-        }
-
-        // Combined cloud path for clipping & outer rim highlight
-        let cloudPath = CGMutablePath()
-        let coreRadius = radius * 0.62
-        cloudPath.addEllipse(in: CGRect(
-            x: center.x - coreRadius,
-            y: center.y - coreRadius,
-            width: coreRadius * 2,
-            height: coreRadius * 2
-        ))
-        for c in lobeCenters {
-            cloudPath.addEllipse(in: CGRect(
-                x: c.x - lobeRadius,
-                y: c.y - lobeRadius,
-                width: lobeRadius * 2,
-                height: lobeRadius * 2
-            ))
-        }
+        // 1. Build the exact 6-petal cloud silhouette using our shared petal mask path.
+        let geom = lobeCenters(center: center, radius: radius)
+        let lobeCenters = geom.centers
+        let lobeRadius = geom.lobeRadius
+        let cloudPath = makePetalMaskPath(center: center, radius: radius)
 
         // Soft ambient icy-cyan aura shadow
         ctx.saveGState()
@@ -364,20 +593,12 @@ public enum SixPetalBlossomArtwork {
 
         ctx.restoreGState() // end clip
 
-        // Crisp frosted outer perimeter rim on each lobe (drawn smoothly via outer stroke).
+        // Crisp frosted outer perimeter rim tracing the seamless 6-petal contour.
         ctx.saveGState()
-        ctx.setStrokeColor(rgba(0.92, 0.98, 1.0, 0.55))
-        ctx.setLineWidth(max(1.0, radius * 0.028))
-        for c in lobeCenters {
-            let theta = atan2(c.y - center.y, c.x - center.x)
-            ctx.addArc(
-                center: c,
-                radius: lobeRadius - radius * 0.014,
-                startAngle: theta - 0.68,
-                endAngle: theta + 0.68,
-                clockwise: false
-            )
-        }
+        ctx.addPath(cloudPath)
+        ctx.setStrokeColor(rgba(0.92, 0.98, 1.0, 0.58))
+        ctx.setLineWidth(max(1.0, radius * 0.026))
+        ctx.setLineJoin(.round)
         ctx.strokePath()
         ctx.restoreGState()
 
@@ -493,9 +714,56 @@ public enum SixPetalBlossomArtwork {
     }
 }
 
-/// Renders Skydive's dynamic Dock artwork (`NSApp.applicationIconImage`): a 6-petal icy-cyan
-/// cloud Blossom + dark-navy rounded diving dart (`welcome_2.png`) on a deep navy glass
-/// squircle, modeling `DockFlightState` (`seated`, `away`, `landing`) and session activity.
+/// Canonical 3-state Dock slot cavity artwork matching Skydive's `ComposerDockArtwork.Tiles`
+/// (`closed`: seated Blossom, `open`: recessed frosted 6-petal cavity, `running`: pulsing cyan/cobalt cavity).
+public enum ComposerDockArtwork {
+    public enum TileState: String, CaseIterable, Hashable, Sendable {
+        case closed
+        case open
+        case running
+    }
+
+    public struct Tiles: @unchecked Sendable {
+        public let closed: NSImage
+        public let open: NSImage
+        public let running: NSImage
+
+        public init(closed: NSImage, open: NSImage, running: NSImage) {
+            self.closed = closed
+            self.open = open
+            self.running = running
+        }
+
+        public subscript(tileState: TileState) -> NSImage {
+            switch tileState {
+            case .closed: return closed
+            case .open: return open
+            case .running: return running
+            }
+        }
+    }
+
+    @MainActor
+    public static func makeTiles(
+        side: CGFloat = GlassDockTileController.iconSide,
+        pulse: CGFloat = 0.5
+    ) -> Tiles {
+        Tiles(
+            closed: GlassDockTileController.renderIcon(state: .idle, flightState: .seated, pulse: 0, side: side),
+            open: GlassDockTileController.renderIcon(state: .idle, flightState: .away, pulse: 0, side: side),
+            running: GlassDockTileController.renderIcon(state: .working, flightState: .away, pulse: pulse, side: side)
+        )
+    }
+
+    public static func makePetalMask(side: CGFloat = GlassDockTileController.iconSide) -> NSImage {
+        SixPetalBlossomArtwork.makePetalMaskImage(side: side)
+    }
+}
+
+/// Renders Skydive's dynamic 3-state Dock artwork (`NSApp.applicationIconImage`):
+/// - `closed` (`.seated`): luminous 6-petal icy-cyan cloud Blossom + dark-navy diving dart on a twilight glass squircle.
+/// - `open` (`.away` + `.idle`): recessed frosted 6-petal petal-mask cavity showing the Blossom flew out.
+/// - `running` (`.away` + `.working`/`.voice`): recessed 6-petal cavity with a living cyan/cobalt inner halo pulse.
 @MainActor
 public final class GlassDockTileController {
     public enum State: Hashable, Sendable {
@@ -545,7 +813,36 @@ public final class GlassDockTileController {
     }
 
     private var shouldAnimatePulse: Bool {
-        state == .voice && flightState == .seated && isDockTileVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard isDockTileVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return false
+        }
+        switch flightState {
+        case .seated:
+            return state == .voice
+        case .away:
+            return state == .working || state == .voice
+        case .landing:
+            return false
+        }
+    }
+
+    /// Resolves which of the 3 canonical `ComposerDockArtwork.TileState` visuals corresponds
+    /// to a `(state, flightState)` pair.
+    public nonisolated static func resolvedTileState(
+        state: State,
+        flightState: DockFlightState
+    ) -> ComposerDockArtwork.TileState {
+        switch flightState {
+        case .seated, .landing:
+            return .closed
+        case .away:
+            switch state {
+            case .idle:
+                return .open
+            case .working, .voice:
+                return .running
+            }
+        }
     }
 
     /// Observes `DesktopSession` run/voice state and keeps the Dock tile in sync.
@@ -629,13 +926,13 @@ public final class GlassDockTileController {
     }
 
     private func renderPulseFrame() {
-        guard shouldAnimatePulse else {
+        guard let currentState = state, shouldAnimatePulse else {
             refreshArtwork()
             return
         }
         let elapsed = CACurrentMediaTime() - pulseStart
         let phase = CGFloat(elapsed.truncatingRemainder(dividingBy: Self.pulsePeriod) / Self.pulsePeriod)
-        NSApp.applicationIconImage = Self.renderIcon(state: .voice, flightState: flightState, pulse: phase)
+        NSApp.applicationIconImage = Self.renderIcon(state: currentState, flightState: flightState, pulse: phase)
     }
 
     // MARK: Artwork
@@ -715,8 +1012,19 @@ public final class GlassDockTileController {
             ctx.drawLinearGradient(base, start: CGPoint(x: center.x, y: body.maxY), end: CGPoint(x: center.x, y: body.minY), options: [])
         }
 
-        // Central cobalt / cyan bloom behind the Blossom (dimmed when away).
-        let bloomScale: CGFloat = flightState == .away ? 0.36 : (flightState == .landing ? 0.72 : 1.0)
+        // Central twilight / cyan ambient bloom inside the glass squircle.
+        let pulseWave = 0.5 + 0.5 * sin(pulse * .pi * 2)
+        let bloomScale: CGFloat
+        switch (flightState, state) {
+        case (.away, .idle):
+            bloomScale = 0.24
+        case (.away, .working), (.away, .voice):
+            bloomScale = 0.58 + 0.22 * pulseWave
+        case (.landing, _):
+            bloomScale = 0.72
+        case (.seated, _):
+            bloomScale = 1.0
+        }
         let bloomStrength: CGFloat
         let bloomColor: CGColor
         switch state {
@@ -725,17 +1033,19 @@ public final class GlassDockTileController {
             bloomColor = color(0.20, 0.65, 1.0, bloomStrength)
         case .working:
             bloomStrength = 0.62 * bloomScale
-            bloomColor = color(cobalt.r, cobalt.g, cobalt.b, bloomStrength)
+            bloomColor = flightState == .away
+                ? color(0.22, 0.74, 1.0, bloomStrength)
+                : color(cobalt.r, cobalt.g, cobalt.b, bloomStrength)
         case .voice:
-            bloomStrength = (0.48 + 0.18 * (0.5 + 0.5 * sin(pulse * .pi * 2))) * bloomScale
-            bloomColor = color(0.30, 0.80, 1.0, bloomStrength)
+            bloomStrength = (0.48 + 0.18 * pulseWave) * bloomScale
+            bloomColor = color(0.30, 0.84, 1.0, bloomStrength)
         }
         if let bloom = CGGradient(
             colorsSpace: colorSpace,
             colors: [bloomColor, color(cobalt.r, cobalt.g, cobalt.b, 0)] as CFArray,
             locations: [0, 1]
         ) {
-            ctx.drawRadialGradient(bloom, startCenter: center, startRadius: 0, endCenter: center, endRadius: bodySize * 0.5, options: [])
+            ctx.drawRadialGradient(bloom, startCenter: center, startRadius: 0, endCenter: center, endRadius: bodySize * 0.52, options: [])
         }
 
         // 2. State rings (when seated or landing).
@@ -778,66 +1088,51 @@ public final class GlassDockTileController {
             }
         }
 
-        // 3. Blossom or empty tray halo depending on `DockFlightState`.
+        // 3. 3-State Dock slot artwork (`closed` / `open` / `running`) + landing transition.
+        let slotRadius = bodySize * 0.33
         switch flightState {
         case .away:
-            // Dimmed empty tray halo indicating the Blossom is currently floating on screen.
-            let trayR = bodySize * 0.28
-            let trayRect = CGRect(x: center.x - trayR, y: center.y - trayR, width: trayR * 2, height: trayR * 2)
-            if let trayWell = CGGradient(
-                colorsSpace: colorSpace,
-                colors: [color(0.18, 0.44, 0.92, 0.22), color(0.05, 0.12, 0.30, 0.08)] as CFArray,
-                locations: [0, 1]
-            ) {
-                ctx.drawRadialGradient(trayWell, startCenter: center, startRadius: 0, endCenter: center, endRadius: trayR * 1.15, options: [])
-            }
-            ctx.saveGState()
-            ctx.setStrokeColor(color(0.55, 0.82, 1.0, 0.26))
-            ctx.setLineWidth(side * 0.009)
-            ctx.setLineDash(phase: 0, lengths: [side * 0.025, side * 0.020])
-            ctx.strokeEllipse(in: trayRect)
-            ctx.restoreGState()
-
-            // Subtle ghost silhouette of the 6-petal Blossom in the tray
-            SixPetalBlossomArtwork.drawBlossom(
+            // `open` (idle): recessed frosted translucent 6-petal cavity showing the Blossom flew out.
+            // `running` (working/voice): recessed 6-petal cavity with a living cyan/cobalt inner halo pulse.
+            let isRunning = (state == .working || state == .voice)
+            SixPetalBlossomArtwork.drawPetalCavity(
                 in: ctx,
                 center: center,
-                radius: bodySize * 0.29,
+                radius: slotRadius,
                 colorSpace: colorSpace,
-                opacity: 0.16,
-                voiceBoost: 0,
-                workingBoost: 0,
-                showDart: false
+                isRunning: isRunning,
+                pulse: pulse,
+                voiceActive: state == .voice
             )
 
         case .landing:
-            // Tray halo warming up right before the flying Blossom lands back in the Dock.
-            let trayR = bodySize * 0.30
-            let trayRect = CGRect(x: center.x - trayR, y: center.y - trayR, width: trayR * 2, height: trayR * 2)
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: side * 0.04, color: color(0.40, 0.82, 1.0, 0.55))
-            ctx.setStrokeColor(color(0.68, 0.92, 1.0, 0.58))
-            ctx.setLineWidth(side * 0.012)
-            ctx.strokeEllipse(in: trayRect)
-            ctx.restoreGState()
-
+            // Recessed 6-petal slot warming up as the flying Blossom descends back into the Dock.
+            SixPetalBlossomArtwork.drawPetalCavity(
+                in: ctx,
+                center: center,
+                radius: slotRadius,
+                colorSpace: colorSpace,
+                isRunning: true,
+                pulse: 0.25,
+                voiceActive: state == .voice
+            )
             SixPetalBlossomArtwork.drawBlossom(
                 in: ctx,
                 center: center,
-                radius: bodySize * 0.31,
+                radius: bodySize * 0.315,
                 colorSpace: colorSpace,
-                opacity: 0.42,
-                voiceBoost: state == .voice ? 0.6 : 0.1,
-                workingBoost: state == .working ? 0.5 : 0.0,
+                opacity: 0.48,
+                voiceBoost: state == .voice ? 0.65 : 0.15,
+                workingBoost: state == .working ? 0.55 : 0.0,
                 showDart: true
             )
 
         case .seated:
-            // Full glowing 6-petal icy-cyan cloud Blossom + dark-navy rounded diving dart.
+            // `closed`: full luminous 6-petal icy-cyan cloud Blossom + bold dark-navy diving dart.
             SixPetalBlossomArtwork.drawBlossom(
                 in: ctx,
                 center: center,
-                radius: bodySize * 0.33,
+                radius: slotRadius,
                 colorSpace: colorSpace,
                 opacity: 1.0,
                 voiceBoost: state == .voice ? 0.85 : 0.15,
@@ -1023,6 +1318,10 @@ public final class DockMotionBlurMetalView: MTKView, MTKViewDelegate {
 
         let clampedScale = Double(max(0.25, min(1.15, blossomScale)))
         let pxSize = drawableSize
+        guard pxSize.width > 1, pxSize.height > 1 else {
+            encoder.endEncoding()
+            return
+        }
         let vw = pxSize.width * clampedScale
         let vh = pxSize.height * clampedScale
         encoder.setViewport(MTLViewport(
@@ -1281,8 +1580,10 @@ public struct DockFlightTrajectory: Sendable {
 
     public func sample(elapsed: CFTimeInterval, previousCenter: CGPoint, dt: CGFloat) -> Sample {
         let rawT = max(0.0, min(1.0, elapsed / duration))
-        // Spring-eased curve: brisk launch, smooth deceleration with tiny settle.
-        let eased = 1.0 - pow(1.0 - rawT, 3.1)
+        // Spring-eased curve: brisk launch, smooth deceleration with crisp settle.
+        let power = 3.1
+        let oneMinusT = max(0.0, 1.0 - rawT)
+        let eased = 1.0 - pow(oneMinusT, power)
         let arc = sin(.pi * rawT) * Double(arcLift)
 
         let dx = endCenter.x - startCenter.x
@@ -1296,11 +1597,22 @@ public struct DockFlightTrajectory: Sendable {
             y: startCenter.y + dy * CGFloat(eased) + perpY * CGFloat(arc)
         )
         let blossomSize = startSize + (endSize - startSize) * CGFloat(eased)
-        let safeDt = max(0.001, dt)
-        let velocity = CGVector(
-            dx: (center.x - previousCenter.x) / safeDt,
-            dy: (center.y - previousCenter.y) / safeDt
-        )
+
+        // Exact analytic tangent velocity along the curved arc (eliminates frame-drop jitter
+        // and delivers crisp directional motion blur streaks from launch through deceleration).
+        let velocity: CGVector
+        if rawT >= 1.0 {
+            velocity = .zero
+        } else {
+            let dEasedDt = power * pow(oneMinusT, power - 1.0) / duration
+            let dArcDt = (.pi * cos(.pi * rawT) * Double(arcLift)) / duration
+            velocity = CGVector(
+                dx: dx * CGFloat(dEasedDt) + perpX * CGFloat(dArcDt),
+                dy: dy * CGFloat(dEasedDt) + perpY * CGFloat(dArcDt)
+            )
+        }
+        _ = previousCenter
+        _ = dt
         return Sample(
             center: center,
             blossomSize: blossomSize,
@@ -1318,7 +1630,7 @@ public struct DockFlightTrajectory: Sendable {
 public final class DockFlightCarrierPanel {
     public static let shared = DockFlightCarrierPanel()
 
-    private static let carrierSide: CGFloat = 176
+    private static let carrierSide: CGFloat = 208
     private static let blossomTextureFillFraction: CGFloat = 0.56
 
     private var panel: NSPanel?
@@ -1327,6 +1639,7 @@ public final class DockFlightCarrierPanel {
     private var flightStartTime: CFTimeInterval = 0
     private var lastFrameTime: CFTimeInterval = 0
     private var lastCenter: CGPoint = .zero
+    private var arrivalDockState: DockFlightState?
     private var completion: (@MainActor () -> Void)?
     private var flightGeneration: Int = 0
 
@@ -1339,7 +1652,14 @@ public final class DockFlightCarrierPanel {
         to launcherRect: CGRect,
         onArrival: @escaping @MainActor () -> Void
     ) {
-        startFlight(from: dockRect, to: launcherRect, duration: 0.34, onArrival: onArrival)
+        DockFlightCoordinator.shared.setState(.away)
+        startFlight(
+            from: dockRect,
+            to: launcherRect,
+            duration: 0.34,
+            arrivalState: .away,
+            onArrival: onArrival
+        )
     }
 
     public func flyLanding(
@@ -1347,12 +1667,20 @@ public final class DockFlightCarrierPanel {
         to dockRect: CGRect,
         onArrival: @escaping @MainActor () -> Void
     ) {
-        startFlight(from: launcherRect, to: dockRect, duration: 0.30, onArrival: onArrival)
+        DockFlightCoordinator.shared.setState(.landing)
+        startFlight(
+            from: launcherRect,
+            to: dockRect,
+            duration: 0.30,
+            arrivalState: .seated,
+            onArrival: onArrival
+        )
     }
 
     public func cancelFlight() {
         flightGeneration &+= 1
         trajectory = nil
+        arrivalDockState = nil
         completion = nil
         metalView?.isPaused = true
         metalView?.uniforms = MotionBlurUniforms(velocity: .zero, shutter: 0, fadeEdges: 0)
@@ -1363,17 +1691,20 @@ public final class DockFlightCarrierPanel {
         from startRect: CGRect,
         to endRect: CGRect,
         duration: CFTimeInterval,
+        arrivalState: DockFlightState,
         onArrival: @escaping @MainActor () -> Void
     ) {
         cancelFlight()
 
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            DockFlightCoordinator.shared.setState(arrivalState)
             onArrival()
             return
         }
 
         ensurePanel()
         guard let panel, let metalView else {
+            DockFlightCoordinator.shared.setState(arrivalState)
             onArrival()
             return
         }
@@ -1384,12 +1715,22 @@ public final class DockFlightCarrierPanel {
         flightStartTime = now
         lastFrameTime = now
         lastCenter = traj.startCenter
+        arrivalDockState = arrivalState
         completion = onArrival
         flightGeneration &+= 1
         let gen = flightGeneration
 
         positionCarrier(centeredAt: traj.startCenter, blossomSize: traj.startSize)
-        metalView.uniforms = MotionBlurUniforms(velocity: .zero, shutter: 0.88, fadeEdges: 1.0)
+        // Seed the opening frame with initial launch velocity so takeoff streaks cleanly on frame 1.
+        let initialSample = traj.sample(elapsed: 0, previousCenter: traj.startCenter, dt: 1.0 / 120.0)
+        let initialQuadSide = max(64, Self.carrierSide * metalView.blossomScale)
+        metalView.uniforms = MotionBlurUniforms.from(
+            screenVelocity: initialSample.velocity,
+            carrierSize: CGSize(width: initialQuadSide, height: initialQuadSide),
+            shutterInterval: 1.0 / 22.0,
+            shutter: 0.72,
+            fadeEdges: 1.0
+        )
         metalView.onBeforeDraw = { [weak self] in
             self?.stepFlight(expectedGeneration: gen)
         }
@@ -1409,18 +1750,26 @@ public final class DockFlightCarrierPanel {
         lastCenter = sample.center
 
         positionCarrier(centeredAt: sample.center, blossomSize: sample.blossomSize)
-        // Taper shutter down in the final 15% so the Blossom lands razor-sharp.
-        let shutterFade = Float(max(0.0, min(1.0, (1.0 - sample.progress) / 0.22)))
+        // Smooth shutter envelope: crisp ramp-in on launch, rich streak through mid-arc,
+        // and clean taper over the final 24% so the Blossom lands razor-sharp.
+        let launchRamp = Float(min(1.0, 0.55 + sample.progress / 0.08 * 0.45))
+        let settleFade = Float(max(0.0, min(1.0, (1.0 - sample.progress) / 0.24)))
+        let effectiveQuadSide = max(64, Self.carrierSide * metalView.blossomScale)
         metalView.uniforms = MotionBlurUniforms.from(
             screenVelocity: sample.velocity,
-            carrierSize: CGSize(width: Self.carrierSide, height: Self.carrierSide),
-            shutter: 0.90 * shutterFade,
+            carrierSize: CGSize(width: effectiveQuadSide, height: effectiveQuadSide),
+            shutterInterval: 1.0 / 22.0,
+            shutter: 0.96 * launchRamp * settleFade,
             fadeEdges: 1.0
         )
 
         if sample.finished {
+            let finalState = arrivalDockState
             let arrival = completion
             cancelFlight()
+            if let finalState {
+                DockFlightCoordinator.shared.setState(finalState)
+            }
             arrival?()
         }
     }

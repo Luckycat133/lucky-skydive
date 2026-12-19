@@ -39,6 +39,7 @@ public struct ModelTurnResponse: Sendable {
     public let effectiveModel: String
     public let inputTokens: Int
     public let outputTokens: Int
+    public let cachedTokens: Int
     public let latencyMs: Double
 
     public init(
@@ -50,6 +51,7 @@ public struct ModelTurnResponse: Sendable {
         effectiveModel: String = "",
         inputTokens: Int = 0,
         outputTokens: Int = 0,
+        cachedTokens: Int = 0,
         latencyMs: Double = 0
     ) {
         self.assistantText = assistantText
@@ -60,6 +62,7 @@ public struct ModelTurnResponse: Sendable {
         self.effectiveModel = effectiveModel
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
+        self.cachedTokens = cachedTokens
         self.latencyMs = latencyMs
     }
 }
@@ -69,19 +72,25 @@ public struct ConversationStepInput: Sendable {
     public let frame: CapturedFrame
     public let accessibilityText: String
     public let toolFeedback: [(callID: String, name: String, result: String)]
+    public var attachments: [ComposerAttachment]
 
     public init(
         userPrompt: String?,
         frame: CapturedFrame,
         accessibilityText: String,
-        toolFeedback: [(callID: String, name: String, result: String)] = []
+        toolFeedback: [(callID: String, name: String, result: String)] = [],
+        attachments: [ComposerAttachment] = []
     ) {
         self.userPrompt = userPrompt
         self.frame = frame
         self.accessibilityText = accessibilityText
         self.toolFeedback = toolFeedback
+        self.attachments = attachments
     }
 }
+
+/// Source-compatible alias for `ConversationStepInput`.
+public typealias VisionTurnInput = ConversationStepInput
 
 /// Turn-based multimodal vision + tool calling client supporting:
 /// - OpenAI-Compatible endpoints (OpenAI, OpenRouter, Ollama, LM Studio, MLX)
@@ -142,24 +151,7 @@ public actor VisionTurnClient {
         // Strip older base64 images beyond the last 2 user turns to keep context fast and lean
         pruneOldOpenAIImages()
 
-        var contentBlocks: [[String: Any]] = []
-        var textHeader = ""
-        if let prompt = input.userPrompt, !prompt.isEmpty {
-            textHeader += "User request: \(prompt)\n\n"
-        }
-        textHeader += """
-        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
-        Accessibility context:
-        \(input.accessibilityText)
-        """
-        contentBlocks.append(["type": "text", "text": textHeader])
-        contentBlocks.append([
-            "type": "image_url",
-            "image_url": [
-                "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
-                "detail": "high"
-            ]
-        ])
+        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: input)
         openAIMessages.append(["role": "user", "content": contentBlocks])
 
         var activeModel = resolvedOpenAIModel ?? profile.model
@@ -307,6 +299,148 @@ public actor VisionTurnClient {
         anthropicThinkingPayload(for: profile.reasoningEffort, maxTokens: maxTokens)
     }
 
+    public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -> String {
+        let escapedName = attachment.displayName
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        if let preview = attachment.textPreview {
+            var body = preview
+            if attachment.byteCount > preview.utf8.count {
+                body += "\n[Truncated at 16 KB of \(attachment.formattedByteCount)]"
+            }
+            return "<attached_file name=\"\(escapedName)\">\n\(body)\n</attached_file>"
+        }
+        let pathSuffix = attachment.fileURL.map { ", path: \($0.path)" } ?? ""
+        return "<attached_file name=\"\(escapedName)\">[Binary file: \(attachment.mimeType), \(attachment.formattedByteCount)\(pathSuffix)]</attached_file>"
+    }
+
+    public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+        let viewportSize = input.frame.primaryViewportSize
+        var contentBlocks: [[String: Any]] = []
+        var textHeader = ""
+        if let prompt = input.userPrompt, !prompt.isEmpty {
+            textHeader += "User request: \(prompt)\n\n"
+        }
+        let imageAttachmentNames = input.attachments
+            .filter { $0.kind == .image && $0.imageJPEGData != nil }
+            .map(\.displayName)
+        if !imageAttachmentNames.isEmpty {
+            textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
+        }
+        textHeader += """
+        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
+        Accessibility context:
+        \(input.accessibilityText)
+        """
+        contentBlocks.append(["type": "text", "text": textHeader])
+        contentBlocks.append([
+            "type": "image_url",
+            "image_url": [
+                "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
+                "detail": "high"
+            ]
+        ])
+        for attachment in input.attachments {
+            if attachment.kind == .image, let base64 = attachment.base64JPEG, !base64.isEmpty {
+                contentBlocks.append([
+                    "type": "image_url",
+                    "image_url": [
+                        "url": "data:image/jpeg;base64,\(base64)",
+                        "detail": "high"
+                    ]
+                ])
+            } else {
+                contentBlocks.append([
+                    "type": "text",
+                    "text": formatAttachedFileBlock(for: attachment)
+                ])
+            }
+        }
+        return contentBlocks
+    }
+
+    public static func buildAnthropicUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+        var userBlocks: [[String: Any]] = []
+        for fb in input.toolFeedback {
+            userBlocks.append([
+                "type": "tool_result",
+                "tool_use_id": fb.callID,
+                "content": fb.result
+            ])
+        }
+
+        var textHeader = ""
+        if let prompt = input.userPrompt, !prompt.isEmpty {
+            textHeader += "User request: \(prompt)\n\n"
+        }
+        let imageAttachmentNames = input.attachments
+            .filter { $0.kind == .image && $0.imageJPEGData != nil }
+            .map(\.displayName)
+        if !imageAttachmentNames.isEmpty {
+            textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
+        }
+        let viewportSize = input.frame.primaryViewportSize
+        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height))\n\(input.accessibilityText)"
+        userBlocks.append(["type": "text", "text": textHeader])
+        userBlocks.append([
+            "type": "image",
+            "source": [
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": input.frame.base64JPEG
+            ]
+        ])
+        for attachment in input.attachments {
+            if attachment.kind == .image, let base64 = attachment.base64JPEG, !base64.isEmpty {
+                userBlocks.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": base64
+                    ]
+                ])
+            } else {
+                userBlocks.append([
+                    "type": "text",
+                    "text": formatAttachedFileBlock(for: attachment)
+                ])
+            }
+        }
+        return userBlocks
+    }
+
+    public static func buildAnthropicMessagesRequest(
+        profile: EngineProfile,
+        apiKey: String,
+        systemPrompt: String,
+        messages: [[String: Any]]
+    ) throws -> URLRequest {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
+        guard let url = URL(string: endpointString) else {
+            throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
+        }
+
+        var body: [String: Any] = [
+            "model": profile.model,
+            "system": systemPrompt,
+            "tools": SkydiveToolSchemas.anthropicTools(),
+            "messages": messages
+        ]
+        for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+            body[key] = value
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.setValue(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-api-key")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     public static func buildOpenAIChatRequest(
         profile: EngineProfile,
         apiKey: String,
@@ -391,6 +525,10 @@ public actor VisionTurnClient {
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["prompt_tokens"] as? Int) ?? 0
         let outTok = (usage?["completion_tokens"] as? Int) ?? 0
+        let promptDetails = usage?["prompt_tokens_details"] as? [String: Any]
+        let cachedTok = (promptDetails?["cached_tokens"] as? Int)
+            ?? (usage?["cached_tokens"] as? Int)
+            ?? 0
         let responseModel = (json["model"] as? String) ?? effectiveModel
 
         let turn = ModelTurnResponse(
@@ -402,6 +540,7 @@ public actor VisionTurnClient {
             effectiveModel: responseModel,
             inputTokens: inTok,
             outputTokens: outTok,
+            cachedTokens: cachedTok,
             latencyMs: latencyMs
         )
         return (turn, message)
@@ -428,55 +567,17 @@ public actor VisionTurnClient {
 
     private func sendAnthropicTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
-
-        var userBlocks: [[String: Any]] = []
-        for fb in input.toolFeedback {
-            userBlocks.append([
-                "type": "tool_result",
-                "tool_use_id": fb.callID,
-                "content": fb.result
-            ])
-        }
-
-        var textHeader = ""
-        if let prompt = input.userPrompt, !prompt.isEmpty {
-            textHeader += "User request: \(prompt)\n\n"
-        }
         let viewportSize = input.frame.primaryViewportSize
-        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height))\n\(input.accessibilityText)"
-        userBlocks.append(["type": "text", "text": textHeader])
-        userBlocks.append([
-            "type": "image",
-            "source": [
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": input.frame.base64JPEG
-            ]
-        ])
+
+        let userBlocks = Self.buildAnthropicUserContentBlocks(for: input)
         anthropicMessages.append(["role": "user", "content": userBlocks])
 
-        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
-        guard let url = URL(string: endpointString) else {
-            throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
-        }
-
-        var body: [String: Any] = [
-            "model": profile.model,
-            "system": systemPrompt,
-            "tools": SkydiveToolSchemas.anthropicTools(),
-            "messages": anthropicMessages
-        ]
-        for (key, value) in Self.anthropicThinkingPayload(for: profile, maxTokens: 1200) {
-            body[key] = value
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let request = try Self.buildAnthropicMessagesRequest(
+            profile: profile,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            messages: anthropicMessages
+        )
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -523,6 +624,7 @@ public actor VisionTurnClient {
         let usage = json["usage"] as? [String: Any]
         let inTok = (usage?["input_tokens"] as? Int) ?? 0
         let outTok = (usage?["output_tokens"] as? Int) ?? 0
+        let cachedTok = (usage?["cache_read_input_tokens"] as? Int) ?? 0
 
         return ModelTurnResponse(
             assistantText: fullText,
@@ -533,6 +635,7 @@ public actor VisionTurnClient {
             effectiveModel: profile.model,
             inputTokens: inTok,
             outputTokens: outTok,
+            cachedTokens: cachedTok,
             latencyMs: startTs.elapsedMilliseconds(to: SessionTimestamp())
         )
     }

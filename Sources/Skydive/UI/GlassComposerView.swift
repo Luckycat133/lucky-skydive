@@ -5,6 +5,7 @@ import SkyPermissions
 import SkydiveSupport
 import SkydiveTransceiver
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Authentic minimal Skydive Liquid-Glass Composer & Blossom Activity Platter HUD.
 /// Faithfully models Skydive's real visual states:
@@ -27,6 +28,7 @@ struct GlassComposerView: View {
     @State private var submitPulse = 0
     @State private var submittedInkText = ""
     @State private var submittedInkTrigger = 0
+    @State private var isDropTargeted = false
 
     private let skydiveCobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
     private let skydiveSkyRing = Color(red: 0.24, green: 0.58, blue: 1.00)
@@ -51,6 +53,10 @@ struct GlassComposerView: View {
         !session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var canSubmit: Bool {
+        hasDraftText || !session.pendingAttachments.isEmpty
+    }
+
     private var pillStatusLabel: String {
         if session.isTranscribingLocalVoice { return "Transcribing…" }
         if session.runState == .working { return session.statusHeadline }
@@ -69,8 +75,14 @@ struct GlassComposerView: View {
     /// Submits the draft with a tactile press → recoil pulse and GPU `SubmittedInk.metal` dissolve sweep.
     private func submitWithPulse() {
         let trimmed = session.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        submittedInkText = trimmed
+        guard !trimmed.isEmpty || !session.pendingAttachments.isEmpty else { return }
+        if trimmed.isEmpty {
+            submittedInkText = session.pendingAttachments.count == 1
+                ? session.pendingAttachments[0].displayName
+                : "\(session.pendingAttachments.count) attachments"
+        } else {
+            submittedInkText = trimmed
+        }
         submittedInkTrigger &+= 1
         submitPulse &+= 1
         session.submitPrompt()
@@ -91,6 +103,7 @@ struct GlassComposerView: View {
         if !session.lastAssistantReply.isEmpty && session.glassForm != .orb { candidates.insert(.assistantReply) }
         if !session.queuedTasks.isEmpty { candidates.insert(.queuedTasks) }
         if session.annotationCount > 0 { candidates.insert(.annotations) }
+        if session.showsUsagePlatter && session.glassForm != .orb { candidates.insert(.usage) }
         let hasNotice = !(session.noticeMessage ?? "").isEmpty
         return ActivityPlatterModel(candidates: candidates, hasNotice: hasNotice)
     }
@@ -116,6 +129,8 @@ struct GlassComposerView: View {
         .animation(.spring(response: 0.36, dampingFraction: 0.82), value: session.glassForm)
         .animation(.spring(response: 0.30, dampingFraction: 0.84), value: isWorkingOrVoice)
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: platters)
+        .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingAttachments)
+        .animation(.spring(response: 0.24, dampingFraction: 0.85), value: isDropTargeted)
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingGuardianAssessment?.id)
         .animation(.spring(response: 0.30, dampingFraction: 0.85), value: session.pendingClickReview?.id)
         .animation(.easeInOut(duration: 0.2), value: session.noticeMessage)
@@ -191,6 +206,11 @@ struct GlassComposerView: View {
             AnnotationPillView(
                 count: session.annotationCount,
                 onClear: { session.clearAnnotations() }
+            )
+        case .usage:
+            UsageActivityPillView(
+                summary: session.sessionUsageSummary,
+                onDismiss: { session.showsUsagePlatter = false }
             )
         }
     }
@@ -314,101 +334,214 @@ struct GlassComposerView: View {
     // MARK: - State 3: Minimal Single-Line Liquid Glass Composer Capsule
 
     private var expandedLiquidGlassCapsule: some View {
-        GlassHoverClose(onClose: onHidePanel) {
-            HStack(alignment: .center, spacing: 10) {
-                TextField("Skydive", text: $session.draftText, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 16, weight: .regular))
-                    .lineLimit(1...4)
-                    .focused($editorFocused)
-                    .onSubmit {
-                        submitWithPulse()
-                    }
-                    .onKeyPress(.upArrow) {
-                        guard session.draftText.isEmpty || historyIndex != nil, !session.promptHistory.isEmpty else {
-                            return .ignored
+        VStack(spacing: 7) {
+            GlassHoverClose(onClose: onHidePanel) {
+                HStack(alignment: .center, spacing: 10) {
+                    TextField("Skydive", text: $session.draftText, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 16, weight: .regular))
+                        .lineLimit(1...4)
+                        .focused($editorFocused)
+                        .onSubmit {
+                            submitWithPulse()
                         }
-                        let nextIdx = historyIndex.map { max(0, $0 - 1) } ?? (session.promptHistory.count - 1)
-                        historyIndex = nextIdx
-                        session.draftText = session.promptHistory[nextIdx]
-                        return .handled
-                    }
-                    .onKeyPress(.downArrow) {
-                        guard let idx = historyIndex else { return .ignored }
-                        if idx + 1 < session.promptHistory.count {
-                            historyIndex = idx + 1
-                            session.draftText = session.promptHistory[idx + 1]
-                        } else {
-                            historyIndex = nil
-                            session.draftText = ""
+                        .onKeyPress(.upArrow) {
+                            guard session.draftText.isEmpty || historyIndex != nil, !session.promptHistory.isEmpty else {
+                                return .ignored
+                            }
+                            let nextIdx = historyIndex.map { max(0, $0 - 1) } ?? (session.promptHistory.count - 1)
+                            historyIndex = nextIdx
+                            session.draftText = session.promptHistory[nextIdx]
+                            return .handled
                         }
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        if isWorkingOrVoice {
-                            session.stopEverything(reason: "Escape pressed")
-                        } else {
-                            session.glassForm = .collapsed
+                        .onKeyPress(.downArrow) {
+                            guard let idx = historyIndex else { return .ignored }
+                            if idx + 1 < session.promptHistory.count {
+                                historyIndex = idx + 1
+                                session.draftText = session.promptHistory[idx + 1]
+                            } else {
+                                historyIndex = nil
+                                session.draftText = ""
+                            }
+                            return .handled
                         }
-                        return .handled
-                    }
+                        .onKeyPress(.escape) {
+                            if isWorkingOrVoice {
+                                session.stopEverything(reason: "Escape pressed")
+                            } else {
+                                session.glassForm = .collapsed
+                            }
+                            return .handled
+                        }
 
-                // Compact reasoning effort gauge (`composer-gauge-*`) beside the mic button
-                reasoningGaugeMenu
+                    // Compact reasoning effort gauge (`composer-gauge-*`) beside the mic button
+                    reasoningGaugeMenu
 
-                // Delicate thin-stroke microphone button matching Skydive's native capsule
-                Button {
-                    session.toggleVoiceMode()
-                } label: {
-                    Image(systemName: session.isVoiceActive ? "waveform" : "mic")
-                        .font(.system(size: 16.5, weight: .light))
-                        .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.88))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .help(session.isVoiceActive ? "Stop voice mode" : "Speak to Skydive")
-
-                if isWorkingOrVoice {
-                    SkydiveWhiteStopButton(diameter: 28, squareSize: 9.5) {
-                        session.stopEverything(reason: "Stopped by user")
-                    }
-                    .transition(.scale.combined(with: .opacity))
-                } else if hasDraftText {
+                    // Delicate thin-stroke microphone button matching Skydive's native capsule
                     Button {
-                        submitWithPulse()
+                        session.toggleVoiceMode()
                     } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 24))
-                            .foregroundStyle(skydiveCobalt)
+                        Image(systemName: session.isVoiceActive ? "waveform" : "mic")
+                            .font(.system(size: 16.5, weight: .light))
+                            .foregroundStyle(session.isVoiceActive ? skydiveSkyRing : Color.primary.opacity(0.88))
+                            .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
-                    .help("Send instruction (Return)")
-                    .transition(.scale.combined(with: .opacity))
+                    .help(session.isVoiceActive ? "Stop voice mode" : "Speak to Skydive")
+
+                    if isWorkingOrVoice {
+                        SkydiveWhiteStopButton(diameter: 28, squareSize: 9.5) {
+                            session.stopEverything(reason: "Stopped by user")
+                        }
+                        .transition(.scale.combined(with: .opacity))
+                    } else if canSubmit {
+                        Button {
+                            submitWithPulse()
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 24))
+                                .foregroundStyle(skydiveCobalt)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Send instruction (Return)")
+                        .transition(.scale.combined(with: .opacity))
+                    }
                 }
-            }
-            .padding(.leading, 20)
-            .padding(.trailing, (isWorkingOrVoice || hasDraftText) ? 9 : 14)
-            .padding(.vertical, 8)
-            .frame(width: 404, alignment: .leading)
-            .frame(minHeight: 42)
-            .skydiveGlassCapsule(style: .regular, tint: adaptiveGlassTint)
-            .overlay {
-                if editorFocused {
-                    Capsule()
-                        .strokeBorder(skydiveSkyRing.opacity(0.92), lineWidth: 2.0)
-                        .allowsHitTesting(false)
+                .padding(.leading, 20)
+                .padding(.trailing, (isWorkingOrVoice || canSubmit) ? 9 : 14)
+                .padding(.vertical, 8)
+                .frame(width: 404, alignment: .leading)
+                .frame(minHeight: 42)
+                .skydiveGlassCapsule(style: .regular, tint: adaptiveGlassTint)
+                .overlay {
+                    dropOutlineOverlay
                 }
+                .shadow(
+                    color: isDropTargeted
+                        ? skydiveSkyRing.opacity(0.46)
+                        : (editorFocused ? skydiveSkyRing.opacity(0.28) : Color.black.opacity(0.20)),
+                    radius: isDropTargeted ? 20 : (editorFocused ? 16 : 18),
+                    y: isDropTargeted ? 4 : (editorFocused ? 5 : 8)
+                )
+                .submitRecoil(trigger: submitPulse)
             }
-            .shadow(
-                color: editorFocused ? skydiveSkyRing.opacity(0.28) : Color.black.opacity(0.20),
-                radius: editorFocused ? 16 : 18,
-                y: editorFocused ? 5 : 8
-            )
-            .submitRecoil(trigger: submitPulse)
+
+            if !session.pendingAttachments.isEmpty {
+                ComposerAttachmentChipsBar(
+                    attachments: session.pendingAttachments,
+                    onRemove: { session.removeAttachment(id: $0) }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .onDrop(
+            of: [.fileURL, .image, .png, .jpeg, .tiff, .utf8PlainText],
+            isTargeted: $isDropTargeted
+        ) { providers in
+            handleComposerDrop(providers)
         }
         .onAppear {
             editorFocused = true
         }
+    }
+
+    @ViewBuilder
+    private var dropOutlineOverlay: some View {
+        if isDropTargeted {
+            ZStack {
+                Capsule()
+                    .fill(skydiveSkyRing.opacity(0.11))
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.36, green: 0.78, blue: 1.00),
+                                skydiveSkyRing,
+                                Color(red: 0.42, green: 0.76, blue: 1.00)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 2.5
+                    )
+                    .shadow(color: blossomGlowCyan.opacity(0.65), radius: 6)
+            }
+            .allowsHitTesting(false)
+        } else if editorFocused {
+            Capsule()
+                .strokeBorder(skydiveSkyRing.opacity(0.92), lineWidth: 2.0)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func presentFileAttachmentPicker() {
+        let panel = NSOpenPanel()
+        panel.title = "Attach Files to Skydive"
+        panel.prompt = "Attach"
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.level = .floating
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            session.attachFiles(panel.urls)
+        }
+    }
+
+    private func handleComposerDrop(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        let imageTypes: [UTType] = [.png, .jpeg, .tiff, .image]
+
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let resolvedURL: URL?
+                    if let url = item as? URL {
+                        resolvedURL = url
+                    } else if let data = item as? Data {
+                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let str = item as? String {
+                        resolvedURL = URL(string: str)
+                    } else {
+                        resolvedURL = nil
+                    }
+                    guard let resolvedURL else { return }
+                    Task { @MainActor in
+                        session.attachFiles([resolvedURL])
+                    }
+                }
+            } else if let matchedType = imageTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) {
+                accepted = true
+                let suggestedName = provider.suggestedName
+                provider.loadDataRepresentation(forTypeIdentifier: matchedType.identifier) { data, _ in
+                    guard let data, !data.isEmpty else { return }
+                    Task { @MainActor in
+                        _ = session.attachImageData(data, name: suggestedName)
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
+                accepted = true
+                let suggestedName = provider.suggestedName
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier) { data, _ in
+                    guard let data, let text = String(data: data, encoding: .utf8) else { return }
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    Task { @MainActor in
+                        if let url = URL(string: trimmed), url.isFileURL {
+                            session.attachFiles([url])
+                        } else if trimmed.contains("\n") || trimmed.count > 160 {
+                            _ = session.attachTextSnippet(trimmed, name: suggestedName)
+                        } else if session.draftText.isEmpty {
+                            session.draftText = trimmed
+                        } else {
+                            session.draftText += " " + trimmed
+                        }
+                    }
+                }
+            }
+        }
+        return accepted
     }
 
     private var reasoningGaugeMenu: some View {
@@ -484,10 +617,29 @@ struct GlassComposerView: View {
 
         Divider()
 
+        Button("Attach File…") {
+            presentFileAttachmentPicker()
+        }
+        Button("Paste Image") {
+            if !session.pasteAttachmentFromClipboard() {
+                session.noticeMessage = "No image or file found on the clipboard."
+            }
+        }
+        if !session.pendingAttachments.isEmpty {
+            Button("Clear Attachments (\(session.pendingAttachments.count))") {
+                session.clearAttachments()
+            }
+        }
+
+        Divider()
+
         if session.isVoiceActive {
             Button(session.isMicrophoneMuted ? "Unmute Microphone" : "Mute Microphone") {
                 session.toggleMicrophoneMute()
             }
+        }
+        Button(session.showsUsagePlatter ? "Hide Session Usage Pill" : "Show Session Usage Pill") {
+            session.showsUsagePlatter.toggle()
         }
         Button("Collapse to Blossom") { session.glassForm = .collapsed }
         if session.annotationCount > 0 {
@@ -967,6 +1119,151 @@ struct AnnotationPillView: View {
     }
 }
 
+/// Compact Liquid Glass attachment chips bar (`PendingAppAttachments`) shown directly beneath the composer capsule.
+struct ComposerAttachmentChipsBar: View {
+    let attachments: [ComposerAttachment]
+    let onRemove: (UUID) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachments) { attachment in
+                    ComposerAttachmentChipView(attachment: attachment) {
+                        onRemove(attachment.id)
+                    }
+                    .transition(.scale(scale: 0.88).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 1)
+        }
+        .frame(width: 404, alignment: .leading)
+    }
+}
+
+private struct ComposerAttachmentChipView: View {
+    let attachment: ComposerAttachment
+    let onRemove: () -> Void
+
+    private var thumbnailImage: NSImage? {
+        guard let data = attachment.imageJPEGData else { return nil }
+        return NSImage(data: data)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let nsImage = thumbnailImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 20, height: 20)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            } else {
+                Image(systemName: attachment.symbolName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                    .frame(width: 18, height: 18)
+            }
+
+            VStack(alignment: .leading, spacing: 0.5) {
+                Text(attachment.displayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.94))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 118, alignment: .leading)
+
+                Text(attachment.formattedByteCount)
+                    .font(.system(size: 9.5, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove \(attachment.displayName)")
+            .accessibilityLabel("Remove \(attachment.displayName)")
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4.5)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
+        .help("\(attachment.displayName) (\(attachment.mimeType), \(attachment.formattedByteCount))")
+    }
+}
+
+/// Sleek translucent session usage telemetry pill (`ActivityPlatterModel.Activity.usage`).
+struct UsageActivityPillView: View {
+    let summary: SessionUsageSummary
+    let onDismiss: () -> Void
+
+    private var detailedTooltip: String {
+        var lines: [String] = [
+            "Model: \(summary.modelName.isEmpty ? summary.shortModelName : summary.modelName)",
+            "Turns: \(summary.turns)",
+            "Tokens: \(summary.formattedInputTokens) in / \(summary.formattedOutputTokens) out (\(summary.formattedTotalTokens) total)"
+        ]
+        if summary.cachedTokens > 0 {
+            lines.append("Cached: \(summary.formattedCachedTokens)")
+        }
+        if summary.estimatedActiveSeconds >= 1 {
+            lines.append("Active time: \(summary.formattedActiveDuration)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private var compactModelLabel: String {
+        let name = summary.shortModelName
+        guard name.count > 24 else { return name }
+        return String(name.prefix(23)) + "…"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "chart.bar.xaxis")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(red: 0.24, green: 0.58, blue: 1.00))
+
+            Text(summary.badgeLabel)
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.primary.opacity(0.94))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if summary.turns > 0 || summary.totalTokens > 0 {
+                Text(compactModelLabel)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Hide Session Usage Pill")
+            .accessibilityLabel("Hide Session Usage Pill")
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6)
+        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .shadow(color: Color.black.opacity(0.16), radius: 11, y: 4)
+        .help(detailedTooltip)
+    }
+}
+
 struct QueuedTasksPlatter: View {
     let tasks: [SessionTaskRecord]
     var onPromote: ((SessionTaskRecord) -> Void)? = nil
@@ -1121,6 +1418,7 @@ enum ActivityPlatterKind: Int, CaseIterable, Comparable, Hashable, Sendable {
     case assistantReply
     case queuedTasks
     case annotations
+    case usage
 
     static func < (lhs: ActivityPlatterKind, rhs: ActivityPlatterKind) -> Bool {
         lhs.rawValue < rhs.rawValue

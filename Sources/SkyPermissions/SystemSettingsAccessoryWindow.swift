@@ -304,6 +304,7 @@ public struct HostedDraggableApplicationView: NSViewRepresentable {
 public final class SystemSettingsAccessoryWindow: NSPanel {
     private let hostingView: NSHostingView<SystemSettingsAccessoryContentView>
     public static let panelWidth: CGFloat = 304
+    public static let cornerRadius: CGFloat = PermissionRowTransitionGeometry.defaultDestinationCornerRadius
 
     public init(coordinator: SystemSettingsAccessCoordinator) {
         let rootView = SystemSettingsAccessoryContentView(coordinator: coordinator)
@@ -346,6 +347,15 @@ public final class SystemSettingsAccessoryWindow: NSPanel {
         let fitting = hostingView.fittingSize
         let height = min(max(fitting.height, 340), 560)
         return CGSize(width: Self.panelWidth, height: height)
+    }
+
+    /// Positions and reveals the interactive panel immediately at the landing frame of a flying transition.
+    public func revealFromTransition(frame: CGRect) {
+        setFrame(frame, display: true, animate: false)
+        alphaValue = 1.0
+        if !isVisible {
+            orderFrontRegardless()
+        }
     }
 }
 
@@ -712,7 +722,7 @@ public struct SidebarInstructions: View {
 private extension View {
     @ViewBuilder
     func accessoryLiquidGlassSurface() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: SystemSettingsAccessoryWindow.cornerRadius, style: .continuous)
         if #available(macOS 26.0, *) {
             self
                 .background(

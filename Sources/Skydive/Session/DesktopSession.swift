@@ -38,6 +38,8 @@ public final class DesktopSession {
     public var isComposerVisible: Bool = false
     public var draftText: String = ""
     public var promptHistory: [String] = []
+    public var pendingAttachments: [ComposerAttachment] = []
+    public var showsUsagePlatter: Bool = false
 
     /// Active profile's reasoning effort level, persisted back into `preferences.profiles`.
     public var activeReasoningEffort: ReasoningEffort {
@@ -69,6 +71,20 @@ public final class DesktopSession {
     public var noticeMessage: String?
     public var annotationCount: Int = 0
     public var statistics = EngineStatisticsSnapshot()
+
+    /// Compact live session usage summary (`ProductUsage` / `SessionUsage`) derived from
+    /// engine telemetry and the active provider model.
+    public var sessionUsageSummary: SessionUsageSummary {
+        let timingSeconds = statistics.recentTimings.reduce(0.0) { $0 + ($1.totalMs / 1000.0) }
+        let inFlightSeconds = activeTurnStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        let activeSeconds = max(accumulatedActiveSeconds + inFlightSeconds, timingSeconds)
+        return SessionUsageSummary.from(
+            statistics: statistics,
+            modelName: preferences.activeProfile.model,
+            cachedTokens: accumulatedCachedTokens,
+            estimatedActiveSeconds: activeSeconds
+        )
+    }
 
     // Interactive safety & click pacing prompts
     public var pendingGuardianAssessment: GuardianAssessment?
@@ -118,6 +134,10 @@ public final class DesktopSession {
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
     private var latestAXContext: String = ""
+    private var queuedTaskAttachments: [Int: [ComposerAttachment]] = [:]
+    private var accumulatedCachedTokens: Int = 0
+    private var accumulatedActiveSeconds: TimeInterval = 0
+    private var activeTurnStartedAt: Date?
 
     public init(
         preferences: SkydivePreferences? = nil,
@@ -274,31 +294,203 @@ public final class DesktopSession {
         }
     }
 
+    // MARK: - Composer Attachments (`PendingAppAttachments`)
+
+    public func attachFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        var queue = ComposerAttachmentQueue(items: pendingAttachments)
+        var addedCount = 0
+        var duplicateCount = 0
+        var unreadableCount = 0
+        var limitMessage: String?
+
+        for url in urls {
+            guard let attachment = ComposerAttachment.fromFileURL(url) else {
+                unreadableCount += 1
+                continue
+            }
+            switch queue.add(attachment) {
+            case .added:
+                addedCount += 1
+            case .duplicate:
+                duplicateCount += 1
+            case .maxCountReached(let maxCount):
+                limitMessage = "You can attach up to \(maxCount) files at once."
+            case .maxTotalBytesReached(let maxBytes):
+                limitMessage = "Attachments exceed the \(ComposerAttachment.formatByteCount(maxBytes)) limit."
+            }
+        }
+
+        pendingAttachments = queue.items
+        if let limitMessage {
+            noticeMessage = limitMessage
+        } else if addedCount == 0 && unreadableCount > 0 {
+            noticeMessage = unreadableCount == 1
+                ? "Couldn’t attach that item (folders and unreadable files aren’t supported)."
+                : "Couldn’t attach \(unreadableCount) items."
+        } else if addedCount == 0 && duplicateCount > 0 {
+            noticeMessage = duplicateCount == 1 ? "That file is already attached." : "Those files are already attached."
+        } else if addedCount > 0 {
+            noticeMessage = nil
+        }
+    }
+
+    @discardableResult
+    public func attachImageData(_ data: Data, name: String? = nil) -> Bool {
+        let resolvedName: String
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedName = name
+        } else {
+            let nextIndex = pendingAttachments.filter(\.isImage).count + 1
+            resolvedName = nextIndex == 1 ? "Pasted Image.jpg" : "Pasted Image \(nextIndex).jpg"
+        }
+        guard let attachment = ComposerAttachment.fromImageData(data, name: resolvedName) else {
+            noticeMessage = "Couldn’t decode image attachment."
+            return false
+        }
+        return enqueueSingleAttachment(attachment)
+    }
+
+    @discardableResult
+    public func attachTextSnippet(_ text: String, name: String? = nil) -> Bool {
+        let resolvedName: String
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedName = name
+        } else {
+            let nextIndex = pendingAttachments.filter(\.isText).count + 1
+            resolvedName = nextIndex == 1 ? "Snippet.txt" : "Snippet \(nextIndex).txt"
+        }
+        guard let attachment = ComposerAttachment.fromTextSnippet(text, name: resolvedName) else {
+            return false
+        }
+        return enqueueSingleAttachment(attachment)
+    }
+
+    public func pasteAttachmentFromClipboard() -> Bool {
+        let pasteboard = NSPasteboard.general
+
+        // 1. File URLs copied in Finder or other apps
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            attachFiles(urls)
+            return true
+        }
+
+        // 2. Image payloads copied to clipboard (PNG, JPEG, HEIC, TIFF)
+        let imageTypes: [(NSPasteboard.PasteboardType, String)] = [
+            (.png, "png"),
+            (NSPasteboard.PasteboardType("public.jpeg"), "jpg"),
+            (NSPasteboard.PasteboardType("public.heic"), "heic"),
+            (.tiff, "tiff")
+        ]
+        for (pbType, _) in imageTypes {
+            if let data = pasteboard.data(forType: pbType), !data.isEmpty {
+                return attachImageData(data)
+            }
+        }
+        if let image = NSImage(pasteboard: pasteboard),
+           let tiff = image.tiffRepresentation, !tiff.isEmpty {
+            return attachImageData(tiff)
+        }
+
+        return false
+    }
+
+    public func removeAttachment(id: UUID) {
+        var queue = ComposerAttachmentQueue(items: pendingAttachments)
+        queue.remove(id: id)
+        pendingAttachments = queue.items
+    }
+
+    public func clearAttachments() {
+        pendingAttachments.removeAll()
+    }
+
+    private func enqueueSingleAttachment(_ attachment: ComposerAttachment) -> Bool {
+        var queue = ComposerAttachmentQueue(items: pendingAttachments)
+        switch queue.add(attachment) {
+        case .added:
+            pendingAttachments = queue.items
+            noticeMessage = nil
+            return true
+        case .duplicate:
+            noticeMessage = "That item is already attached."
+            return false
+        case .maxCountReached(let maxCount):
+            noticeMessage = "You can attach up to \(maxCount) files at once."
+            return false
+        case .maxTotalBytesReached(let maxBytes):
+            noticeMessage = "Attachments exceed the \(ComposerAttachment.formatByteCount(maxBytes)) limit."
+            return false
+        }
+    }
+
+    private static func defaultPromptForAttachments(_ attachments: [ComposerAttachment]) -> String {
+        guard !attachments.isEmpty else { return "" }
+        if attachments.count == 1 {
+            let item = attachments[0]
+            return item.isImage
+                ? "Inspect the attached image (\(item.displayName))."
+                : "Inspect the attached file (\(item.displayName))."
+        }
+        let imageCount = attachments.filter(\.isImage).count
+        if imageCount == attachments.count {
+            return "Inspect the \(attachments.count) attached images."
+        }
+        return "Inspect the \(attachments.count) attached files."
+    }
+
+    private static func attachmentLogSummary(_ attachments: [ComposerAttachment]) -> String {
+        guard !attachments.isEmpty else { return "" }
+        let items = attachments.map { "\($0.displayName) (\($0.kind.rawValue), \($0.formattedByteCount))" }
+        return "Attachments (\(attachments.count)): " + items.joined(separator: ", ")
+    }
+
     // MARK: - User Actions & Multi-Task Queue
 
     public func submitPrompt(_ rawText: String? = nil, source: TaskInputSource = .text) {
-        let text = (rawText ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let raw = (rawText ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentsSnapshot = pendingAttachments
+        guard !raw.isEmpty || !attachmentsSnapshot.isEmpty else { return }
 
+        let text = raw.isEmpty ? Self.defaultPromptForAttachments(attachmentsSnapshot) : raw
         guard text.utf8.count <= SkydiveConstants.maxInputUTF8Bytes else {
             noticeMessage = "Skydive input exceeds the 8192-byte limit."
             return
         }
 
         draftText = ""
+        pendingAttachments.removeAll()
         noticeMessage = nil
         if promptHistory.last != text {
             promptHistory.append(text)
         }
 
+        let attachmentDetail = Self.attachmentLogSummary(attachmentsSnapshot)
+        let firstAttachmentThumb = attachmentsSnapshot.first(where: { $0.imageJPEGData != nil })?.imageJPEGData
+
         // If native realtime voice session is already connected, steer it directly
         if isVoiceActive && !isLocalVoiceMode, let realtime = realtimeTransceiver {
-            log.append(channel: .user, title: text)
+            log.append(
+                channel: .user,
+                title: text,
+                detail: attachmentDetail,
+                thumbnailJPEG: firstAttachmentThumb
+            )
             statusHeadline = "Steering live session…"
             resumeVoiceToolsAfterUserTurn()
+            var realtimeText = text
+            let textAttachmentBlocks = attachmentsSnapshot
+                .filter { !$0.isImage }
+                .map { VisionTurnClient.formatAttachedFileBlock(for: $0) }
+            if !textAttachmentBlocks.isEmpty {
+                realtimeText += "\n\n" + textAttachmentBlocks.joined(separator: "\n\n")
+            }
             Task {
                 let frame = try? await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
-                await realtime.sendTextPrompt(text, latestFrame: frame)
+                await realtime.sendTextPrompt(realtimeText, latestFrame: frame)
             }
             return
         }
@@ -313,15 +505,24 @@ public final class DesktopSession {
                     state: .queued,
                     priority: priority
                 ) {
+                    if !attachmentsSnapshot.isEmpty {
+                        queuedTaskAttachments[queued.id] = attachmentsSnapshot
+                    }
                     await reloadTasksAndNotes()
-                    log.append(channel: .system, title: "Queued task #\(queued.id)", detail: text)
+                    let queueDetail = attachmentDetail.isEmpty ? text : "\(text)\n\(attachmentDetail)"
+                    log.append(
+                        channel: .system,
+                        title: "Queued task #\(queued.id)",
+                        detail: queueDetail,
+                        thumbnailJPEG: firstAttachmentThumb
+                    )
                     noticeMessage = "Queued next: \"\(queued.title)\""
                 }
             }
             return
         }
 
-        startTextVisionTask(prompt: text, existingTask: nil)
+        startTextVisionTask(prompt: text, existingTask: nil, attachments: attachmentsSnapshot)
     }
 
     public func resumeTask(_ task: SessionTaskRecord) {
@@ -362,6 +563,7 @@ public final class DesktopSession {
     }
 
     public func cancelQueuedTask(_ task: SessionTaskRecord) {
+        queuedTaskAttachments.removeValue(forKey: task.id)
         Task {
             try? await taskStore?.deleteTask(id: task.id)
             await reloadTasksAndNotes()
@@ -530,7 +732,12 @@ public final class DesktopSession {
 
     // MARK: - Vision + Tool Execution Loop
 
-    private func startTextVisionTask(prompt: String, existingTask: SessionTaskRecord?, resumeContext: String? = nil) {
+    private func startTextVisionTask(
+        prompt: String,
+        existingTask: SessionTaskRecord?,
+        resumeContext: String? = nil,
+        attachments: [ComposerAttachment] = []
+    ) {
         activeRunTask?.cancel()
         applyPreferencesToSubsystems()
 
@@ -556,7 +763,14 @@ public final class DesktopSession {
         statusHeadline = prompt
         lastAssistantReply = ""
         desktopInput.resetCancellation()
-        log.append(channel: .user, title: prompt)
+        let attachmentDetail = Self.attachmentLogSummary(attachments)
+        let firstAttachmentThumb = attachments.first(where: { $0.imageJPEGData != nil })?.imageJPEGData
+        log.append(
+            channel: .user,
+            title: prompt,
+            detail: attachmentDetail,
+            thumbnailJPEG: firstAttachmentThumb
+        )
 
         let client = VisionTurnClient(profile: profile, apiKey: apiKey)
         self.visionClient = client
@@ -568,7 +782,8 @@ public final class DesktopSession {
                 profile: profile,
                 client: client,
                 existingTask: existingTask,
-                resumeContext: resumeContext
+                resumeContext: resumeContext,
+                attachments: attachments
             )
         }
     }
@@ -578,12 +793,14 @@ public final class DesktopSession {
         profile: EngineProfile,
         client: VisionTurnClient,
         existingTask: SessionTaskRecord?,
-        resumeContext: String? = nil
+        resumeContext: String? = nil,
+        attachments: [ComposerAttachment] = []
     ) async {
         let runToken = UUID()
         activeVisionRunToken = runToken
         refreshAgentActing()
         defer {
+            activeTurnStartedAt = nil
             if activeVisionRunToken == runToken {
                 activeVisionRunToken = nil
             }
@@ -619,6 +836,7 @@ public final class DesktopSession {
 
             var pendingToolFeedback: [(callID: String, name: String, result: String)] = []
             var stepPrompt: String? = prompt
+            var stepAttachments: [ComposerAttachment] = attachments
             if let resumeContext, !resumeContext.isEmpty {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
@@ -660,24 +878,33 @@ public final class DesktopSession {
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
-                let promptForRecord = stepPrompt ?? "(Step \(step) — visual observation after tool execution)"
+                activeTurnStartedAt = turnStartedAt
+                var promptForRecord = stepPrompt ?? "(Step \(step) — visual observation after tool execution)"
+                if !stepAttachments.isEmpty {
+                    promptForRecord += "\n[\(Self.attachmentLogSummary(stepAttachments))]"
+                }
                 let turn = try await client.sendTurn(
                     systemPrompt: systemPrompt,
                     input: ConversationStepInput(
                         userPrompt: stepPrompt,
                         frame: frame,
                         accessibilityText: axPresentation.text,
-                        toolFeedback: pendingToolFeedback
+                        toolFeedback: pendingToolFeedback,
+                        attachments: stepAttachments
                     )
                 )
                 stepPrompt = nil
+                stepAttachments.removeAll()
                 pendingToolFeedback.removeAll()
 
                 let readyTs = SessionTimestamp()
                 let turnLatencyMs = captureTs.elapsedMilliseconds(to: readyTs)
+                accumulatedActiveSeconds += max(0, Date().timeIntervalSince(turnStartedAt))
+                activeTurnStartedAt = nil
                 statistics.turns += 1
                 statistics.inputTokens += turn.inputTokens
                 statistics.outputTokens += turn.outputTokens
+                accumulatedCachedTokens += turn.cachedTokens
                 metadataBuilder.addTokens(turn.inputTokens + turn.outputTokens)
                 log.recordConnectionLatency(turnLatencyMs, kind: .modelRoundTrip)
 
@@ -866,8 +1093,9 @@ public final class DesktopSession {
         // Auto-promote the next queued task if present
         if let nextTask = await taskStore?.nextQueuedTask() {
             activeRunTask = nil
+            let nextAttachments = queuedTaskAttachments.removeValue(forKey: nextTask.id) ?? []
             log.append(channel: .system, title: "Starting next queued task #\(nextTask.id)", detail: nextTask.title)
-            startTextVisionTask(prompt: nextTask.request, existingTask: nextTask)
+            startTextVisionTask(prompt: nextTask.request, existingTask: nextTask, attachments: nextAttachments)
             return
         }
 

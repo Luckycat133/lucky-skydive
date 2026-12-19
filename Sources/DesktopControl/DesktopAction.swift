@@ -789,3 +789,46 @@ public enum SkydiveColorParser {
         }
     }
 }
+
+/// Pure coordinate helper for mapping action points between a window-pinned capture image
+/// and macOS global desktop points while respecting the pinned window's live screen bounds.
+public struct WindowPinCoordinateMapper: Equatable, Sendable {
+    public let windowID: CGWindowID
+    public let windowTitle: String?
+    public let windowBounds: CGRect
+    public let pictureSize: CGSize
+
+    public init(
+        windowID: CGWindowID,
+        windowTitle: String? = nil,
+        windowBounds: CGRect,
+        pictureSize: CGSize
+    ) {
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+        self.windowBounds = windowBounds
+        self.pictureSize = pictureSize
+    }
+
+    /// Maps a point in pinned-window picture coordinates into global macOS desktop coordinates,
+    /// clamping to the pinned window bounds when `clampToWindow` is true.
+    public func desktopPoint(fromPicturePoint point: CGPoint, clampToWindow: Bool = true) -> CGPoint {
+        guard pictureSize.width > 0, pictureSize.height > 0 else {
+            return windowBounds.origin
+        }
+        let rawX = windowBounds.minX + (point.x / pictureSize.width) * windowBounds.width
+        let rawY = windowBounds.minY + (point.y / pictureSize.height) * windowBounds.height
+        guard clampToWindow else {
+            return CGPoint(x: rawX, y: rawY)
+        }
+        return CGPoint(
+            x: min(max(rawX, windowBounds.minX), windowBounds.maxX),
+            y: min(max(rawY, windowBounds.minY), windowBounds.maxY)
+        )
+    }
+
+    /// Returns whether a global desktop point falls within the pinned window's live bounds.
+    public func contains(desktopPoint point: CGPoint) -> Bool {
+        windowBounds.contains(point)
+    }
+}

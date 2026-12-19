@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct PermissionGuidePanel: View {
@@ -23,6 +24,12 @@ public struct PermissionGuidePanel: View {
                     onRequest: { manager.request(kind) },
                     onFocusGuide: { manager.openGuidedApproval(for: kind) },
                     onOpenSettings: { manager.openSystemSettings(for: kind) }
+                )
+                .background(
+                    PermissionRowScreenFrameProbe(
+                        kind: kind,
+                        registry: manager.guideCoordinator.rowRegistry
+                    )
                 )
             }
 
@@ -179,7 +186,7 @@ public extension View {
 private extension View {
     @ViewBuilder
     func permissionCardSurface() -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PermissionRowTransitionGeometry.defaultSourceCornerRadius, style: .continuous)
         if #available(macOS 26.0, *) {
             self
                 .glassEffect(.regular, in: shape)
@@ -196,5 +203,125 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9)
                 )
         }
+    }
+}
+
+// MARK: - Live Screen-Space Frame Probe
+
+/// Lightweight non-interactive `NSViewRepresentable` that reports a permission row's live
+/// AppKit screen-space `CGRect` into `PermissionRowSourceRegistry` for cross-window transitions.
+public struct PermissionRowScreenFrameProbe: NSViewRepresentable {
+    public let kind: SkydivePermissionKind
+    public let registry: PermissionRowSourceRegistry
+
+    public init(kind: SkydivePermissionKind, registry: PermissionRowSourceRegistry) {
+        self.kind = kind
+        self.registry = registry
+    }
+
+    public func makeNSView(context: Context) -> PermissionRowScreenFrameProbeView {
+        let view = PermissionRowScreenFrameProbeView()
+        view.configure(kind: kind, registry: registry)
+        return view
+    }
+
+    public func updateNSView(_ nsView: PermissionRowScreenFrameProbeView, context: Context) {
+        nsView.configure(kind: kind, registry: registry)
+        nsView.reportCurrentScreenFrame()
+    }
+}
+
+@MainActor
+public final class PermissionRowScreenFrameProbeView: NSView {
+    private var kind: SkydivePermissionKind = .screenRecording
+    private weak var registry: PermissionRowSourceRegistry?
+    private var windowObservers: [NSObjectProtocol] = []
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        let observers = windowObservers
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeWindowObservers()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installWindowObservers(for: window)
+        reportCurrentScreenFrame()
+    }
+
+    public override func layout() {
+        super.layout()
+        reportCurrentScreenFrame()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        reportCurrentScreenFrame()
+    }
+
+    public override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        reportCurrentScreenFrame()
+    }
+
+    func configure(kind: SkydivePermissionKind, registry: PermissionRowSourceRegistry) {
+        self.kind = kind
+        self.registry = registry
+    }
+
+    func reportCurrentScreenFrame() {
+        guard let window, window.isVisible, bounds.width > 1, bounds.height > 1 else { return }
+        let rectInWindow = convert(bounds, to: nil)
+        let screenRect = window.convertToScreen(rectInWindow)
+        registry?.register(frame: screenRect, for: kind)
+    }
+
+    private func installWindowObservers(for targetWindow: NSWindow?) {
+        removeWindowObservers()
+        guard let targetWindow else { return }
+        let names: [Notification.Name] = [
+            NSWindow.didMoveNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didChangeScreenNotification
+        ]
+        for name in names {
+            let token = NotificationCenter.default.addObserver(
+                forName: name,
+                object: targetWindow,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.reportCurrentScreenFrame()
+                }
+            }
+            windowObservers.append(token)
+        }
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
     }
 }

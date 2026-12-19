@@ -179,12 +179,13 @@ struct SkydiveOnboardingView: View {
 
         var isPractice: Bool { practiceExercise != nil }
 
-        /// Window content size per step; the keyboard and Practice exercises need more room than the text steps.
+        /// Window content size per step; the welcome demo, keyboard, and Practice exercises need more room than the text steps.
         var contentSize: CGSize {
             if isPractice {
                 return CGSize(width: 860, height: 700)
             }
             switch self {
+            case .welcome: return CGSize(width: 660, height: 670)
             case .shortcut: return CGSize(width: 640, height: 680)
             default: return CGSize(width: 640, height: 580)
             }
@@ -204,8 +205,8 @@ struct SkydiveOnboardingView: View {
         ZStack {
             OnboardingSkyBackground(stepIndex: step.rawValue)
 
-            VStack(spacing: 16) {
-                Spacer(minLength: 10)
+            VStack(spacing: step == .welcome ? 12 : 16) {
+                Spacer(minLength: step == .welcome ? 2 : 10)
 
                 // Hero emblem: 3D Parachute + Liquid-Glass Blossom (hidden on roomy Practice exercise steps)
                 if !step.isPractice {
@@ -214,7 +215,7 @@ struct SkydiveOnboardingView: View {
 
                 VStack(spacing: 6) {
                     Text(stepTitle)
-                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .font(.system(size: step == .welcome ? 24 : 26, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
 
                     Text(stepSubtitle)
@@ -232,18 +233,18 @@ struct SkydiveOnboardingView: View {
 
                 // Stage Card
                 stageBody
-                    .frame(maxWidth: step.isPractice ? 800 : 540)
+                    .frame(maxWidth: step.isPractice ? 800 : (step == .welcome ? 584 : 540))
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
 
-                Spacer(minLength: 6)
+                Spacer(minLength: step == .welcome ? 2 : 6)
 
                 // Footer Controls
                 footerBar
-                    .frame(maxWidth: step.isPractice ? 800 : 540)
+                    .frame(maxWidth: step.isPractice ? 800 : (step == .welcome ? 584 : 540))
                     .padding(.bottom, 6)
             }
             .padding(.horizontal, 32)
-            .padding(.vertical, 20)
+            .padding(.vertical, step == .welcome ? 16 : 20)
         }
         .frame(width: step.contentSize.width, height: step.contentSize.height)
         .background(OnboardingWindowAccessor(window: $hostWindow))
@@ -273,7 +274,25 @@ struct SkydiveOnboardingView: View {
     @ViewBuilder
     private var heroEmblem: some View {
         switch step {
-        case .welcome, .ready:
+        case .welcome:
+            ZStack {
+                ParachuteCanopyView()
+                    .frame(width: 184, height: 84)
+                    .offset(y: -14)
+                BlossomMetalSurface(
+                    voiceActive: true,
+                    working: false,
+                    speechLevel: 0.25,
+                    isOrb: true,
+                    showsCenterMark: true
+                )
+                .frame(width: 48, height: 48)
+                .offset(y: 18)
+                .shadow(color: Color(red: 53/255, green: 102/255, blue: 240/255).opacity(0.5), radius: 14, y: 4)
+            }
+            .frame(height: 88)
+
+        case .ready:
             ZStack {
                 ParachuteCanopyView()
                     .frame(width: 240, height: 124)
@@ -281,7 +300,7 @@ struct SkydiveOnboardingView: View {
                 BlossomMetalSurface(
                     voiceActive: true,
                     working: false,
-                    speechLevel: step == .ready ? 0.45 : 0.25,
+                    speechLevel: 0.45,
                     isOrb: true,
                     showsCenterMark: true
                 )
@@ -308,30 +327,7 @@ struct SkydiveOnboardingView: View {
     private var stageBody: some View {
         switch step {
         case .welcome:
-            VStack(alignment: .leading, spacing: 12) {
-                OnboardingFeatureRow(
-                    icon: "eye.fill",
-                    title: "Live Screen Understanding",
-                    detail: "Observes your macOS display and Accessibility tree in real time."
-                )
-                OnboardingFeatureRow(
-                    icon: "waveform",
-                    title: "Voice & Single-Line Glass Control",
-                    detail: "Speak naturally or type in a minimal floating Liquid Glass capsule."
-                )
-                OnboardingFeatureRow(
-                    icon: "sparkles.rectangle.stack.fill",
-                    title: "Native Liquid Glass Guidance",
-                    detail: "Draws translucent platters, highlights, and ink directly over your apps."
-                )
-                OnboardingFeatureRow(
-                    icon: "hand.raised.fill",
-                    title: "Instant Takeover & Safety Guardian",
-                    detail: "Move your mouse to pause immediately, or press Escape twice to stop."
-                )
-            }
-            .padding(18)
-            .onboardingGlassCard()
+            OnboardingWelcomeDemoStage()
 
         case .permissions:
             PermissionGuidePanel(manager: session.permissions, includeMicrophone: true)
@@ -849,30 +845,6 @@ private struct OnboardingMicrophoneStep: View {
 }
 
 // MARK: - Onboarding Subviews
-
-private struct OnboardingFeatureRow: View {
-    let icon: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color(red: 0.52, green: 0.78, blue: 1.0))
-                .frame(width: 24, height: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text(detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-}
 
 private struct OnboardingPrimaryButton: View {
     let title: String

@@ -29,6 +29,11 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     /// Titles of Skydive's own windows that stay visible to the agent even when
     /// Skydive's UI is excluded from capture (so it can see and drive Practice Lab).
     public var exceptingWindowTitles: [String]
+    /// Optional `CGWindowID` to pin capture to a specific target window. When `nil`
+    /// (or if the pinned window closes), capture falls back gracefully to the full display.
+    public var pinnedWindowID: CGWindowID?
+    /// Optional display title metadata for the currently pinned target window.
+    public var pinnedWindowTitle: String?
 
     public static let defaultExceptingWindowTitles = ["Skydive Practice Lab", "Welcome to Skydive"]
 
@@ -41,7 +46,9 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         compositeCursor: Bool = true,
         includeMultiDisplayStrip: Bool = true,
         codec: DesktopCodec = .jpeg,
-        exceptingWindowTitles: [String] = ScreenCaptureSettings.defaultExceptingWindowTitles
+        exceptingWindowTitles: [String] = ScreenCaptureSettings.defaultExceptingWindowTitles,
+        pinnedWindowID: CGWindowID? = nil,
+        pinnedWindowTitle: String? = nil
     ) {
         self.preferredDisplayUUID = preferredDisplayUUID
         self.fps = fps
@@ -52,6 +59,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         self.includeMultiDisplayStrip = includeMultiDisplayStrip
         self.codec = codec
         self.exceptingWindowTitles = exceptingWindowTitles
+        self.pinnedWindowID = pinnedWindowID
+        self.pinnedWindowTitle = pinnedWindowTitle
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -64,6 +73,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         case includeMultiDisplayStrip
         case codec
         case exceptingWindowTitles
+        case pinnedWindowID
+        case pinnedWindowTitle
     }
 
     /// Tolerant decoding so previously persisted settings (missing newer keys) keep loading.
@@ -79,6 +90,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         includeMultiDisplayStrip = try c.decodeIfPresent(Bool.self, forKey: .includeMultiDisplayStrip) ?? defaults.includeMultiDisplayStrip
         codec = try c.decodeIfPresent(DesktopCodec.self, forKey: .codec) ?? defaults.codec
         exceptingWindowTitles = try c.decodeIfPresent([String].self, forKey: .exceptingWindowTitles) ?? defaults.exceptingWindowTitles
+        pinnedWindowID = try c.decodeIfPresent(CGWindowID.self, forKey: .pinnedWindowID)
+        pinnedWindowTitle = try c.decodeIfPresent(String.self, forKey: .pinnedWindowTitle)
     }
 }
 
@@ -91,6 +104,10 @@ public struct CapturedFrame: Sendable {
     public let cursorLocation: CGPoint
     public let timestamp: SessionTimestamp
     public let multiDisplayLayout: DisplayStripLayout?
+    /// Non-nil when this frame was captured from a pinned target window rather than a full display.
+    public let pinnedWindowID: CGWindowID?
+    /// Title metadata of the pinned window when `pinnedWindowID` is set.
+    public let pinnedWindowTitle: String?
 
     public init(
         jpegData: Data,
@@ -100,7 +117,9 @@ public struct CapturedFrame: Sendable {
         displayUUID: String,
         cursorLocation: CGPoint,
         timestamp: SessionTimestamp = SessionTimestamp(),
-        multiDisplayLayout: DisplayStripLayout? = nil
+        multiDisplayLayout: DisplayStripLayout? = nil,
+        pinnedWindowID: CGWindowID? = nil,
+        pinnedWindowTitle: String? = nil
     ) {
         self.jpegData = jpegData
         self.pictureSize = pictureSize
@@ -110,6 +129,12 @@ public struct CapturedFrame: Sendable {
         self.cursorLocation = cursorLocation
         self.timestamp = timestamp
         self.multiDisplayLayout = multiDisplayLayout
+        self.pinnedWindowID = pinnedWindowID
+        self.pinnedWindowTitle = pinnedWindowTitle
+    }
+
+    public var isWindowPinned: Bool {
+        pinnedWindowID != nil
     }
 
     public var base64JPEG: String {
@@ -163,6 +188,9 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     private var filterReconcileTask: Task<Void, Never>?
     private var isRetargeting = false
     private var exceptedWindowIDs: Set<CGWindowID> = []
+    private var activePinnedWindowID: CGWindowID?
+    private var activePinnedWindowTitle: String?
+    private var activePinnedBounds: CGRect?
     private var cachedDisplays: [LocalDisplayInfo] = []
     private var thumbnailCache: [CGDirectDisplayID: CGImage] = [:]
     private var lastAuxRefreshUptime: UInt64 = 0
@@ -184,6 +212,21 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return latestFrame
+    }
+
+    /// Currently active pinned window ID, or `nil` when capturing a full display.
+    public var currentPinnedWindowID: CGWindowID? {
+        lock.withLock { activePinnedWindowID }
+    }
+
+    /// Dynamically updates or clears the pinned target window on a running capture stream,
+    /// reconciling the live `SCStream` filter (with automatic full-display fallback if closed).
+    public func setPinnedWindow(id: CGWindowID?, title: String? = nil) {
+        lock.withLock {
+            settings.pinnedWindowID = id
+            settings.pinnedWindowTitle = id == nil ? nil : title
+        }
+        reconcileStreamFilter(retargetDisplay: true)
     }
 
     /// Display UUID currently being peeked at, or nil when following the permanent
@@ -297,10 +340,15 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             throw SkydiveError.displayUnavailable("The selected local display is unavailable.")
         }
 
-        let filter = Self.makeFilter(content: content, display: scDisplay, settings: settings)
-        let config = Self.makeStreamConfiguration(for: targetInfo, settings: settings)
+        let target = Self.resolveCaptureTarget(
+            content: content,
+            display: scDisplay,
+            displayInfo: targetInfo,
+            settings: settings
+        )
+        let config = Self.makeStreamConfiguration(forBounds: target.captureBounds, settings: settings)
 
-        let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+        let scStream = SCStream(filter: target.filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
 
         let excepted = Set(Self.exceptedWindows(content: content, settings: settings).map(\.windowID))
@@ -313,6 +361,9 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             self.isRetargeting = false
             self.lastEmitUptime = 0
             self.exceptedWindowIDs = excepted
+            self.activePinnedWindowID = target.pinnedWindowID
+            self.activePinnedWindowTitle = target.pinnedWindowTitle
+            self.activePinnedBounds = target.isWindowPinned ? target.captureBounds : nil
             self.cachedDisplays = displays
             self.thumbnailCache = [:]
             self.lastAuxRefreshUptime = 0
@@ -328,6 +379,9 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             self.isRunning = false
             let s = self.stream
             self.stream = nil
+            self.activePinnedWindowID = nil
+            self.activePinnedWindowTitle = nil
+            self.activePinnedBounds = nil
             self.thumbnailCache = [:]
             return s
         }()
@@ -352,19 +406,24 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             throw SkydiveError.displayUnavailable("The selected local display is unavailable.")
         }
 
-        let filter = Self.makeFilter(content: content, display: scDisplay, settings: settings)
+        let resolvedTarget = Self.resolveCaptureTarget(
+            content: content,
+            display: scDisplay,
+            displayInfo: targetInfo,
+            settings: settings
+        )
         let config = SCStreamConfiguration()
-        let scaled = Self.scaledDimensions(source: targetInfo.bounds.size, maxDimension: settings.maxDimension)
+        let scaled = Self.scaledDimensions(source: resolvedTarget.captureBounds.size, maxDimension: settings.maxDimension)
         config.width = Int(scaled.width)
         config.height = Int(scaled.height)
         config.showsCursor = settings.compositeCursor
 
-        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: resolvedTarget.filter, configuration: config)
         var finalImage = cgImage
         var stripLayout: DisplayStripLayout?
 
         let allDisplays = DisplaySelection.currentDisplays()
-        if settings.includeMultiDisplayStrip && allDisplays.count > 1 {
+        if !resolvedTarget.isWindowPinned && settings.includeMultiDisplayStrip && allDisplays.count > 1 {
             var imagesByID: [CGDirectDisplayID: CGImage] = [targetInfo.id: cgImage]
             for other in allDisplays where other.id != targetInfo.id {
                 if let scOther = content.displays.first(where: { $0.displayID == other.id }) {
@@ -400,20 +459,112 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         let frame = CapturedFrame(
             jpegData: jpeg,
             pictureSize: CGSize(width: finalImage.width, height: finalImage.height),
-            displayBounds: targetInfo.bounds,
+            displayBounds: resolvedTarget.captureBounds,
             displayID: targetInfo.id,
             displayUUID: targetInfo.uuid,
             cursorLocation: cursor,
-            multiDisplayLayout: stripLayout
+            multiDisplayLayout: stripLayout,
+            pinnedWindowID: resolvedTarget.pinnedWindowID,
+            pinnedWindowTitle: resolvedTarget.pinnedWindowTitle
         )
         lock.withLock {
             self.activeDisplay = targetInfo
+            self.activePinnedWindowID = resolvedTarget.pinnedWindowID
+            self.activePinnedWindowTitle = resolvedTarget.pinnedWindowTitle
+            self.activePinnedBounds = resolvedTarget.isWindowPinned ? resolvedTarget.captureBounds : nil
             self.latestFrame = frame
         }
         return frame
     }
 
     // MARK: - Filter / configuration builders
+
+    struct ResolvedCaptureTarget {
+        let filter: SCContentFilter
+        let captureBounds: CGRect
+        let pinnedWindowID: CGWindowID?
+        let pinnedWindowTitle: String?
+
+        var isWindowPinned: Bool {
+            pinnedWindowID != nil
+        }
+    }
+
+    /// Resolves the live `SCWindow` matching `settings.pinnedWindowID` if it is still open and on-screen.
+    /// Excludes Skydive's own HUD windows unless `includeSkydiveUI` is enabled or explicitly excepted.
+    static func resolvePinnedWindow(
+        content: SCShareableContent,
+        settings: ScreenCaptureSettings
+    ) -> SCWindow? {
+        guard let pinnedID = settings.pinnedWindowID, pinnedID != kCGNullWindowID else {
+            return nil
+        }
+        guard let window = content.windows.first(where: { $0.windowID == pinnedID }),
+              window.isOnScreen,
+              window.frame.width > 1,
+              window.frame.height > 1 else {
+            return nil
+        }
+        if !settings.includeSkydiveUI {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            if window.owningApplication?.processID == ownPID {
+                let excepted = exceptedWindows(content: content, settings: settings)
+                guard excepted.contains(where: { $0.windowID == pinnedID }) else {
+                    return nil
+                }
+            }
+        }
+        return window
+    }
+
+    /// Selects a desktop-independent window filter when `settings.pinnedWindowID` resolves to a live
+    /// on-screen window, or gracefully falls back to the full display filter when unset or closed.
+    static func resolveCaptureTarget(
+        content: SCShareableContent,
+        display: SCDisplay,
+        displayInfo: LocalDisplayInfo,
+        settings: ScreenCaptureSettings
+    ) -> ResolvedCaptureTarget {
+        if let pinned = resolvePinnedWindow(content: content, settings: settings) {
+            let title = (pinned.title?.isEmpty == false ? pinned.title : nil) ?? settings.pinnedWindowTitle
+            return ResolvedCaptureTarget(
+                filter: SCContentFilter(desktopIndependentWindow: pinned),
+                captureBounds: pinned.frame,
+                pinnedWindowID: pinned.windowID,
+                pinnedWindowTitle: title
+            )
+        }
+        return ResolvedCaptureTarget(
+            filter: makeFilter(content: content, display: display, settings: settings),
+            captureBounds: displayInfo.bounds,
+            pinnedWindowID: nil,
+            pinnedWindowTitle: nil
+        )
+    }
+
+    /// Lightweight live bounds lookup for a pinned window via `CGWindowListCopyWindowInfo`.
+    /// Returns `nil` when the pinned window has closed or moved off-screen.
+    static func liveWindowBounds(windowID: CGWindowID) -> CGRect? {
+        guard windowID != kCGNullWindowID,
+              let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in infoList {
+            guard let num = entry[kCGWindowNumber as String] as? NSNumber,
+                  CGWindowID(num.uint32Value) == windowID else { continue }
+            if let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue, !onScreen {
+                return nil
+            }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect),
+                  rect.width > 1, rect.height > 1 else {
+                return nil
+            }
+            return rect
+        }
+        return nil
+    }
 
     /// Skydive's own windows that remain capturable despite the app being excluded.
     static func exceptedWindows(content: SCShareableContent, settings: ScreenCaptureSettings) -> [SCWindow] {
@@ -441,8 +592,12 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     static func makeStreamConfiguration(for display: LocalDisplayInfo, settings: ScreenCaptureSettings) -> SCStreamConfiguration {
+        makeStreamConfiguration(forBounds: display.bounds, settings: settings)
+    }
+
+    static func makeStreamConfiguration(forBounds bounds: CGRect, settings: ScreenCaptureSettings) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        let scaled = scaledDimensions(source: display.bounds.size, maxDimension: settings.maxDimension)
+        let scaled = scaledDimensions(source: bounds.size, maxDimension: settings.maxDimension)
         config.width = Int(scaled.width)
         config.height = Int(scaled.height)
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(settings.fps.rounded()))))
@@ -490,25 +645,51 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             return
         }
         let excepted = Set(Self.exceptedWindows(content: content, settings: cfg).map(\.windowID))
+        let resolvedTarget = Self.resolveCaptureTarget(
+            content: content,
+            display: scDisplay,
+            displayInfo: target,
+            settings: cfg
+        )
+        let (prevPinnedID, prevPinnedBounds, prevExcepted) = lock.withLock {
+            (activePinnedWindowID, activePinnedBounds, exceptedWindowIDs)
+        }
         let displayChanged = target.id != current.id
-        let exceptionsChanged = lock.withLock { excepted != exceptedWindowIDs }
-        guard displayChanged || exceptionsChanged else { return }
+        let exceptionsChanged = excepted != prevExcepted
+        let pinnedChanged = resolvedTarget.pinnedWindowID != prevPinnedID
+        let pinnedSizeChanged: Bool = {
+            guard resolvedTarget.isWindowPinned, let prevBounds = prevPinnedBounds else { return false }
+            return abs(prevBounds.width - resolvedTarget.captureBounds.width) > 4
+                || abs(prevBounds.height - resolvedTarget.captureBounds.height) > 4
+        }()
+        if !displayChanged && !exceptionsChanged && !pinnedChanged && !pinnedSizeChanged {
+            if resolvedTarget.isWindowPinned {
+                lock.withLock {
+                    self.activePinnedBounds = resolvedTarget.captureBounds
+                    self.activePinnedWindowTitle = resolvedTarget.pinnedWindowTitle
+                }
+            }
+            return
+        }
 
-        let filter = Self.makeFilter(content: content, display: scDisplay, settings: cfg)
-        if displayChanged {
-            // Suppress frames while the stream switches so no frame is tagged with the wrong display.
+        let needsConfigUpdate = displayChanged || pinnedChanged || pinnedSizeChanged
+        if displayChanged || pinnedChanged {
+            // Suppress frames while the stream switches so no frame is tagged with the wrong bounds/window.
             lock.withLock { isRetargeting = true }
         }
         do {
-            if displayChanged {
-                try await stream.updateConfiguration(Self.makeStreamConfiguration(for: target, settings: cfg))
+            if needsConfigUpdate {
+                try await stream.updateConfiguration(Self.makeStreamConfiguration(forBounds: resolvedTarget.captureBounds, settings: cfg))
             }
-            try await stream.updateContentFilter(filter)
+            try await stream.updateContentFilter(resolvedTarget.filter)
             lock.withLock {
                 self.isRetargeting = false
                 guard self.stream === stream else { return }
                 self.exceptedWindowIDs = excepted
-                if displayChanged {
+                self.activePinnedWindowID = resolvedTarget.pinnedWindowID
+                self.activePinnedWindowTitle = resolvedTarget.pinnedWindowTitle
+                self.activePinnedBounds = resolvedTarget.isWindowPinned ? resolvedTarget.captureBounds : nil
+                if displayChanged || pinnedChanged {
                     self.activeDisplay = target
                     self.thumbnailCache = [:]
                     self.lastAuxRefreshUptime = 0
@@ -547,7 +728,7 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         guard let snapshot else { return }
         let (cfg, primary) = snapshot
 
-        if !cfg.includeSkydiveUI {
+        if !cfg.includeSkydiveUI || cfg.pinnedWindowID != nil {
             reconcileStreamFilter(retargetDisplay: false)
         }
 
@@ -622,6 +803,9 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
         let displays = cachedDisplays
         let thumbnails = thumbnailCache
         let hasActivePeek = currentPeekLocked() != nil
+        let pinnedID = activePinnedWindowID
+        let pinnedTitle = activePinnedWindowTitle
+        let pinnedBounds = activePinnedBounds
         lock.unlock()
 
         guard shouldEmit, let display, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -630,13 +814,31 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
             return
         }
         let cursor = CGEvent(source: nil)?.location ?? .zero
-        if !hasActivePeek,
+        if pinnedID == nil,
+           !hasActivePeek,
            cfg.preferredDisplayUUID == nil,
            displays.count > 1,
            let pointerDisplay = displays.first(where: { $0.bounds.contains(cursor) }),
            pointerDisplay.id != display.id {
             reconcileStreamFilter(retargetDisplay: true)
             return
+        }
+        var effectiveBounds = display.bounds
+        if let pinnedID {
+            if let liveBounds = Self.liveWindowBounds(windowID: pinnedID) {
+                effectiveBounds = liveBounds
+                lock.withLock {
+                    if self.activePinnedWindowID == pinnedID {
+                        self.activePinnedBounds = liveBounds
+                    }
+                }
+            } else {
+                // Pinned window closed or left the screen — fall back to full display immediately.
+                reconcileStreamFilter(retargetDisplay: true)
+                return
+            }
+        } else if let pinnedBounds {
+            effectiveBounds = pinnedBounds
         }
         scheduleAuxiliaryRefreshIfNeeded(now: now)
         guard let cgImage = makeCGImage(pixelBuffer: pixelBuffer) else { return }
@@ -645,7 +847,7 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
         var stripLayout: DisplayStripLayout?
 
         // Voice-mode multi-display strip, composed from cached thumbnails of the other displays.
-        if cfg.includeMultiDisplayStrip, displays.count > 1, displays.contains(where: { $0.id == display.id }) {
+        if pinnedID == nil, cfg.includeMultiDisplayStrip, displays.count > 1, displays.contains(where: { $0.id == display.id }) {
             var imagesByID = thumbnails
             imagesByID[display.id] = cgImage
             let pointerDisplayID = displays.first(where: { $0.bounds.contains(cursor) })?.id ?? display.id
@@ -665,11 +867,13 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
         let frame = CapturedFrame(
             jpegData: jpeg,
             pictureSize: CGSize(width: finalImage.width, height: finalImage.height),
-            displayBounds: display.bounds,
+            displayBounds: effectiveBounds,
             displayID: display.id,
             displayUUID: display.uuid,
             cursorLocation: cursor,
-            multiDisplayLayout: stripLayout
+            multiDisplayLayout: stripLayout,
+            pinnedWindowID: pinnedID,
+            pinnedWindowTitle: pinnedTitle
         )
 
         lock.lock()
@@ -680,9 +884,34 @@ extension ScreenCaptureEngine: SCStreamOutput, SCStreamDelegate {
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        lock.lock()
-        isRunning = false
-        lock.unlock()
+        let fallbackSettings: ScreenCaptureSettings? = lock.withLock {
+            guard self.stream === stream else { return nil }
+            let wasPinned = self.activePinnedWindowID != nil
+            let wasRunning = self.isRunning
+            self.isRunning = false
+            self.activePinnedWindowID = nil
+            self.activePinnedWindowTitle = nil
+            self.activePinnedBounds = nil
+            if wasPinned && wasRunning && CGPreflightScreenCaptureAccess() {
+                var fallback = self.settings
+                fallback.pinnedWindowID = nil
+                fallback.pinnedWindowTitle = nil
+                return fallback
+            }
+            return nil
+        }
+
+        if let fallbackSettings {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.start(settings: fallbackSettings)
+                } catch {
+                    self.onError?(error)
+                }
+            }
+            return
+        }
         onError?(error)
     }
 }

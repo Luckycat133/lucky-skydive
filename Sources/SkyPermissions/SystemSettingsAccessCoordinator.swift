@@ -430,6 +430,8 @@ public final class SystemSettingsAccessCoordinator {
         manager?.snapshot ?? PermissionSnapshot()
     }
 
+    @ObservationIgnored public let rowRegistry = PermissionRowSourceRegistry()
+
     private weak var manager: PermissionManager?
     private var monitorTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
@@ -437,6 +439,9 @@ public final class SystemSettingsAccessCoordinator {
     private var arrowWindow: PermissionGuideArrowWindow?
     private var suspendedWindows: [NSWindow] = []
     private var launchGraceDeadline: Date?
+    private var isTransitioningIn: Bool = false
+    private var activeTransitionSourceKind: SkydivePermissionKind?
+    @ObservationIgnored private let transitionController = SystemSettingsAccessoryTransitionController()
     @ObservationIgnored private var workspaceObserver: NSObjectProtocol?
 
     public init() {}
@@ -454,8 +459,12 @@ public final class SystemSettingsAccessCoordinator {
         self.manager = manager
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
+        transitionController.cancel()
+        isTransitioningIn = false
+        activeTransitionSourceKind = kind
         launchGraceDeadline = Date().addingTimeInterval(1.5)
 
+        let sourceRowFrame = rowRegistry.frame(for: kind)
         let initialGranted = manager.snapshot.isGranted(kind)
         let settingsWin = SystemSettingsApp.frontmostSettingsWindowFrame()
         let hasAuth = SystemSettingsApp.hasAuthenticationWindow()
@@ -480,7 +489,35 @@ public final class SystemSettingsAccessCoordinator {
 
         ensureWindowsCreated()
         suspendBlockingWindows()
-        updateLayoutAndWindows(settingsWin: settingsWin, hasAuthWindow: hasAuth)
+
+        if let accessoryWindow,
+           let sourceRowFrame,
+           !accessoryWindow.isVisible,
+           !transitionController.shouldReduceMotion {
+            let geometry = computeDockGeometry(for: accessoryWindow, settingsWin: settingsWin)
+            settingsFrame = settingsWin
+            dockGeometry = geometry
+            accessoryWindow.setFrame(geometry.accessoryFrame, display: false)
+            isTransitioningIn = true
+
+            transitionController.animateForward(
+                for: kind,
+                from: sourceRowFrame,
+                to: geometry.accessoryFrame
+            ) { [weak self] in
+                guard let self else { return }
+                self.isTransitioningIn = false
+                guard self.isPresentingGuide else { return }
+                let latestSettings = SystemSettingsApp.frontmostSettingsWindowFrame()
+                let latestAuth = SystemSettingsApp.hasAuthenticationWindow()
+                let landingFrame = self.dockGeometry?.accessoryFrame ?? geometry.accessoryFrame
+                self.accessoryWindow?.revealFromTransition(frame: landingFrame)
+                self.updateLayoutAndWindows(settingsWin: latestSettings, hasAuthWindow: latestAuth)
+            }
+        } else {
+            updateLayoutAndWindows(settingsWin: settingsWin, hasAuthWindow: hasAuth)
+        }
+
         startMonitoring()
         activateSystemSettings()
 
@@ -506,6 +543,11 @@ public final class SystemSettingsAccessCoordinator {
     public func switchPermission(to kind: SkydivePermissionKind) {
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
+        if isTransitioningIn {
+            transitionController.cancel()
+            isTransitioningIn = false
+        }
+        activeTransitionSourceKind = kind
         launchGraceDeadline = Date().addingTimeInterval(1.5)
 
         manager?.openSystemSettings(for: kind)
@@ -560,10 +602,25 @@ public final class SystemSettingsAccessCoordinator {
     }
 
     public func dismissGuide(reactivateSkydive: Bool = false) {
+        let dismissKind = guide.permission
+        let departingAccessoryFrame: CGRect? = {
+            if let midAirFrame = transitionController.currentOverlayFrame {
+                return midAirFrame
+            }
+            if let accessoryWindow, accessoryWindow.isVisible {
+                return accessoryWindow.frame
+            }
+            return dockGeometry?.accessoryFrame
+        }()
+        let returnRowFrame = rowRegistry.frame(for: dismissKind)
+            ?? activeTransitionSourceKind.flatMap { rowRegistry.frame(for: $0) }
+
         monitorTask?.cancel()
         monitorTask = nil
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
+        transitionController.cancel()
+        isTransitioningIn = false
         launchGraceDeadline = nil
         if let workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
@@ -576,10 +633,20 @@ public final class SystemSettingsAccessCoordinator {
 
         isPresentingGuide = false
         guide.isDraggingApplication = false
+        activeTransitionSourceKind = nil
         manager?.activeGuidePermission = nil
 
         if reactivateSkydive {
             NSApplication.shared.activate()
+            if let departingAccessoryFrame,
+               let returnRowFrame,
+               !transitionController.shouldReduceMotion {
+                transitionController.animateReverse(
+                    for: dismissKind,
+                    from: departingAccessoryFrame,
+                    to: returnRowFrame
+                ) {}
+            }
         }
     }
 
@@ -706,23 +773,14 @@ public final class SystemSettingsAccessCoordinator {
             return
         }
 
-        let accessorySize = accessoryWindow.preferredPanelSize()
-        let visibleFrame = SystemSettingsApp.bestVisibleScreenFrame(for: settingsWin)
-
-        let fallbackSettingsFrame = CGRect(
-            x: visibleFrame.midX - 360,
-            y: visibleFrame.midY - 260,
-            width: 720,
-            height: 520
-        )
-        let anchorFrame = settingsWin ?? fallbackSettingsFrame
-        let geometry = SystemSettingsApp.dockedLayout(
-            settingsFrame: anchorFrame,
-            accessorySize: accessorySize,
-            visibleScreenFrame: visibleFrame,
-            draggableTileMidYFromTop: draggableTileMidYFromTop
-        )
+        let geometry = computeDockGeometry(for: accessoryWindow, settingsWin: settingsWin)
         dockGeometry = geometry
+
+        if isTransitioningIn {
+            transitionController.updateDestinationFrame(geometry.accessoryFrame)
+            accessoryWindow.setFrame(geometry.accessoryFrame, display: false)
+            return
+        }
 
         accessoryWindow.setFrame(geometry.accessoryFrame, display: true, animate: accessoryWindow.isVisible)
         if !accessoryWindow.isVisible {
@@ -740,6 +798,28 @@ public final class SystemSettingsAccessCoordinator {
                 arrowWindow.orderOut(nil)
             }
         }
+    }
+
+    private func computeDockGeometry(
+        for accessoryWindow: SystemSettingsAccessoryWindow,
+        settingsWin: CGRect?
+    ) -> SystemSettingsDockGeometry {
+        let accessorySize = accessoryWindow.preferredPanelSize()
+        let visibleFrame = SystemSettingsApp.bestVisibleScreenFrame(for: settingsWin)
+
+        let fallbackSettingsFrame = CGRect(
+            x: visibleFrame.midX - 360,
+            y: visibleFrame.midY - 260,
+            width: 720,
+            height: 520
+        )
+        let anchorFrame = settingsWin ?? fallbackSettingsFrame
+        return SystemSettingsApp.dockedLayout(
+            settingsFrame: anchorFrame,
+            accessorySize: accessorySize,
+            visibleScreenFrame: visibleFrame,
+            draggableTileMidYFromTop: draggableTileMidYFromTop
+        )
     }
 }
 
