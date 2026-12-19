@@ -168,6 +168,16 @@ public actor VisionTurnClient {
             throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
         }
 
+        // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503)
+        if [429, 502, 503].contains(http.statusCode) {
+            try await Task.sleep(for: .milliseconds(1200))
+            let (retryData, retryResponse) = try await session.data(for: primaryRequest)
+            if let retryHTTP = retryResponse as? HTTPURLResponse {
+                data = retryData
+                http = retryHTTP
+            }
+        }
+
         if !(200...299).contains(http.statusCode),
            Self.shouldRetryWithoutReasoningEffort(statusCode: http.statusCode, responseBody: data) {
             let noEffortRequest = try Self.buildOpenAIChatRequest(
@@ -214,8 +224,8 @@ public actor VisionTurnClient {
         }
 
         guard (200...299).contains(http.statusCode) else {
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw SkydiveError.providerError("HTTP \(http.statusCode) (\(activeModel)): \(errText.prefix(400))")
+            let friendly = Self.extractProviderErrorMessage(from: data, statusCode: http.statusCode, model: activeModel)
+            throw SkydiveError.providerError(friendly)
         }
 
         let elapsed = startTs.elapsedMilliseconds(to: SessionTimestamp())
@@ -462,11 +472,40 @@ public actor VisionTurnClient {
         return userBlocks
     }
 
+    /// Unwraps OpenRouter (`error.metadata.raw` / `provider_name`), OpenAI, and Anthropic JSON
+    /// error envelopes into a concise single-line user-facing message.
+    public static func extractProviderErrorMessage(from data: Data, statusCode: Int, model: String) -> String {
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = root["error"] as? [String: Any] {
+            let meta = err["metadata"] as? [String: Any]
+            let providerName = (meta?["provider_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var detail = (err["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let raw = meta?["raw"] as? String, !raw.isEmpty {
+                if let rawData = raw.data(using: .utf8),
+                   let rawJSON = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                   let nestedErr = rawJSON["error"] as? [String: Any],
+                   let nestedMsg = nestedErr["message"] as? String, !nestedMsg.isEmpty {
+                    detail = nestedMsg
+                } else {
+                    detail = raw
+                }
+            }
+            if !detail.isEmpty {
+                let prefix = providerName.map { "HTTP \(statusCode) (\($0) · \(model))" } ?? "HTTP \(statusCode) (\(model))"
+                return "\(prefix): \(String(detail.prefix(240)))"
+            }
+        }
+        let fallback = (String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "HTTP \(statusCode) (\(model)): \(String(fallback.prefix(240)))"
+    }
+
     public static func buildAnthropicMessagesRequest(
         profile: EngineProfile,
         apiKey: String,
         systemPrompt: String,
-        messages: [[String: Any]]
+        messages: [[String: Any]],
+        omitThinking: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
@@ -480,8 +519,12 @@ public actor VisionTurnClient {
             "tools": SkydiveToolSchemas.anthropicTools(),
             "messages": messages
         ]
-        for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
-            body[key] = value
+        if omitThinking {
+            body["max_tokens"] = 1200
+        } else {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+                body[key] = value
+            }
         }
 
         var request = URLRequest(url: url)
@@ -668,16 +711,32 @@ public actor VisionTurnClient {
             messages: anthropicMessages
         )
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if let errJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let errObj = errJSON["error"] as? [String: Any],
-               let errMsg = errObj["message"] as? String, !errMsg.isEmpty {
-                throw SkydiveError.providerError("Anthropic HTTP \(status) (\(profile.model)): \(errMsg)")
-            }
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-            throw SkydiveError.providerError("Anthropic HTTP \(status) (\(profile.model)): \(errText.prefix(400))")
+        var (data, response) = try await session.data(for: request)
+        var http = response as? HTTPURLResponse
+
+        if let status = http?.statusCode, [429, 502, 503].contains(status) {
+            try await Task.sleep(for: .milliseconds(1200))
+            let (retryData, retryResponse) = try await session.data(for: request)
+            data = retryData
+            http = retryResponse as? HTTPURLResponse
+        } else if let status = http?.statusCode, status == 400 || status == 422,
+                  (String(data: data, encoding: .utf8) ?? "").lowercased().contains("thinking") {
+            let noThinkReq = try Self.buildAnthropicMessagesRequest(
+                profile: profile,
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                messages: anthropicMessages,
+                omitThinking: true
+            )
+            let (retryData, retryResponse) = try await session.data(for: noThinkReq)
+            data = retryData
+            http = retryResponse as? HTTPURLResponse
+        }
+
+        guard let http, (200...299).contains(http.statusCode) else {
+            let status = http?.statusCode ?? 0
+            let friendly = Self.extractProviderErrorMessage(from: data, statusCode: status, model: profile.model)
+            throw SkydiveError.providerError(friendly)
         }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],

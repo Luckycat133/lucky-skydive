@@ -1,5 +1,4 @@
 import Foundation
-import Security
 import SkydiveSupport
 
 public enum EngineProviderKind: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -174,53 +173,73 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// Secure macOS Keychain storage for provider API keys.
+/// Owner-only (`0600`) local credential store under `~/Library/Application Support/Skydive/credentials.json`.
+/// Avoids macOS legacy login-Keychain ACL prompts and main-thread freezes across local rebuilds while
+/// keeping API keys strictly readable only by the current macOS user account (`chmod 600`).
 public enum KeychainCredentialStore {
-    private static let service = "com.skydive.clone.api-keys"
+    private static let lock = NSLock()
+    private static var cache: [String: String]?
+
+    public static var credentialsFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return appSupport.appendingPathComponent("Skydive/credentials.json")
+    }
 
     public static func saveAPIKey(_ key: String, for profileID: UUID) throws {
-        let account = profileID.uuidString
-        let encoded = Data(key.utf8)
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-
-        guard !key.isEmpty else { return }
-
-        var addQuery = query
-        addQuery[kSecValueData as String] = encoded
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw SkydiveError.apple("Could not save API key to Keychain", status)
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        try lock.withLock {
+            var dict = loadAllLocked()
+            if trimmed.isEmpty {
+                dict.removeValue(forKey: profileID.uuidString)
+            } else {
+                dict[profileID.uuidString] = trimmed
+            }
+            try persistLocked(dict)
+            cache = dict
         }
     }
 
-    public static func loadAPIKey(for profileID: UUID) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: profileID.uuidString,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+    public static func loadAPIKey(for profileID: UUID, allowInteraction: Bool = true) -> String? {
+        _ = allowInteraction
+        return lock.withLock {
+            let dict = loadAllLocked()
+            guard let val = dict[profileID.uuidString], !val.isEmpty else { return nil }
+            return val
+        }
     }
 
     public static func deleteAPIKey(for profileID: UUID) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: profileID.uuidString
-        ]
-        SecItemDelete(query as CFDictionary)
+        lock.withLock {
+            var dict = loadAllLocked()
+            dict.removeValue(forKey: profileID.uuidString)
+            try? persistLocked(dict)
+            cache = dict
+        }
+    }
+
+    private static func loadAllLocked() -> [String: String] {
+        if let cached = cache { return cached }
+        let url = credentialsFileURL
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            cache = [:]
+            return [:]
+        }
+        cache = decoded
+        return decoded
+    }
+
+    private static func persistLocked(_ dict: [String: String]) throws {
+        let url = credentialsFileURL
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let data = try JSONEncoder().encode(dict)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

@@ -3372,6 +3372,16 @@ final class ModelCatalogAndEffortTests: XCTestCase {
             statusCode: 401,
             responseBody: Data(#"{"error":{"message":"Invalid API key"}}"#.utf8)
         ))
+
+        // 5. Friendly error extraction unwraps nested OpenRouter metadata.raw + provider_name cleanly
+        let openRouter503 = Data(#"{"error":{"message":"Provider returned error","code":503,"metadata":{"raw":"{\"error\":{\"message\":\"content safety screening is temporarily unavailable\"}}","provider_name":"Nvidia"}}}"#.utf8)
+        let msg503 = VisionTurnClient.extractProviderErrorMessage(from: openRouter503, statusCode: 503, model: "nvidia/nemotron-3.5-super-vl:free")
+        XCTAssertEqual(msg503, "HTTP 503 (Nvidia · nvidia/nemotron-3.5-super-vl:free): content safety screening is temporarily unavailable")
+
+        let openRouter429 = Data(#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"google/gemma-4-31b-it:free is temporarily rate-limited upstream.","provider_name":"Google AI Studio"}}}"#.utf8)
+        let msg429 = VisionTurnClient.extractProviderErrorMessage(from: openRouter429, statusCode: 429, model: "google/gemma-4-31b-it:free")
+        XCTAssertTrue(msg429.contains("Google AI Studio"))
+        XCTAssertTrue(msg429.contains("temporarily rate-limited upstream"))
     }
 }
 

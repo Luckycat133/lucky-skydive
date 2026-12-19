@@ -183,10 +183,17 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
     // MARK: - Auxiliary Windows
 
+    private func bringWindowToActiveSpace(_ win: NSWindow) {
+        if !win.isOnActiveSpace {
+            win.orderOut(nil)
+        }
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func openSettingsWindow() {
         if let win = settingsWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            bringWindowToActiveSpace(win)
             return
         }
         let view = SkydiveSettingsView(
@@ -195,40 +202,34 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         )
         let win = makeUtilityWindow(title: "Skydive Settings", rootView: view, size: NSSize(width: 740, height: 540))
         settingsWindow = win
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        bringWindowToActiveSpace(win)
     }
 
     func openInspectorWindow() {
         if let win = inspectorWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            bringWindowToActiveSpace(win)
             return
         }
         let view = WebSocketLogWindowView(session: session)
         let win = makeUtilityWindow(title: "Skydive Session Inspector", rootView: view, size: NSSize(width: 860, height: 540))
         inspectorWindow = win
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        bringWindowToActiveSpace(win)
     }
 
     func openNotesWindow() {
         if let win = notesWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            bringWindowToActiveSpace(win)
             return
         }
         let view = SkydiveNotesWindowView(session: session)
         let win = makeUtilityWindow(title: "Skydive Memory & Notes", rootView: view, size: NSSize(width: 740, height: 480))
         notesWindow = win
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        bringWindowToActiveSpace(win)
     }
 
     func openOnboardingWindow() {
         if let win = onboardingWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            bringWindowToActiveSpace(win)
             return
         }
         let view = SkydiveOnboardingView(session: session) { [weak self] in
@@ -247,6 +248,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
+        win.collectionBehavior.insert(.moveToActiveSpace)
         win.delegate = self
         let hosting = NSHostingView(rootView: view)
         hosting.sizingOptions = []
@@ -259,8 +261,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
     func openPracticeLabWindow() {
         if let win = practiceLabWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            bringWindowToActiveSpace(win)
             return
         }
         let win = NSWindow(
@@ -274,6 +275,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
+        win.collectionBehavior.insert(.moveToActiveSpace)
         win.delegate = self
         win.contentView = NSHostingView(rootView: PracticeLabWindowView())
         win.center()
@@ -343,6 +345,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         )
         win.title = title
         win.isReleasedWhenClosed = false
+        win.collectionBehavior.insert(.moveToActiveSpace)
         win.contentView = NSHostingView(rootView: rootView)
         win.center()
         return win

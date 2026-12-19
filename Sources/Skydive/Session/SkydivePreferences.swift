@@ -163,7 +163,17 @@ public final class SkydivePreferences {
         let profile = activeProfile
         let targetID = profile.id
         let baseURL = profile.baseURL
-        let key = apiKey(for: targetID)
+        let isPublicCatalog = baseURL.lowercased().contains("openrouter.ai")
+            || VisionTurnClient.isLocalLoopbackEndpoint(baseURL)
+        // Never block @MainActor on Keychain UI for public catalogs or background refreshes
+        let key: String
+        if isPublicCatalog {
+            key = ""
+        } else {
+            key = await Task.detached(priority: .utility) {
+                KeychainCredentialStore.loadAPIKey(for: targetID, allowInteraction: false) ?? ""
+            }.value
+        }
         isRefreshingModels = true
         defer { isRefreshingModels = false }
 
@@ -189,7 +199,27 @@ public final class SkydivePreferences {
     }
 
     public func apiKey(for profileID: UUID) -> String {
-        KeychainCredentialStore.loadAPIKey(for: profileID) ?? ""
+        if let direct = KeychainCredentialStore.loadAPIKey(for: profileID, allowInteraction: false), !direct.isEmpty {
+            return direct
+        }
+        guard let profile = profiles.first(where: { $0.id == profileID }) else { return "" }
+        let host = URLComponents(string: profile.baseURL)?.host?.lowercased() ?? ""
+        // Reuse a sibling profile's saved Keychain key for the same provider host (e.g. openrouter.ai)
+        if !host.isEmpty && !VisionTurnClient.isLocalLoopbackEndpoint(profile.baseURL) {
+            for sibling in profiles where sibling.id != profileID {
+                if URLComponents(string: sibling.baseURL)?.host?.lowercased() == host,
+                   let shared = KeychainCredentialStore.loadAPIKey(for: sibling.id, allowInteraction: false),
+                   !shared.isEmpty {
+                    return shared
+                }
+            }
+        }
+        // Standard environment variable fallback
+        let env = ProcessInfo.processInfo.environment
+        if host.contains("openrouter.ai"), let k = env["OPENROUTER_API_KEY"], !k.isEmpty { return k }
+        if host.contains("openai.com"), let k = env["OPENAI_API_KEY"], !k.isEmpty { return k }
+        if host.contains("anthropic.com"), let k = env["ANTHROPIC_API_KEY"], !k.isEmpty { return k }
+        return ""
     }
 
     public func setAPIKey(_ key: String, for profileID: UUID) {

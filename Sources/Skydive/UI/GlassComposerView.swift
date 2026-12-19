@@ -553,12 +553,31 @@ struct GlassComposerView: View {
 
     private var quickModelChoices: [DiscoveredCatalogModel] {
         let active = session.preferences.activeProfile
-        if let discovered = session.preferences.discoveredModelsByProfile[active.id], !discovered.isEmpty {
-            return discovered
+        let fallbackActive = DiscoveredCatalogModel(
+            id: active.model,
+            displayName: active.model,
+            effortLevels: active.availableEffortLevels
+        )
+        guard let discovered = session.preferences.discoveredModelsByProfile[active.id], !discovered.isEmpty else {
+            return [fallbackActive]
         }
-        return [
-            DiscoveredCatalogModel(id: active.model, displayName: active.model, effortLevels: active.availableEffortLevels)
-        ]
+        let isOpenRouterFree = active.baseURL.lowercased().contains("openrouter.ai")
+            && (active.model.hasSuffix(":free") || active.model == "openrouter/free")
+        let filtered: [DiscoveredCatalogModel]
+        if isOpenRouterFree {
+            let freeOnly = discovered.filter { $0.id.hasSuffix(":free") || $0.id == "openrouter/free" }
+            filtered = freeOnly.isEmpty ? discovered : freeOnly
+        } else {
+            filtered = discovered
+        }
+        // Keep the floating Composer menu crisp and fast (max 12 items, active model always included).
+        var limited = Array(filtered.prefix(12))
+        if !limited.contains(where: { $0.id == active.model }) {
+            let activeEntry = filtered.first(where: { $0.id == active.model }) ?? fallbackActive
+            limited.insert(activeEntry, at: 0)
+            if limited.count > 12 { limited.removeLast() }
+        }
+        return limited
     }
 
     private var reasoningGaugeMenu: some View {
