@@ -625,8 +625,8 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
 
     private func performFilterReconcile(retargetDisplay: Bool) async {
         let snapshot: (SCStream, ScreenCaptureSettings, LocalDisplayInfo)? = lock.withLock {
-            guard isRunning, let stream, let activeDisplay else { return nil }
-            return (stream, settings, activeDisplay)
+            guard isRunning, let activeStream = self.stream, let display = self.activeDisplay else { return nil }
+            return (activeStream, settings, display)
         }
         guard let snapshot else { return }
         let (stream, cfg, current) = snapshot

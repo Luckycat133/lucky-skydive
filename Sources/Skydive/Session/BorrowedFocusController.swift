@@ -22,26 +22,101 @@ public final class BorrowedFocusController {
     }
 
     public private(set) var currentBorrow: BorrowedTarget?
+    public private(set) var lastObservedExternalApp: BorrowedTarget?
     /// Maximum age for returning borrowed focus so stale targets from hours ago are never resurrected.
     public var maxBorrowAgeSeconds: TimeInterval = 300
+    private nonisolated(unsafe) var activationObserver: NSObjectProtocol?
 
-    public init() {}
+    public init() {
+        recordIfExternal(NSWorkspace.shared.frontmostApplication, now: Date())
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            let bundleID = app.bundleIdentifier
+            let name = app.localizedName
+            let isRegular = (app.activationPolicy == .regular)
+            let now = Date()
+            Task { @MainActor [weak self] in
+                self?.recordIfExternal(pid: pid, bundleIdentifier: bundleID, localizedName: name, isRegular: isRegular, now: now)
+            }
+        }
+    }
 
-    /// Snapshots the currently frontmost non-Skydive application before showing/activating Composer.
-    public func captureCurrentFrontmostIfExternal(now: Date = Date()) {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+    deinit {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+        }
+    }
+
+    private func recordIfExternal(_ app: NSRunningApplication?, now: Date) {
+        guard let app else { return }
+        recordIfExternal(
+            pid: app.processIdentifier,
+            bundleIdentifier: app.bundleIdentifier,
+            localizedName: app.localizedName,
+            isRegular: app.activationPolicy == .regular,
+            now: now
+        )
+    }
+
+    private func recordIfExternal(
+        pid: pid_t,
+        bundleIdentifier: String?,
+        localizedName: String?,
+        isRegular: Bool,
+        now: Date
+    ) {
         let selfBundle = Bundle.main.bundleIdentifier
-        if front.processIdentifier == ProcessInfo.processInfo.processIdentifier ||
-            (selfBundle != nil && front.bundleIdentifier == selfBundle) {
+        if pid == ProcessInfo.processInfo.processIdentifier ||
+            (selfBundle != nil && bundleIdentifier == selfBundle) {
             return
         }
-        guard front.activationPolicy == .regular else { return }
-        currentBorrow = BorrowedTarget(
-            pid: front.processIdentifier,
-            bundleIdentifier: front.bundleIdentifier,
-            localizedName: front.localizedName ?? front.bundleIdentifier ?? "App",
+        guard isRegular else { return }
+        lastObservedExternalApp = BorrowedTarget(
+            pid: pid,
+            bundleIdentifier: bundleIdentifier,
+            localizedName: localizedName ?? bundleIdentifier ?? "App",
             borrowedAt: now
         )
+    }
+
+    /// Snapshots the currently frontmost non-Skydive application before showing/activating Composer.
+    /// Falls back to `lastObservedExternalApp` when macOS already activated Skydive before the
+    /// launcher panel appeared (e.g. Dock click, Spotlight, or `open -a Skydive.app`).
+    public func captureCurrentFrontmostIfExternal(now: Date = Date()) {
+        if let front = NSWorkspace.shared.frontmostApplication {
+            let selfBundle = Bundle.main.bundleIdentifier
+            let isSelf = front.processIdentifier == ProcessInfo.processInfo.processIdentifier ||
+                (selfBundle != nil && front.bundleIdentifier == selfBundle)
+            if !isSelf, front.activationPolicy == .regular {
+                let target = BorrowedTarget(
+                    pid: front.processIdentifier,
+                    bundleIdentifier: front.bundleIdentifier,
+                    localizedName: front.localizedName ?? front.bundleIdentifier ?? "App",
+                    borrowedAt: now
+                )
+                lastObservedExternalApp = target
+                currentBorrow = target
+                return
+            }
+        }
+
+        if let last = lastObservedExternalApp,
+           let running = NSRunningApplication(processIdentifier: last.pid),
+           !running.isTerminated {
+            currentBorrow = BorrowedTarget(
+                pid: last.pid,
+                bundleIdentifier: last.bundleIdentifier,
+                localizedName: last.localizedName,
+                borrowedAt: now
+            )
+        }
     }
 
     /// Pure decision helper determining whether a borrowed target should receive returned focus.
