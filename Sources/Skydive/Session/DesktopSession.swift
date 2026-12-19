@@ -71,6 +71,7 @@ public final class DesktopSession {
     public var statusHeadline: String = "Ready"
     public var lastAssistantReply: String = ""
     public var noticeMessage: String?
+    public var pendingIssueRecovery: ComposerIssueRecovery?
     public var annotationCount: Int = 0
     public var statistics = EngineStatisticsSnapshot()
 
@@ -123,12 +124,8 @@ public final class DesktopSession {
     var pendingTeardownTask: Task<Void, Never>?
     var localVoiceGeneration: UInt64 = 0
 
-    private struct LiveSteerInput {
-        let text: String
-        let source: TaskInputSource
-        let attachments: [ComposerAttachment]
-    }
-    private var pendingLiveSteerInputs: [LiveSteerInput] = []
+    public let steeringMailbox = SteeringMailbox()
+    private var pendingRegionCropAttachments: [ComposerAttachment] = []
     private var pendingStateSyncNotes: [String] = []
     private var interruptedForLiveSteering: Bool = false
 
@@ -493,16 +490,43 @@ public final class DesktopSession {
 
     public func startNewConversation() {
         visionClient = nil
-        pendingLiveSteerInputs.removeAll()
+        steeringMailbox.clear()
+        pendingRegionCropAttachments.removeAll()
         pendingStateSyncNotes.removeAll()
         interruptedForLiveSteering = false
         metadataBuilder.reset()
         lastAssistantReply = ""
         noticeMessage = nil
+        pendingIssueRecovery = nil
         if runState != .working {
             statusHeadline = isVoiceActive ? (isLocalVoiceMode ? "Listening (Qwen3-ASR)…" : "Listening…") : "Ready"
         }
         log.append(channel: .system, title: "Started new conversation", detail: "Cleared multi-turn chat history.")
+    }
+
+    public func retryLastFailedTask() {
+        guard let recovery = pendingIssueRecovery, runState != .working else { return }
+        pendingIssueRecovery = nil
+        noticeMessage = nil
+        startTextVisionTask(prompt: recovery.failedPrompt, existingTask: nil)
+    }
+
+    public func switchToFallbackModelAndRetry() {
+        guard let recovery = pendingIssueRecovery, runState != .working else { return }
+        if let fallbackID = recovery.fallbackProfileID,
+           preferences.profiles.contains(where: { $0.id == fallbackID }) {
+            preferences.selectedProfileID = fallbackID
+            visionClient = nil
+            applyPreferencesToSubsystems()
+            log.append(
+                channel: .system,
+                title: "Switched profile for retry → \(recovery.fallbackProfileName ?? "alternate")",
+                detail: "User invoked Switch Model & Retry from Composer issue banner."
+            )
+        }
+        pendingIssueRecovery = nil
+        noticeMessage = nil
+        startTextVisionTask(prompt: recovery.failedPrompt, existingTask: nil)
     }
 
     /// Stops only the currently running desktop task while preserving an active voice session
@@ -510,7 +534,8 @@ public final class DesktopSession {
     public func stopCurrentTaskKeepVoice(reason: String = "Stopped task") {
         sounds.play(.stop)
         localSpeaker.stop()
-        pendingLiveSteerInputs.removeAll()
+        steeringMailbox.clear()
+        pendingRegionCropAttachments.removeAll()
         activeRunTask?.cancel()
         activeRunTask = nil
         resolveGuardianApproval(false)
@@ -595,7 +620,8 @@ public final class DesktopSession {
                 noticeMessage = "Stopped — still listening."
                 return
             }
-            pendingLiveSteerInputs.append(LiveSteerInput(text: text, source: source, attachments: attachmentsSnapshot))
+            let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
+            steeringMailbox.enqueue(text, source: steerSource, attachments: attachmentsSnapshot)
             // Interrupt any remaining actions in the current multi-action batch immediately so the model
             // re-observes and steers right away (simulated full-duplex barge-in / REA steering parity).
             interruptedForLiveSteering = true
@@ -607,7 +633,7 @@ public final class DesktopSession {
                 currentGoalPrompt += "\nLive user follow-up: \(text)"
             }
             statusHeadline = "Steering: \(String(text.prefix(48)))"
-            noticeMessage = "Received live update — steering immediately…"
+            noticeMessage = steeringMailbox.queueReminderText() ?? "Received live update — steering immediately…"
             if source != .voice {
                 log.append(
                     channel: .user,
@@ -832,7 +858,9 @@ public final class DesktopSession {
         isAssistantSpeaking = false
         audioEngine.meter.setAssistantSpeaking(false)
         metadataBuilder.reset()
-        pendingLiveSteerInputs.removeAll()
+        steeringMailbox.clear()
+        pendingRegionCropAttachments.removeAll()
+        pendingIssueRecovery = nil
         pendingStateSyncNotes.removeAll()
         interruptedForLiveSteering = false
         activeRunTask?.cancel()
@@ -907,6 +935,7 @@ public final class DesktopSession {
         if let returnedTo = borrowedFocus.returnFocusIfAppropriate() {
             log.append(channel: .system, title: "Returned focus to \(returnedTo)")
         }
+        pendingIssueRecovery = nil
         currentGoalPrompt = prompt
         statusHeadline = prompt
         lastAssistantReply = ""
@@ -927,7 +956,8 @@ public final class DesktopSession {
             client = VisionTurnClient(profile: profile, apiKey: apiKey)
             self.visionClient = client
         }
-        pendingLiveSteerInputs.removeAll()
+        steeringMailbox.clear()
+        pendingRegionCropAttachments.removeAll()
         interruptedForLiveSteering = false
 
         activeRunTask = Task { [weak self] in
@@ -1018,18 +1048,18 @@ public final class DesktopSession {
                 }
 
                 // Drain any live voice/text steering messages that arrived during the previous step.
-                if !pendingLiveSteerInputs.isEmpty {
-                    let drained = pendingLiveSteerInputs
-                    pendingLiveSteerInputs.removeAll()
-                    let steerText = drained.map { item -> String in
-                        let prefix = item.source == .voice ? "[Live voice]" : "[Live message]"
-                        return "\(prefix) \(item.text)"
-                    }.joined(separator: "\n")
-                    contextUpdates.append("Live user follow-up while running (adapt your next action immediately):\n\(steerText)")
-                    for item in drained where !item.attachments.isEmpty {
-                        stepAttachments.append(contentsOf: item.attachments)
+                if let batch = steeringMailbox.drainCoalesced() {
+                    contextUpdates.append(batch.promptBlock)
+                    if !batch.attachments.isEmpty {
+                        stepAttachments.append(contentsOf: batch.attachments)
                     }
                     noticeMessage = nil
+                }
+
+                // Attach any zoomed-in Retina region crops produced by `inspect_region`.
+                if !pendingRegionCropAttachments.isEmpty {
+                    stepAttachments.append(contentsOf: pendingRegionCropAttachments)
+                    pendingRegionCropAttachments.removeAll()
                 }
 
                 if !contextUpdates.isEmpty {
@@ -1141,21 +1171,22 @@ public final class DesktopSession {
                     ? nil
                     : turn.toolCalls.map { "\($0.name)(\($0.rawArgumentsJSON))" }.joined(separator: "\n")
 
-                if !turn.assistantText.isEmpty {
-                    lastAssistantReply = turn.assistantText
+                let cleanAssistantText = ModelCapabilityEmulator.sanitizeDisplayReply(turn.assistantText)
+                if !cleanAssistantText.isEmpty {
+                    lastAssistantReply = cleanAssistantText
                     // In simulated full-duplex local voice mode, speak brief intermediate replies aloud
                     // while executing actions (interrupted instantly if the user barges in).
                     if isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies && !plannedSummaries.isEmpty {
-                        localSpeaker.enqueue(turn.assistantText)
+                        localSpeaker.enqueue(cleanAssistantText)
                     }
                     log.append(
                         channel: .assistant,
-                        title: turn.assistantText,
+                        title: cleanAssistantText,
                         detail: plannedSummaries.isEmpty ? "" : plannedSummaries.joined(separator: ", "),
                         thumbnailJPEG: frame.jpegData,
                         rawPayload: rawToolPayload
                     )
-                    await taskStore?.appendHistory(taskID: taskRec?.id, role: "assistant", channel: "text", text: turn.assistantText)
+                    await taskStore?.appendHistory(taskID: taskRec?.id, role: "assistant", channel: "text", text: cleanAssistantText)
                 } else if !plannedSummaries.isEmpty {
                     let summaryTitle = "Planned: \(plannedSummaries.joined(separator: ", "))"
                     log.append(
@@ -1190,11 +1221,11 @@ public final class DesktopSession {
                         continue
                     }
                     // If the user sent a live steering message while the model was thinking, continue immediately.
-                    if !pendingLiveSteerInputs.isEmpty {
+                    if !steeringMailbox.isEmpty {
                         continue
                     }
-                    let fallbackSummary = !turn.assistantText.isEmpty
-                        ? turn.assistantText
+                    let fallbackSummary = !cleanAssistantText.isEmpty
+                        ? cleanAssistantText
                         : (executedActionSummaries.isEmpty ? "Completed." : "Completed: \(executedActionSummaries.suffix(3).joined(separator: ", "))")
                     await finishTaskSuccessfully(taskRec: taskRec, summary: fallbackSummary)
                     return
@@ -1300,7 +1331,7 @@ public final class DesktopSession {
                         pendingToolFeedback.removeAll()
                     }
                     // If the user steered us live while the last step was executing, keep going!
-                    if !pendingLiveSteerInputs.isEmpty {
+                    if !steeringMailbox.isEmpty {
                         continue
                     }
                     let nonEmptyStop = stopSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1348,6 +1379,18 @@ public final class DesktopSession {
             cursorOverlay.hide()
             runState = .error
             noticeMessage = error.localizedDescription
+            let lowerErr = error.localizedDescription.lowercased()
+            let isQuotaError = lowerErr.contains("429") || lowerErr.contains("quota") || lowerErr.contains("rate limit") || lowerErr.contains("daily limit")
+            let fallback = ComposerIssueRecovery.selectFallbackProfile(
+                currentID: profile.id,
+                profiles: preferences.profiles,
+                preferLocalOnQuotaError: isQuotaError
+            )
+            pendingIssueRecovery = ComposerIssueRecovery(
+                failedPrompt: prompt,
+                fallbackProfileID: fallback?.id,
+                fallbackProfileName: fallback?.name
+            )
             statusHeadline = "Error"
             log.append(channel: .error, title: "Execution failed", detail: error.localizedDescription)
 
@@ -1405,8 +1448,9 @@ public final class DesktopSession {
             runState = .idle
             statusHeadline = summary.isEmpty ? "Done" : String(summary.prefix(80))
         }
-        if !summary.isEmpty {
-            lastAssistantReply = summary
+        let cleanSummary = ModelCapabilityEmulator.sanitizeDisplayReply(summary)
+        if !cleanSummary.isEmpty {
+            lastAssistantReply = cleanSummary
         }
         sounds.play(.confirm)
     }
@@ -1485,6 +1529,15 @@ public final class DesktopSession {
 
         if case .focusApp(let appName) = action {
             let msg = await MacAppFocusController.focusApplication(named: appName)
+            log.append(channel: .command, title: action.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        if case .inspectRegion(let rx, let ry, let rw, let rh) = action {
+            let msg = handleInspectRegion(
+                pictureRect: CGRect(x: rx, y: ry, width: rw, height: rh),
+                latestFrame: latestFrame
+            )
             log.append(channel: .command, title: action.humanSummary, detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
@@ -1768,5 +1821,67 @@ public final class DesktopSession {
         try? await taskStore?.resetMemoryAndCompletedTasks()
         await reloadTasksAndNotes()
         log.append(channel: .system, title: "Memory and completed tasks reset")
+    }
+
+    private func handleInspectRegion(pictureRect: CGRect, latestFrame: CapturedFrame?) -> String {
+        guard let frame = latestFrame,
+              let nsImage = NSImage(data: frame.jpegData),
+              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return "No captured screen frame available to inspect."
+        }
+
+        let imgWidth = CGFloat(cgImage.width)
+        let imgHeight = CGFloat(cgImage.height)
+        let picSize = frame.primaryViewportSize
+        guard picSize.width > 0, picSize.height > 0 else {
+            return "Active screen frame has invalid picture dimensions."
+        }
+
+        let clampedPictureRect = pictureRect.intersection(CGRect(origin: .zero, size: picSize))
+        guard !clampedPictureRect.isNull, clampedPictureRect.width >= 8, clampedPictureRect.height >= 8 else {
+            return "Requested inspect_region (\(Int(pictureRect.minX)),\(Int(pictureRect.minY)),\(Int(pictureRect.width))x\(Int(pictureRect.height))) falls outside the active display."
+        }
+
+        let scaleX = imgWidth / picSize.width
+        let scaleY = imgHeight / picSize.height
+        let rawCrop = CGRect(
+            x: clampedPictureRect.minX * scaleX,
+            y: clampedPictureRect.minY * scaleY,
+            width: clampedPictureRect.width * scaleX,
+            height: clampedPictureRect.height * scaleY
+        )
+        let clampedCrop = rawCrop.intersection(CGRect(x: 0, y: 0, width: imgWidth, height: imgHeight)).integral
+        guard clampedCrop.width >= 8, clampedCrop.height >= 8,
+              let croppedCG = cgImage.cropping(to: clampedCrop) else {
+            return "Requested inspect_region (\(Int(clampedPictureRect.minX)),\(Int(clampedPictureRect.minY)),\(Int(clampedPictureRect.width))x\(Int(clampedPictureRect.height))) could not be cropped."
+        }
+
+        let rep = NSBitmapImageRep(cgImage: croppedCG)
+        if let cropJPEG = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+            let cropAttachment = ComposerAttachment(
+                kind: .image,
+                displayName: "region_\(Int(clampedPictureRect.minX))_\(Int(clampedPictureRect.minY))_\(Int(clampedPictureRect.width))x\(Int(clampedPictureRect.height)).jpg",
+                mimeType: "image/jpeg",
+                byteCount: cropJPEG.count,
+                imageJPEGData: cropJPEG
+            )
+            pendingRegionCropAttachments.append(cropAttachment)
+        }
+
+        let displayBounds = frame.displayBounds
+        let desktopRegion = CGRect(
+            x: displayBounds.minX + (clampedPictureRect.minX / picSize.width) * displayBounds.width,
+            y: displayBounds.minY + (clampedPictureRect.minY / picSize.height) * displayBounds.height,
+            width: (clampedPictureRect.width / picSize.width) * displayBounds.width,
+            height: (clampedPictureRect.height / picSize.height) * displayBounds.height
+        )
+        let axElements = IndexedElementTable.captureForFrontmostApp(inRegion: desktopRegion, maxCount: 24)
+        let axTable = IndexedElementTable.format(elements: axElements, inRegion: desktopRegion, maxCount: 24)
+
+        var response = "Attached zoomed crop for picture region x=\(Int(clampedPictureRect.minX)), y=\(Int(clampedPictureRect.minY)), width=\(Int(clampedPictureRect.width)), height=\(Int(clampedPictureRect.height)) (image crop \(Int(clampedCrop.width))x\(Int(clampedCrop.height))px). All click coordinates remain in full-display picture space."
+        if !axTable.isEmpty {
+            response += "\nInteractive Accessibility elements in region (desktop points):\n\(axTable)"
+        }
+        return response
     }
 }

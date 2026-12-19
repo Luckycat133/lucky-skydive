@@ -99,6 +99,7 @@ public enum ModelCapabilityEmulator {
         ## Tool-Call Emulation Mode (No Native Function-Calling Schema)
         This model endpoint does not accept native JSON `tools`. Emit actions using `<tool_call>` JSON blocks (one per action; batch deterministic steps together):
         - Focus/open app: `<tool_call>{"name":"focus_app","arguments":{"name":"AppName"}}</tool_call>`
+        - Zoom/inspect small UI region: `<tool_call>{"name":"inspect_region","arguments":{"x":0,"y":0,"width":400,"height":160}}</tool_call>`
         - Click: `<tool_call>{"name":"click_mouse","arguments":{"x":640,"y":360,"button":"left","click_type":"single"}}</tool_call>`
         - Move: `<tool_call>{"name":"move_mouse","arguments":{"x":640,"y":360}}</tool_call>`
         - Drag: `<tool_call>{"name":"drag_mouse","arguments":{"from_x":100,"from_y":200,"to_x":400,"to_y":200}}</tool_call>`
@@ -196,8 +197,38 @@ public enum ModelCapabilityEmulator {
                 }
             }
             return .draw(drawing)
+        case .inspectRegion(let x, let y, let w, let h):
+            let inUnit = x >= 0 && x <= 1.0 && y >= 0 && y <= 1.0 && w > 0 && w <= 1.0 && h > 0 && h <= 1.0
+            let anyFrac = (x > 0 && x < 1.0) || (y > 0 && y < 1.0) || (w > 0 && w < 1.0) || (h > 0 && h < 1.0)
+            if inUnit && anyFrac {
+                return .inspectRegion(
+                    x: x * pictureSize.width,
+                    y: y * pictureSize.height,
+                    width: max(24, w * pictureSize.width),
+                    height: max(24, h * pictureSize.height)
+                )
+            }
+            return action
         default:
             return action
         }
+    }
+
+    /// Strips stray web-gateway citation markers (e.g. `[cite: 1]`, `[cite: 1, 2]`) from assistant
+    /// replies before HUD rendering and TTS playback while keeping Markdown links and code indices intact.
+    public static func sanitizeDisplayReply(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        guard let regex = try? NSRegularExpression(pattern: #"\s*\[\s*cite\s*:\s*[0-9,\s-]+\]"#, options: [.caseInsensitive]) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard regex.firstMatch(in: text, options: [], range: range) != nil else {
+            return text
+        }
+        let stripped = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        return stripped
+            .replacingOccurrences(of: " .", with: ".")
+            .replacingOccurrences(of: " 。", with: "。")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

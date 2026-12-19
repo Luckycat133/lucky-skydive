@@ -1,10 +1,14 @@
 # Lucky Skydive
 
+**English** | [简体中文](README.zh-CN.md)
+
 [![macOS SwiftPM CI](https://github.com/Luckycat133/lucky-skydive/actions/workflows/ci.yml/badge.svg)](https://github.com/Luckycat133/lucky-skydive/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20%7C%20Liquid%20Glass%2026%2F27-0A84FF)](docs/ARCHITECTURE.md)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20%7C%20Liquid%20Glass%2026%2F27-0A84FF)](docs/ARCHITECTURE.md)
 
-An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass.
+An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal clean-room recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass with automatic macOS 14–15 fallback.
+
+> Independent clean-room open-source project — not affiliated with Apple or OpenAI. See [DISCLAIMER.md](DISCLAIMER.md).
 
 > **Why Lucky Skydive?**
 > Bring **any** multimodal model — local Apple Silicon MLX / Ollama, OpenRouter `:free`, Anthropic Claude, OpenAI-compatible gateways, or native OpenAI Realtime / Gemini Live WebSockets. Client-side emulation (`ModelCapabilityEmulator`, simulated full-duplex voice, and local multi-turn context) bridges OpenAI-exclusive capabilities so every model gets the complete Skydive experience.
@@ -29,7 +33,10 @@ An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / Swi
 git clone https://github.com/Luckycat133/lucky-skydive.git
 cd lucky-skydive
 
-# 1. Verify tests (99/99 unit tests including Apple Silicon Metal shader compilation)
+# 0. Optional: verify your macOS toolchain and local model/ASR endpoints
+./scripts/doctor.sh
+
+# 1. Verify tests (including Apple Silicon Metal shader compilation)
 swift test
 
 # 2. Create a persistent local signing cert once (prevents macOS TCC resets across rebuilds)
@@ -64,9 +71,9 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `SkyPermissions` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion, `FolderGuidePanel`, matched-geometry flying transitions |
 | `AccessibilitySupport` | TTL-cached `AXTreeCache`, `AXUIElement` tree pruning, Secure Input detection, `WindowPinResolver` |
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
-| `DesktopControl` | 15 actions (`focus_app`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
+| `DesktopControl` | 16 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
-| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings, Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**99/99** unit tests) |
+| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings, Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**104/104** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control
@@ -81,6 +88,8 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 Contributions, model recipes, and bug reports are warmly welcome!
 
 - **[Contributing Guide](CONTRIBUTING.md)** — dev setup, module boundaries, adding model adapters, PR checklist
+- **[Co-Creation Roadmap](docs/ROADMAP.md)** — REA parity tracker, model-combo matrix, and Good First Issues
 - **[Model Combinations Guide](docs/MODEL_COMBOS.md)** — share your local MLX / Ollama / cloud model recipes via the **Model Compatibility** issue template
 - **[Architecture Overview](docs/ARCHITECTURE.md)** — module diagram and concurrency/safety invariants
-- **[Changelog](CHANGELOG.md)** · **[Code of Conduct](CODE_OF_CONDUCT.md)** · **[Security Policy](SECURITY.md)** · **[MIT License](LICENSE)**
+- **[Environment Doctor](scripts/doctor.sh)** — secret-free diagnostic script for GitHub Issues
+- **[Disclaimer](DISCLAIMER.md)** · **[Changelog](CHANGELOG.md)** · **[Code of Conduct](CODE_OF_CONDUCT.md)** · **[Security Policy](SECURITY.md)** · **[MIT License](LICENSE)**

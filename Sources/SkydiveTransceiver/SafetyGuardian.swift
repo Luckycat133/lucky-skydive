@@ -190,7 +190,7 @@ public enum SafetyGuardian {
     public static func isMutatingAction(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
             return false
         case .click, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
             return true

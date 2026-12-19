@@ -169,8 +169,14 @@ struct GlassComposerView: View {
                         from: notice,
                         microphoneStatus: AVCaptureDevice.authorizationStatus(for: .audio)
                     ),
+                    recovery: session.pendingIssueRecovery,
                     onAction: performNoticeAction,
-                    onDismiss: { session.noticeMessage = nil }
+                    onRetry: { session.retryLastFailedTask() },
+                    onSwitchAndRetry: { session.switchToFallbackModelAndRetry() },
+                    onDismiss: {
+                        session.noticeMessage = nil
+                        session.pendingIssueRecovery = nil
+                    }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
@@ -1205,41 +1211,73 @@ struct GlassNoticePillView: View {
     let message: String
     let isError: Bool
     var action: GlassNoticeAction? = nil
+    var recovery: ComposerIssueRecovery? = nil
     var onAction: (GlassNoticeAction) -> Void = { _ in }
+    var onRetry: () -> Void = {}
+    var onSwitchAndRetry: () -> Void = {}
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                .foregroundStyle(isError ? .orange : Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
-            Text(message)
-                .font(.system(size: 12.5))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if let action {
-                Button {
-                    onAction(action)
-                } label: {
-                    Label(action.title, systemImage: action.symbolName)
-                        .font(.system(size: 11.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(isError ? .orange : Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                Text(message)
+                    .font(.system(size: 12.5))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let action {
+                    Button {
+                        onAction(action)
+                    } label: {
+                        Label(action.title, systemImage: action.symbolName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .skydiveGlassButton(prominent: true)
+                    .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                    .controlSize(.small)
+                    .help(action.helpText)
                 }
-                .skydiveGlassButton(prominent: true)
-                .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
-                .controlSize(.small)
-                .help(action.helpText)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+
+            if isError, let recovery {
+                HStack(spacing: 8) {
+                    Button {
+                        onRetry()
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .skydiveGlassButton(prominent: false)
+                    .controlSize(.small)
+
+                    if let fallbackName = recovery.fallbackProfileName {
+                        Button {
+                            onSwitchAndRetry()
+                        } label: {
+                            Label("Switch to \(fallbackName) & Retry", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .skydiveGlassButton(prominent: true)
+                        .tint(Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.leading, 22)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .frame(maxWidth: 430)
-        .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .frame(maxWidth: 440)
+        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.18), radius: 14, y: 5)
     }
 }
@@ -1468,6 +1506,7 @@ struct QueuedTasksPlatter: View {
 struct AssistantReplyPlatter: View {
     let text: String
     let onDismiss: () -> Void
+    @State private var copied = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -1482,12 +1521,30 @@ struct AssistantReplyPlatter: View {
                 .lineLimit(5)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(copied ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(copied ? "Copied reply" : "Copy reply")
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 11)

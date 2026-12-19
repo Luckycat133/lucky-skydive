@@ -239,6 +239,7 @@ public enum DesktopAction: Equatable, Sendable {
     case clearAnnotations(id: String?)
     case switchDisplay(identifier: String)
     case focusApp(name: String)
+    case inspectRegion(x: Double, y: Double, width: Double, height: Double)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
     case stop(summary: String?)
@@ -268,6 +269,8 @@ public enum DesktopAction: Equatable, Sendable {
         case .clearAnnotations(let id): return id.map { "clearAnnotation(\($0))" } ?? "clearAnnotations"
         case .switchDisplay(let id): return "switchDisplay(\(id))"
         case .focusApp(let name): return "focusApp(\"\(name)\")"
+        case .inspectRegion(let x, let y, let w, let h):
+            return "inspectRegion(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
         case .task(let t): return "task(\(t))"
         case .vfs(let v): return "vfs(\(v))"
         case .stop(let msg): return "stop\(msg.map { ": \($0)" } ?? "")"
@@ -396,6 +399,14 @@ public enum DesktopCommandParser {
         case "focus_app", "focusapp", "activate_app", "open_app", "switch_app":
             guard !rest.isEmpty else { return nil }
             return .focusApp(name: rest)
+
+        case "inspect_region", "inspectregion", "zoom_region", "crop_region":
+            let nums = rest
+                .replacingOccurrences(of: ",", with: " ")
+                .split(whereSeparator: { $0.isWhitespace })
+                .compactMap { Double($0) }
+            guard nums.count >= 4 else { return nil }
+            return Self.makeInspectRegion(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
 
         case "stop", "done":
             return .stop(summary: rest.isEmpty ? nil : rest)
@@ -567,6 +578,25 @@ public enum DesktopCommandParser {
             let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
             return .focusApp(name: trimmed)
+
+        case "inspect_region", "zoom_region", "crop_region":
+            guard let x = doubleVal(arguments["x"] ?? arguments["x1"]),
+                  let y = doubleVal(arguments["y"] ?? arguments["y1"]) else {
+                return nil
+            }
+            let width: Double
+            let height: Double
+            if let w = doubleVal(arguments["width"] ?? arguments["w"]),
+               let h = doubleVal(arguments["height"] ?? arguments["h"]) {
+                width = w
+                height = h
+            } else if let x2 = doubleVal(arguments["x2"]), let y2 = doubleVal(arguments["y2"]) {
+                width = x2 - x
+                height = y2 - y
+            } else {
+                return nil
+            }
+            return Self.makeInspectRegion(x: x, y: y, width: width, height: height)
 
         case "memory_note":
             let op = (arguments["operation"] as? String)?.lowercased() ?? "read"
@@ -764,6 +794,20 @@ public enum DesktopCommandParser {
             emphasized: emphasized,
             pictureSize: pictureSize
         ))
+    }
+
+    private static func makeInspectRegion(x: Double, y: Double, width: Double, height: Double) -> DesktopAction? {
+        guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return nil
+        }
+        let clampedX = max(0, x)
+        let clampedY = max(0, y)
+        let isUnitNormalized = clampedX <= 1.0 && clampedY <= 1.0 && width <= 1.0 && height <= 1.0
+            && (clampedX < 1.0 || clampedY < 1.0 || width < 1.0 || height < 1.0)
+        if isUnitNormalized {
+            return .inspectRegion(x: clampedX, y: clampedY, width: width, height: height)
+        }
+        return .inspectRegion(x: clampedX, y: clampedY, width: max(16, width), height: max(16, height))
     }
 }
 
