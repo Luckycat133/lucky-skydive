@@ -40,8 +40,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     public init(
         preferredDisplayUUID: String? = nil,
         fps: Double = 2.0,
-        maxDimension: Int = 1440,
-        jpegQuality: Double = 0.72,
+        maxDimension: Int = 1280,
+        jpegQuality: Double = 0.68,
         includeSkydiveUI: Bool = false,
         compositeCursor: Bool = true,
         includeMultiDisplayStrip: Bool = true,

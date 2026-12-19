@@ -852,17 +852,23 @@ public final class DesktopSession {
 
                 statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
                 let captureTs = SessionTimestamp()
-                let frame = try await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
-                desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
-                attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
-                statistics.sentFrames += 1
+                let captureConfig = preferences.captureSettings
+                let store = taskStore
+                async let capturedFrameTask = screenCapture.captureSingleFrame(settings: captureConfig)
+                async let memorySummaryTask: String = {
+                    await store?.memoryPromptSummary() ?? ""
+                }()
 
                 let axPresentation = preferences.includeAccessibilityTree
                     ? axInspector.captureFrontmostPresentation()
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
 
-                let memoryText = await taskStore?.memoryPromptSummary() ?? ""
+                let frame = try await capturedFrameTask
+                let memoryText = await memorySummaryTask
+                desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
+                statistics.sentFrames += 1
                 let queuedLines = queuedTasks.map { "- Queued #\($0.id): \($0.title)" }.joined(separator: "\n")
                 let activeSummary = [
                     taskRec.map { "- Active #\($0.id): \($0.title)" },
@@ -1039,8 +1045,21 @@ public final class DesktopSession {
                     return
                 }
 
-                // Brief settle pause before capturing the next visual state
-                try await Task.sleep(for: .milliseconds(260))
+                // Brief settle pause before capturing the next visual state (skip for pure overlay drawings)
+                let executedActions: [DesktopAction] = !turn.toolCalls.isEmpty
+                    ? turn.toolCalls.map(\.action)
+                    : turn.inlineActions
+                let needsDesktopSettle = executedActions.contains { action in
+                    switch action {
+                    case .draw, .ink, .clearAnnotations, .vfs, .stop:
+                        return false
+                    default:
+                        return true
+                    }
+                }
+                if needsDesktopSettle {
+                    try await Task.sleep(for: .milliseconds(140))
+                }
             }
 
             await finishTaskSuccessfully(taskRec: taskRec, summary: "Reached step limit (\(profile.maxStepsPerTurn) steps).")
@@ -1164,10 +1183,14 @@ public final class DesktopSession {
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
-        // Two-Layer Safety Guardian evaluation
-        let willCallLLMGuardian = preferences.safetyStrictness != .off
-            && preferences.guardianModel.enabled
-            && SafetyGuardian.isMutatingAction(action)
+        // Two-Layer Safety Guardian evaluation (only flash safety status when Layer 2 LLM will actually run)
+        let willCallLLMGuardian = SafetyGuardian.shouldInvokeSemanticGuardian(
+            action: action,
+            focus: focus,
+            accessibilityContext: latestAXContext,
+            strictness: preferences.safetyStrictness,
+            config: preferences.guardianModel
+        )
         if willCallLLMGuardian {
             statusHeadline = "Checking this action for safety…"
         }

@@ -175,6 +175,11 @@ private struct GeneralSettingsTab: View {
                     .disabled(session.preferences.safetyStrictness == .off)
 
                 if session.preferences.guardianModel.enabled && session.preferences.safetyStrictness != .off {
+                    Picker("Layer 2 review trigger", selection: $session.preferences.guardianModel.reviewPolicy) {
+                        ForEach(GuardianReviewPolicy.allCases) { policy in
+                            Text(policy.displayName).tag(policy)
+                        }
+                    }
                     TextField("Guardian Endpoint", text: $session.preferences.guardianModel.baseURL)
                         .font(.system(.body, design: .monospaced))
                     TextField("Guardian Model", text: $session.preferences.guardianModel.model)

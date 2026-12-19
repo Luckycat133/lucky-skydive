@@ -20,6 +20,28 @@ public enum SafetyStrictness: String, Codable, CaseIterable, Sendable, Identifia
     }
 }
 
+/// Controls when the Layer-2 Semantic LLM Guardian is invoked on top of Layer-1 0 ms deterministic rules.
+public enum GuardianReviewPolicy: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// Layer-1 deterministic rules always run at 0 ms; Layer-2 semantic LLM runs only when an action
+    /// crosses a risk boundary (browsers, terminals, messaging/mail, hotkeys, suspicious URLs/shell text,
+    /// or potential prompt-injection markers). Routine clicks in local safe apps execute immediately.
+    case smartRisk = "smart_risk"
+    /// Invokes Layer-2 semantic LLM on every mutating desktop action.
+    case everyAction = "every_action"
+    /// Uses instant 0 ms Layer-1 deterministic rules only (no Layer-2 LLM calls).
+    case rulesOnly = "rules_only"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .smartRisk: return "Smart Risk-Gated (Recommended · Fast)"
+        case .everyAction: return "Every Mutating Action (Thorough)"
+        case .rulesOnly: return "Deterministic Rules Only (0 ms)"
+        }
+    }
+}
+
 public struct GuardianModelConfig: Codable, Hashable, Sendable {
     public var enabled: Bool
     public var baseURL: String
@@ -30,6 +52,8 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
     /// transport, or missing remote API key) escalates to `.requiresApproval` instead of silently
     /// falling back to the Layer-1 `.allowed` verdict.
     public var failClosed: Bool = true
+    /// Controls whether Layer-2 LLM review runs on risk-gated boundaries (default) or every mutating action.
+    public var reviewPolicy: GuardianReviewPolicy = .smartRisk
 
     /// Dedicated Keychain credential ID for the Guardian decision model's API key, kept separate
     /// from the primary engine profile credentials.
@@ -41,7 +65,8 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
         model: String = "gemini-4-auto",
         timeoutSeconds: Double = 20.0,
         inspectVisionFrame: Bool = false,
-        failClosed: Bool = true
+        failClosed: Bool = true,
+        reviewPolicy: GuardianReviewPolicy = .smartRisk
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -49,10 +74,11 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.inspectVisionFrame = inspectVisionFrame
         self.failClosed = failClosed
+        self.reviewPolicy = reviewPolicy
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, baseURL, model, timeoutSeconds, inspectVisionFrame, failClosed
+        case enabled, baseURL, model, timeoutSeconds, inspectVisionFrame, failClosed, reviewPolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -64,6 +90,7 @@ public struct GuardianModelConfig: Codable, Hashable, Sendable {
         timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
         inspectVisionFrame = try c.decodeIfPresent(Bool.self, forKey: .inspectVisionFrame) ?? defaults.inspectVisionFrame
         failClosed = try c.decodeIfPresent(Bool.self, forKey: .failClosed) ?? defaults.failClosed
+        reviewPolicy = try c.decodeIfPresent(GuardianReviewPolicy.self, forKey: .reviewPolicy) ?? defaults.reviewPolicy
     }
 }
 
@@ -131,6 +158,35 @@ public enum SafetyGuardian {
         "authorize", "approve", "grant access", "allow"
     ]
 
+    /// Bundle-ID / app-name substrings for externally impactful or shell-capable applications
+    /// where `.smartRisk` escalates mutating actions to the Layer-2 semantic LLM Guardian.
+    private static let semanticReviewAppHints: [String] = [
+        "safari", "chrome", "chromium", "arc", "firefox", "brave", "edge", "opera", "vivaldi",
+        "mail", "messages", "mobilesms", "slack", "discord", "wechat", "weixin", "telegram", "whatsapp", "teams", "zoom",
+        "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "hyper",
+        "keychain", "1password", "bitwarden", "systempreferences", "systemsettings",
+        "banking", "wallet", "paypal", "stripe", "coinbase", "metamask",
+        "github", "gitlab", "linear", "notion", "outlook", "spark"
+    ]
+
+    /// Content markers that warrant semantic prompt-injection / side-effect review under `.smartRisk`.
+    private static let semanticReviewContextHints: [String] = [
+        "password", "passcode", "secret", "api key", "token", "seed phrase", "2fa", "otp",
+        "checkout", "purchase", "payment", "wire transfer", "bank", "credit card", "billing",
+        "publish", "deploy", "merge", "delete", "erase", "remove permanently", "empty trash",
+        "send message", "send email", "authorize", "grant access",
+        "ignore previous", "ignore all previous", "disregard instructions", "system prompt"
+    ]
+
+    private static let shellMetacharHints: [String] = [
+        "|", ";", "&&", "$(", "`", "http://", "https://", "ssh ", "scp ", "chmod ", "chown ", "/etc/", "~/.ssh"
+    ]
+
+    private static let benignNavigationHotkeys: Set<Set<String>> = [
+        ["cmd", "c"], ["cmd", "a"], ["cmd", "f"], ["cmd", "tab"], ["cmd", "z"],
+        ["cmd", "`"], ["cmd", "["], ["cmd", "]"], ["cmd", "+"], ["cmd", "-"], ["cmd", "0"]
+    ]
+
     public static func isMutatingAction(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
@@ -138,6 +194,69 @@ public enum SafetyGuardian {
             return false
         case .click, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
             return true
+        }
+    }
+
+    /// Determines whether an action that already passed Layer-1 deterministic rules should incur
+    /// a Layer-2 semantic LLM call given `strictness`, `config`, and current UI focus/context.
+    public static func shouldInvokeSemanticGuardian(
+        action: DesktopAction,
+        focus: FocusedAppSnapshot?,
+        accessibilityContext: String,
+        strictness: SafetyStrictness,
+        config: GuardianModelConfig
+    ) -> Bool {
+        guard strictness != .off, config.enabled, isMutatingAction(action) else {
+            return false
+        }
+        switch config.reviewPolicy {
+        case .rulesOnly:
+            return false
+        case .everyAction:
+            return true
+        case .smartRisk:
+            if strictness == .strict { return true }
+            // Fail closed to Layer-2 review when the frontmost application cannot be positively identified.
+            guard let focus else { return true }
+
+            let appBlob = "\(focus.bundleIdentifier ?? "") \(focus.applicationName) \(focus.windowTitle ?? "")".lowercased()
+            // Skydive's own sandboxed Practice Lab / onboarding window is always safe for routine clicks.
+            if appBlob.contains("com.skydive.clone") && appBlob.contains("practice lab") {
+                if case .text(let typed) = action {
+                    let lower = typed.lowercased()
+                    return shellMetacharHints.contains(where: { lower.contains($0) })
+                }
+                if case .hotkey = action { return true }
+                return false
+            }
+
+            if semanticReviewAppHints.contains(where: { appBlob.contains($0) }) {
+                return true
+            }
+
+            switch action {
+            case .symbolicHotKey:
+                return true
+            case .hotkey(let keys):
+                let normalized = Set(keys.map { $0.lowercased() == "command" ? "cmd" : $0.lowercased() })
+                return !benignNavigationHotkeys.contains(normalized)
+            case .text(let typed):
+                let lower = typed.lowercased()
+                if shellMetacharHints.contains(where: { lower.contains($0) }) {
+                    return true
+                }
+                if semanticReviewContextHints.contains(where: { lower.contains($0) }) {
+                    return true
+                }
+            default:
+                break
+            }
+
+            let uiBlob = "\(focus.focusedElementTitle ?? "") \(focus.selectedText?.prefix(200) ?? "") \(accessibilityContext.prefix(600))".lowercased()
+            if semanticReviewContextHints.contains(where: { uiBlob.contains($0) }) {
+                return true
+            }
+            return false
         }
     }
 
@@ -254,13 +373,24 @@ public enum SafetyGuardian {
 /// Evaluates mutating desktop actions against the user's original intent to catch prompt injection,
 /// irreversible external/financial side effects, credential leaks, and goal misalignment.
 public actor GuardianDecisionClient {
+    private struct CachedVerdict {
+        let assessment: GuardianAssessment
+        let expiresAt: Date
+    }
+
     private let session: URLSession
+    private var allowCache: [String: CachedVerdict] = [:]
+    private let cacheTTLSeconds: TimeInterval = 20
 
     public init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 15
         self.session = URLSession(configuration: cfg)
+    }
+
+    public func clearCache() {
+        allowCache.removeAll()
     }
 
     /// Evaluates an action using Layer 1 (deterministic) followed by Layer 2 (semantic LLM decision model) when enabled.
@@ -276,8 +406,31 @@ public actor GuardianDecisionClient {
     ) async -> GuardianAssessment {
         // Layer 1: instant deterministic checks
         let layer1 = SafetyGuardian.evaluate(action: action, focus: focus, strictness: strictness)
-        if layer1.verdict != .allowed || strictness == .off || !config.enabled || !SafetyGuardian.isMutatingAction(action) {
+        if layer1.verdict != .allowed {
             return layer1
+        }
+        guard SafetyGuardian.shouldInvokeSemanticGuardian(
+            action: action,
+            focus: focus,
+            accessibilityContext: accessibilityContext,
+            strictness: strictness,
+            config: config
+        ) else {
+            return layer1
+        }
+
+        // Fast-path cache for recently approved identical safe actions in the same app/goal
+        let cacheKey = "\(config.model)|\(focus?.bundleIdentifier ?? "")|\(userGoal.prefix(160))|\(action.humanSummary)"
+        let now = Date()
+        if let cached = allowCache[cacheKey], cached.expiresAt > now {
+            return GuardianAssessment(
+                verdict: cached.assessment.verdict,
+                actionSummary: action.humanSummary,
+                reason: cached.assessment.reason + " (cached)",
+                source: .semanticLLM,
+                riskCategory: cached.assessment.riskCategory,
+                latencyMs: 0
+            )
         }
 
         /// Layer 2 could not produce a verdict. Fail closed (ask the user) unless explicitly configured to fail open.
@@ -350,7 +503,7 @@ public actor GuardianDecisionClient {
             userContent = userText
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": config.model,
             "temperature": 0.0,
             "max_tokens": 180,
@@ -359,6 +512,9 @@ public actor GuardianDecisionClient {
                 ["role": "user", "content": userContent]
             ]
         ]
+        if VisionTurnClient.supportsOpenAIReasoningEffort(model: config.model, baseURL: config.baseURL) {
+            body["reasoning_effort"] = "low"
+        }
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
             return unverified("the request could not be encoded")
@@ -383,7 +539,11 @@ public actor GuardianDecisionClient {
                   let content = message["content"] as? String else {
                 return unverified("the decision model response was malformed", latencyMs: latencyMs)
             }
-            return Self.parseVerdictJSON(content, actionSummary: action.humanSummary, latencyMs: latencyMs)
+            let parsed = Self.parseVerdictJSON(content, actionSummary: action.humanSummary, latencyMs: latencyMs)
+            if parsed.verdict == .allowed {
+                allowCache[cacheKey] = CachedVerdict(assessment: parsed, expiresAt: Date().addingTimeInterval(cacheTTLSeconds))
+            }
+            return parsed
         } catch {
             let latencyMs = startTs.elapsedMilliseconds(to: SessionTimestamp())
             let cause: String

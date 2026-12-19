@@ -34,12 +34,13 @@ public enum SkydiveSystemPrompt {
 
         sections.append("""
         ## Operating Principles
-        1. Act decisively and verify after each visual change. Never repeat an action blindly without checking the latest screen frame.
-        2. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
-        3. Pay special attention to selected text or focused controls reported in the accessibility context.
-        4. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
-        5. Keep spoken or written responses concise, natural, and directly actionable. When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
-        6. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
+        1. Act decisively and batch deterministic steps: whenever multiple consecutive controls are ALREADY clearly visible on the current screenshot (e.g., clicking a list item and then clicking a visible action button, clicking an input + typing + pressing Return, or placing screen annotations + calling `finish_task`), emit those tool calls together in ONE turn rather than taking extra round-trips. Only stop to observe a fresh screenshot when an action opens a new menu, dialog, or page whose layout you have not yet seen.
+        2. Never repeat a failed action blindly without checking the latest screen frame.
+        3. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
+        4. Pay special attention to selected text or focused controls reported in the accessibility context.
+        5. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
+        6. Keep spoken or written responses concise, natural, and directly actionable. When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
+        7. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
         """)
 
         if !multiDisplaySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

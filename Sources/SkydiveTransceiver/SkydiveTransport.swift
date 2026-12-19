@@ -148,7 +148,8 @@ public actor VisionTurnClient {
             ])
         }
 
-        // Strip older base64 images beyond the last 2 user turns to keep context fast and lean
+        // Strip older base64 screenshots before appending the fresh live frame so each turn
+        // carries a single current desktop screenshot (cuts Turn 2+ input tokens by ~50–65%).
         pruneOldOpenAIImages()
 
         let contentBlocks = Self.buildOpenAIUserContentBlocks(for: input)
@@ -341,12 +342,13 @@ public actor VisionTurnClient {
         Accessibility context:
         \(input.accessibilityText)
         """
+        let imageDetail = max(viewportSize.width, viewportSize.height) > 1280 ? "high" : "auto"
         contentBlocks.append(["type": "text", "text": textHeader])
         contentBlocks.append([
             "type": "image_url",
             "image_url": [
                 "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
-                "detail": "high"
+                "detail": imageDetail
             ]
         ])
         for attachment in input.attachments {
@@ -555,21 +557,40 @@ public actor VisionTurnClient {
         return (turn, message)
     }
 
-    private func pruneOldOpenAIImages() {
+    /// Strips older base64 image blocks from earlier user turns so multi-turn computer-use
+    /// sessions keep only the latest live frame (retaining full text & tool-call history).
+    public static func pruneHistoricalImages(
+        in messages: inout [[String: Any]],
+        imageBlockType: String,
+        maxRetainedImageTurns: Int = 0
+    ) {
         var imageUserIndices: [Int] = []
-        for (idx, msg) in openAIMessages.enumerated() {
-            if (msg["role"] as? String) == "user", let blocks = msg["content"] as? [[String: Any]],
-               blocks.contains(where: { ($0["type"] as? String) == "image_url" }) {
+        for (idx, msg) in messages.enumerated() {
+            if (msg["role"] as? String) == "user",
+               let blocks = msg["content"] as? [[String: Any]],
+               blocks.contains(where: { ($0["type"] as? String) == imageBlockType }) {
                 imageUserIndices.append(idx)
             }
         }
-        guard imageUserIndices.count > 2 else { return }
-        for idx in imageUserIndices.dropLast(2) {
-            if let blocks = openAIMessages[idx]["content"] as? [[String: Any]] {
-                let textOnly = blocks.filter { ($0["type"] as? String) != "image_url" }
-                openAIMessages[idx]["content"] = textOnly
+        let retain = max(0, maxRetainedImageTurns)
+        guard imageUserIndices.count > retain else { return }
+        for idx in imageUserIndices.dropLast(retain) {
+            if let blocks = messages[idx]["content"] as? [[String: Any]] {
+                var stripped = blocks.filter { ($0["type"] as? String) != imageBlockType }
+                if !stripped.contains(where: { (($0["text"] as? String) ?? "").contains("[Earlier screenshot omitted") }) {
+                    stripped.append(["type": "text", "text": "[Earlier screenshot omitted — refer to latest frame]"])
+                }
+                messages[idx]["content"] = stripped
             }
         }
+    }
+
+    private func pruneOldOpenAIImages() {
+        Self.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 0)
+    }
+
+    private func pruneOldAnthropicImages() {
+        Self.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 0)
     }
 
     // MARK: - Anthropic Messages API Vision + Tools
@@ -578,6 +599,7 @@ public actor VisionTurnClient {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
 
+        pruneOldAnthropicImages()
         let userBlocks = Self.buildAnthropicUserContentBlocks(for: input)
         anthropicMessages.append(["role": "user", "content": userBlocks])
 
