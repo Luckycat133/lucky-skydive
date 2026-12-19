@@ -760,6 +760,11 @@ struct GlassComposerView: View {
                 session.toggleMicrophoneMute()
             }
         }
+        if session.runState == .working && canSubmit {
+            Button("Queue Draft as Next Task") {
+                session.queuePromptForNextTask()
+            }
+        }
         Button("New Conversation") {
             session.startNewConversation()
         }

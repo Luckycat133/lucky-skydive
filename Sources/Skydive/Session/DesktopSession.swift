@@ -96,31 +96,30 @@ public final class DesktopSession {
     /// (not just `runState == .working`, which is never set in voice mode).
     public private(set) var isAgentActing: Bool = false
 
-    // Core subsystems
-    private let screenCapture = ScreenCaptureEngine()
-    private let audioEngine = DesktopAudioEngine()
+    // Core subsystems (internal where shared with `DesktopSession+Voice.swift`)
+    let screenCapture = ScreenCaptureEngine()
+    let audioEngine = DesktopAudioEngine()
     private let recorder = DesktopRecording()
-    private let desktopInput = DesktopInput()
+    let desktopInput = DesktopInput()
     private let drawingOverlay = DesktopDrawingOverlay()
-    private let cursorOverlay = SkydiveCursorOverlay()
+    let cursorOverlay = SkydiveCursorOverlay()
     private let physicalMonitor = PhysicalInputMonitor()
     private let axInspector = UIElementTreeInspector()
     private let guardianClient = GuardianDecisionClient()
-    private let localASRClient = LocalQwenASRClient()
-    private let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
-    private let localSpeaker = LocalVoiceSpeaker()
+    let localASRClient = LocalQwenASRClient()
+    let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
+    let localSpeaker = LocalVoiceSpeaker()
     private let metadataBuilder = PromptMetadataBuilder()
 
-    private var taskStore: TaskStore?
+    var taskStore: TaskStore?
     private var visionClient: VisionTurnClient?
-    private var visionClientSignature: String?
-    private var realtimeTransceiver: RealtimeVoiceTransceiver?
+    var realtimeTransceiver: RealtimeVoiceTransceiver?
     private var activeRunTask: Task<Void, Never>?
     private let guardianGate = GuardianApprovalGate()
     private var activeVisionRunToken: UUID?
-    private var teardownGuard = SessionTeardownGuard()
-    private var pendingTeardownTask: Task<Void, Never>?
-    private var localVoiceGeneration: UInt64 = 0
+    var teardownGuard = SessionTeardownGuard()
+    var pendingTeardownTask: Task<Void, Never>?
+    var localVoiceGeneration: UInt64 = 0
 
     private struct LiveSteerInput {
         let text: String
@@ -130,17 +129,17 @@ public final class DesktopSession {
     private var pendingLiveSteerInputs: [LiveSteerInput] = []
 
     // Serialized realtime voice tool execution (FIFO, single worker).
-    private struct PendingVoiceToolCall {
+    struct PendingVoiceToolCall {
         let call: ProposedToolCall
         let receivedAt: SessionTimestamp
     }
-    private var pendingVoiceToolCalls: [PendingVoiceToolCall] = []
-    private var voiceToolWorkerTask: Task<Void, Never>?
-    private var voiceToolWorkerID: UUID?
-    private var isExecutingVoiceTool = false
+    var pendingVoiceToolCalls: [PendingVoiceToolCall] = []
+    var voiceToolWorkerTask: Task<Void, Never>?
+    var voiceToolWorkerID: UUID?
+    var isExecutingVoiceTool = false
     /// Set when the user physically takes over during voice mode; cleared on the next user turn.
-    private var voiceToolsSuspended = false
-    private var realtimeProvider: EngineProviderKind?
+    var voiceToolsSuspended = false
+    var realtimeProvider: EngineProviderKind?
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
     private var latestAXContext: String = ""
@@ -266,12 +265,22 @@ public final class DesktopSession {
             Task { @MainActor in
                 if self.isLocalVoiceMode {
                     guard !self.isTranscribingLocalVoice else { return }
+                    let capturedGen = self.localVoiceGeneration
                     if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: isSpeaking) {
-                        await self.handleLocalVoiceUtterance(completedPCM, sampleRate: rate)
+                        await self.handleLocalVoiceUtterance(
+                            completedPCM,
+                            sampleRate: rate,
+                            capturedVoiceGeneration: capturedGen
+                        )
                     }
                 } else {
                     await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
                 }
+            }
+        }
+        audioEngine.onAudioError = { [weak self] err in
+            Task { @MainActor in
+                self?.log.append(channel: .error, title: "Audio engine error", detail: err.localizedDescription)
             }
         }
 
@@ -479,7 +488,6 @@ public final class DesktopSession {
 
     public func startNewConversation() {
         visionClient = nil
-        visionClientSignature = nil
         pendingLiveSteerInputs.removeAll()
         metadataBuilder.reset()
         lastAssistantReply = ""
@@ -611,6 +619,55 @@ public final class DesktopSession {
         startTextVisionTask(prompt: text, existingTask: nil, attachments: attachmentsSnapshot)
     }
 
+    /// Explicitly enqueues a prompt to run after the current task finishes (preserving multi-task queue UX
+    /// alongside default live mid-run steering).
+    public func queuePromptForNextTask(_ rawText: String? = nil, source: TaskInputSource = .text) {
+        let raw = (rawText ?? draftText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentsSnapshot = pendingAttachments
+        guard !raw.isEmpty || !attachmentsSnapshot.isEmpty else { return }
+        guard runState == .working else {
+            submitPrompt(raw, source: source)
+            return
+        }
+
+        let text = raw.isEmpty ? Self.defaultPromptForAttachments(attachmentsSnapshot) : raw
+        guard text.utf8.count <= SkydiveConstants.maxInputUTF8Bytes else {
+            noticeMessage = "Skydive input exceeds the 8192-byte limit."
+            return
+        }
+
+        draftText = ""
+        pendingAttachments.removeAll()
+        if promptHistory.last != text {
+            promptHistory.append(text)
+        }
+
+        let attachmentDetail = Self.attachmentLogSummary(attachmentsSnapshot)
+        let firstAttachmentThumb = attachmentsSnapshot.first(where: { $0.imageJPEGData != nil })?.imageJPEGData
+        let priority = TaskPriorityClassifier.classify(request: text, source: source)
+        Task {
+            if let queued = try? await taskStore?.createTask(
+                title: String(text.prefix(64)),
+                request: text,
+                state: .queued,
+                priority: priority
+            ) {
+                if !attachmentsSnapshot.isEmpty {
+                    queuedTaskAttachments[queued.id] = attachmentsSnapshot
+                }
+                await reloadTasksAndNotes()
+                let queueDetail = attachmentDetail.isEmpty ? text : "\(text)\n\(attachmentDetail)"
+                log.append(
+                    channel: .system,
+                    title: "Queued task #\(queued.id)",
+                    detail: queueDetail,
+                    thumbnailJPEG: firstAttachmentThumb
+                )
+                noticeMessage = "Queued next: \"\(queued.title)\""
+            }
+        }
+    }
+
     public func resumeTask(_ task: SessionTaskRecord) {
         guard runState != .working else {
             noticeMessage = "Wait for the current task to finish or stop it before resuming."
@@ -657,24 +714,6 @@ public final class DesktopSession {
         }
     }
 
-    public func toggleVoiceMode() {
-        if isVoiceActive {
-            if isLocalVoiceMode, let buffered = utteranceAccumulator.flushIfSpeech() {
-                Task {
-                    await handleLocalVoiceUtterance(buffered, sampleRate: 16_000)
-                }
-            }
-            stopVoiceMode()
-        } else {
-            startVoiceMode()
-        }
-    }
-
-    public func toggleMicrophoneMute() {
-        isMicrophoneMuted.toggle()
-        audioEngine.setMuted(isMicrophoneMuted)
-    }
-
     public func clearAnnotations() {
         drawingOverlay.clear(id: nil)
         log.append(channel: .system, title: "Cleared screen annotations")
@@ -711,16 +750,6 @@ public final class DesktopSession {
             pictureSize: screenSize
         )
         sounds.play(.confirm)
-    }
-
-    public func checkLocalQwenASRHealth() async -> LocalQwenASRHealth {
-        await localASRClient.checkHealth(baseURL: preferences.localVoiceASR.baseURL)
-    }
-
-    public func ensureLocalQwenASRReady() async -> LocalQwenASRHealth {
-        var settings = preferences.localVoiceASR
-        settings.autoStartLocalServer = true
-        return await localASRClient.ensureServerReady(settings: settings)
     }
 
     public func continuePendingClick() {
@@ -783,6 +812,7 @@ public final class DesktopSession {
         sounds.play(.stop)
         localSpeaker.stop()
         metadataBuilder.reset()
+        pendingLiveSteerInputs.removeAll()
         activeRunTask?.cancel()
         activeRunTask = nil
 
@@ -864,14 +894,12 @@ public final class DesktopSession {
             thumbnailJPEG: firstAttachmentThumb
         )
 
-        let desiredSignature = "\(profile.id.uuidString)|\(profile.provider.rawValue)|\(profile.baseURL)|\(profile.model)|\(apiKey.hashValue)"
         let client: VisionTurnClient
-        if let existingClient = self.visionClient, self.visionClientSignature == desiredSignature, existingTask == nil {
+        if let existingClient = self.visionClient, existingClient.matches(profile: profile, apiKey: apiKey), existingTask == nil {
             client = existingClient
         } else {
             client = VisionTurnClient(profile: profile, apiKey: apiKey)
             self.visionClient = client
-            self.visionClientSignature = desiredSignature
         }
         pendingLiveSteerInputs.removeAll()
 
@@ -978,7 +1006,7 @@ public final class DesktopSession {
                     ? axInspector.captureFrontmostPresentation()
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
-                let runningAppsSummary = runningGUIAppsPromptSummary()
+                let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
 
                 let frame = try await capturedFrameTask
                 let memoryText = await memorySummaryTask
@@ -1291,13 +1319,13 @@ public final class DesktopSession {
 
     // MARK: - Guarded Single Action Execution (Layer 1 + Layer 2 LLM Guardian)
 
-    private struct ActionOutcome {
+    struct ActionOutcome {
         let message: String
         let didStop: Bool
         let stopSummary: String?
     }
 
-    private func executeGuardedAction(
+    func executeGuardedAction(
         _ action: DesktopAction,
         callID: String,
         captureTs: SessionTimestamp,
@@ -1323,7 +1351,7 @@ public final class DesktopSession {
         }
 
         if case .focusApp(let appName) = action {
-            let msg = await focusApplication(named: appName)
+            let msg = await MacAppFocusController.focusApplication(named: appName)
             log.append(channel: .command, title: action.humanSummary, detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
@@ -1490,138 +1518,8 @@ public final class DesktopSession {
         return "Peeking at display \"\(target.name)\" (\(Int(target.bounds.width))×\(Int(target.bounds.height))) for 15 seconds; capture returns to the preferred/pointer display afterwards."
     }
 
-    /// Compact summary of currently running regular macOS GUI applications (with bundle IDs when
-    /// helpful, e.g. `ChatGPT (com.openai.codex)`), so the model can focus apps reliably in 1 step.
-    private func runningGUIAppsPromptSummary() -> String {
-        let selfBundle = Bundle.main.bundleIdentifier
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && $0.bundleIdentifier != selfBundle
-        }
-        guard !apps.isEmpty else { return "" }
-        let items: [String] = apps.prefix(30).compactMap { app in
-            let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? ""
-            guard !name.isEmpty else { return nil }
-            let bid = app.bundleIdentifier ?? ""
-            let frontTag = app.isActive ? " [frontmost]" : ""
-            if !bid.isEmpty, !bid.lowercased().contains(name.lowercased().replacingOccurrences(of: " ", with: "")) {
-                return "\(name) (\(bid))\(frontTag)"
-            }
-            return "\(name)\(frontTag)"
-        }
-        return items.joined(separator: ", ")
-    }
-
-    /// Brings a running macOS app to the foreground (unhiding, unminimizing via Accessibility, and
-    /// switching macOS Spaces via `NSWorkspace.openApplication`), or launches it from `/Applications`.
-    private func focusApplication(named query: String) async -> String {
-        let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return "Error: app name was empty." }
-        let needle = raw.lowercased()
-        let selfBundle = Bundle.main.bundleIdentifier
-
-        let regularApps = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && $0.bundleIdentifier != selfBundle
-        }
-
-        func matchScore(for app: NSRunningApplication) -> Int {
-            let name = (app.localizedName ?? "").lowercased()
-            let bundle = (app.bundleIdentifier ?? "").lowercased()
-            let stem = (app.bundleURL?.deletingPathExtension().lastPathComponent ?? "").lowercased()
-            let bundleTokens = bundle.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-            if name == needle || bundle == needle || stem == needle { return 100 }
-            if bundleTokens.contains(needle) { return 90 }
-            if name.hasPrefix(needle) || stem.hasPrefix(needle) { return 80 }
-            if name.contains(needle) || bundle.contains(needle) || stem.contains(needle) { return 70 }
-            let compactNeedle = needle.replacingOccurrences(of: " ", with: "")
-            if !compactNeedle.isEmpty && (name.replacingOccurrences(of: " ", with: "").contains(compactNeedle) || bundle.contains(compactNeedle)) {
-                return 60
-            }
-            return 0
-        }
-
-        if let best = regularApps
-            .map({ ($0, matchScore(for: $0)) })
-            .filter({ $0.1 > 0 })
-            .max(by: { $0.1 < $1.1 })?.0 {
-            best.unhide()
-            unminimizeAndRaiseWindows(for: best.processIdentifier)
-
-            if let bundleURL = best.bundleURL {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                cfg.createsNewApplicationInstance = false
-                _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
-            }
-            best.activate(options: [.activateAllWindows])
-            try? await Task.sleep(for: .milliseconds(180))
-
-            let displayName = best.localizedName ?? raw
-            let bundleInfo = best.bundleIdentifier.map { " (\($0))" } ?? ""
-            let frontName = NSWorkspace.shared.frontmostApplication?.localizedName ?? displayName
-            return "OK: activated \(displayName)\(bundleInfo). Frontmost app is now \(frontName)."
-        }
-
-        // Not currently running — search standard macOS app directories and launch it.
-        let searchDirs = [
-            URL(fileURLWithPath: "/Applications"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
-            URL(fileURLWithPath: "/System/Applications"),
-            URL(fileURLWithPath: "/System/Applications/Utilities")
-        ]
-        var matchedBundleURL: URL?
-        for dir in searchDirs {
-            guard let contents = try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for url in contents where url.pathExtension.lowercased() == "app" {
-                let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-                let bid = (Bundle(url: url)?.bundleIdentifier ?? "").lowercased()
-                if stem == needle || bid == needle || stem.contains(needle) || bid.contains(needle) {
-                    matchedBundleURL = url
-                    break
-                }
-            }
-            if matchedBundleURL != nil { break }
-        }
-
-        if let appURL = matchedBundleURL {
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            do {
-                let launched = try await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
-                try? await Task.sleep(for: .milliseconds(250))
-                return "OK: launched and focused \(launched.localizedName ?? appURL.deletingPathExtension().lastPathComponent)."
-            } catch {
-                return "Error launching \(appURL.lastPathComponent): \(error.localizedDescription)"
-            }
-        }
-
-        let available = regularApps.compactMap(\.localizedName).prefix(20).joined(separator: ", ")
-        return "App \"\(raw)\" was not found among running or installed apps. Currently running: \(available)."
-    }
-
-    private func unminimizeAndRaiseWindows(for pid: pid_t) {
-        guard AXIsProcessTrusted() else { return }
-        let appEl = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else {
-            return
-        }
-        for win in windows {
-            var minimizedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
-               let isMin = minimizedRef as? Bool, isMin {
-                AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            }
-            AXUIElementPerformAction(win, kAXRaiseAction as CFString)
-        }
-    }
-
     /// Points the per-display annotation board and agent cursor overlay at the screen being captured.
-    private func attachOverlay(toDisplayID displayID: CGDirectDisplayID, displayUUID: String) {
+    func attachOverlay(toDisplayID displayID: CGDirectDisplayID, displayUUID: String) {
         let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
         }) ?? NSScreen.main ?? NSScreen.screens.first
@@ -1657,7 +1555,7 @@ public final class DesktopSession {
         return approved
     }
 
-    private func refreshAgentActing() {
+    func refreshAgentActing() {
         let acting = activeVisionRunToken != nil || isExecutingVoiceTool
         if isAgentActing != acting {
             isAgentActing = acting
@@ -1703,428 +1601,6 @@ public final class DesktopSession {
                 let displayPath = $0.taskID == 0 ? $0.path : "task\($0.taskID)/\($0.path)"
                 return "\(displayPath): \($0.content.prefix(160))"
             }.joined(separator: "\n")
-        }
-    }
-
-    // MARK: - Live Voice Mode (Native Realtime WebSocket OR Local Qwen3-ASR + Hydrogen)
-
-    public func startVoiceMode() {
-        applyPreferencesToSubsystems()
-        let profile = preferences.activeProfile
-
-        guard permissions.snapshot.microphone else {
-            let status = AVCaptureDevice.authorizationStatus(for: .audio)
-            if status == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.permissions.refresh()
-                        if granted {
-                            self.noticeMessage = nil
-                            self.startVoiceMode()
-                        } else {
-                            self.noticeMessage = "Allow microphone access in System Settings to use voice."
-                        }
-                    }
-                }
-                noticeMessage = "Confirm macOS microphone access to start speaking…"
-            } else {
-                permissions.request(.microphone)
-                noticeMessage = "Allow microphone access to use voice."
-            }
-            return
-        }
-
-        guard permissions.snapshot.screenRecording else {
-            permissions.request(.screenRecording)
-            noticeMessage = "Allow Screen Recording to see your screen."
-            return
-        }
-
-        // Route 1: Local Qwen3-ASR Voice Mode for any non-realtime LLM (e.g. Gemini Hydrogen / OpenRouter Free)
-        if !profile.provider.supportsNativeVoiceStream {
-            guard preferences.localVoiceASR.enabled else {
-                noticeMessage = "Enable Local Qwen3-ASR Voice in Settings → Local Mac, or choose a Realtime voice model."
-                return
-            }
-            startLocalQwenVoiceMode()
-            return
-        }
-
-        // Route 2: Native Realtime WebSocket (OpenAI Realtime / Gemini Live)
-        let apiKey = preferences.apiKey(for: profile.id)
-        guard !apiKey.isEmpty else {
-            noticeMessage = "Add an API key for \(profile.name) in Settings → Providers."
-            return
-        }
-
-        let startGeneration = teardownGuard.advance()
-        sounds.play(.voiceStart)
-        isVoiceActive = true
-        isLocalVoiceMode = false
-        runState = .connecting
-        glassForm = .collapsed
-        statusHeadline = "Starting voice…"
-        noticeMessage = nil
-        desktopInput.resetCancellation()
-
-        let transceiver = RealtimeVoiceTransceiver(profile: profile, apiKey: apiKey)
-        self.realtimeTransceiver = transceiver
-        self.realtimeProvider = profile.provider
-        dropVoiceToolQueue()
-        voiceToolsSuspended = false
-
-        Task { [weak self] in
-            guard let self else { return }
-            await self.pendingTeardownTask?.value
-            guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
-                  self.isVoiceActive else { return }
-            do {
-                try await self.screenCapture.start(settings: self.preferences.captureSettings)
-                let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
-                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
-                self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
-
-                let memoryText = await self.taskStore?.memoryPromptSummary() ?? ""
-                let systemPrompt = SkydiveSystemPrompt.build(
-                    pictureSize: frame.primaryViewportSize,
-                    displayBounds: frame.displayBounds,
-                    cursorSpeed: self.preferences.inputSettings.cursorSpeed,
-                    symbolicHotKeysEnabled: self.preferences.inputSettings.symbolicHotKeysEnabled,
-                    customInstructions: profile.customInstructions,
-                    memorySummary: memoryText,
-                    activeTasksSummary: "",
-                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
-                    runningAppsSummary: self.runningGUIAppsPromptSummary()
-                )
-
-                try self.audioEngine.start(targetSampleRate: profile.provider.audioSampleRate)
-                try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
-                    Task { @MainActor in
-                        self?.handleRealtimeEvent(event)
-                    }
-                }
-            } catch {
-                self.stopVoiceMode(playSound: false)
-                self.noticeMessage = "Couldn’t start voice: \(error.localizedDescription)"
-                self.runState = .error
-                self.log.append(channel: .error, title: "Voice startup failed", detail: error.localizedDescription)
-            }
-        }
-    }
-
-    private func startLocalQwenVoiceMode() {
-        localVoiceGeneration &+= 1
-        let generation = localVoiceGeneration
-        let wasWorking = (runState == .working)
-        sounds.play(.voiceStart)
-        utteranceAccumulator.reset()
-        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
-        isVoiceActive = true
-        isLocalVoiceMode = true
-        isTranscribingLocalVoice = false
-        if !wasWorking {
-            runState = .listening
-            statusHeadline = "Listening (Qwen3-ASR)…"
-            glassForm = .collapsed
-            desktopInput.resetCancellation()
-        }
-        noticeMessage = nil
-
-        do {
-            try audioEngine.start(targetSampleRate: 16_000, enablePlayback: false)
-            log.append(
-                channel: .system,
-                title: "Local Qwen3-ASR voice listening",
-                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)"
-            )
-        } catch {
-            stopVoiceMode(playSound: false)
-            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
-            if !wasWorking {
-                runState = .error
-            }
-            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
-            return
-        }
-
-        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
-        let asrSettings = preferences.localVoiceASR
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
-            guard !quickHealth.isReachable else { return }
-            guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
-
-            if asrSettings.autoStartLocalServer {
-                if self.runState != .working {
-                    self.statusHeadline = "Starting Qwen3-ASR…"
-                }
-                let warmed = await self.localASRClient.ensureServerReady(settings: asrSettings)
-                guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
-                if warmed.isReachable {
-                    if self.runState != .working && !self.isTranscribingLocalVoice {
-                        self.statusHeadline = "Listening (Qwen3-ASR)…"
-                    }
-                    self.log.append(channel: .system, title: "Qwen3-ASR ready", detail: warmed.detail)
-                } else {
-                    self.noticeMessage = warmed.detail
-                    self.log.append(channel: .error, title: "Qwen3-ASR unavailable", detail: warmed.detail)
-                }
-            } else {
-                self.noticeMessage = "\(quickHealth.detail) — enable Auto-Start in Settings → Local Mac or run `qwen-asr serve --port 8990`."
-                self.log.append(channel: .error, title: "Qwen3-ASR offline", detail: quickHealth.detail)
-            }
-        }
-    }
-
-    private func handleLocalVoiceUtterance(_ pcm16Data: Data, sampleRate: Int) async {
-        guard !pcm16Data.isEmpty else { return }
-        let priorHeadline = statusHeadline
-        isTranscribingLocalVoice = true
-        if runState != .working {
-            statusHeadline = "Transcribing voice (Qwen3-ASR)…"
-        }
-        defer { isTranscribingLocalVoice = false }
-
-        do {
-            let transcript = try await localASRClient.transcribe(
-                pcm16Data: pcm16Data,
-                sampleRate: sampleRate,
-                settings: preferences.localVoiceASR,
-                contextPrompt: ""
-            )
-            guard !transcript.isEmpty else {
-                if isVoiceActive && runState != .working {
-                    statusHeadline = "Listening (Qwen3-ASR)…"
-                } else if runState == .working {
-                    statusHeadline = priorHeadline
-                }
-                return
-            }
-            log.append(channel: .user, title: "🎙️ \(transcript)")
-            submitPrompt(transcript, source: .voice)
-        } catch {
-            noticeMessage = error.localizedDescription
-            log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
-            if isVoiceActive && runState != .working {
-                statusHeadline = "Listening (Qwen3-ASR)…"
-            } else if runState == .working {
-                statusHeadline = priorHeadline
-            }
-        }
-    }
-
-    public func stopVoiceMode(playSound: Bool = true) {
-        localVoiceGeneration &+= 1
-        let isTaskRunning = (runState == .working)
-        let teardownGeneration = isTaskRunning ? nil : teardownGuard.advance()
-        if playSound { sounds.play(.voiceEnd) }
-        isVoiceActive = false
-        isLocalVoiceMode = false
-        isTranscribingLocalVoice = false
-        speechLevel = 0
-        isUserSpeaking = false
-        utteranceAccumulator.reset()
-        localSpeaker.stop()
-        audioEngine.stop()
-        if !isTaskRunning {
-            cursorOverlay.hide()
-            cursorOverlay.restoreSystemCursorIfNeeded()
-        }
-        dropVoiceToolQueue()
-
-        let staleTransceiver = realtimeTransceiver
-        realtimeTransceiver = nil
-        if staleTransceiver != nil || teardownGeneration != nil {
-            let priorTeardown = pendingTeardownTask
-            pendingTeardownTask = Task { [weak self] in
-                await priorTeardown?.value
-                await staleTransceiver?.disconnect()
-                guard let self, let teardownGeneration else { return }
-                if self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: teardownGeneration),
-                   self.runState != .working {
-                    await self.screenCapture.stop()
-                }
-            }
-        }
-        if runState == .listening || runState == .connecting {
-            runState = .idle
-            statusHeadline = "Ready"
-        }
-    }
-
-    private func handleRealtimeEvent(_ event: RealtimeEvent) {
-        switch event {
-        case .connected(let sid):
-            runState = .listening
-            statusHeadline = "Listening — Speak to Skydive"
-            log.append(channel: .system, title: "Realtime voice connected", detail: "Session ID: \(sid)")
-
-        case .speechStarted:
-            audioEngine.interruptPlayback()
-            resumeVoiceToolsAfterUserTurn()
-            statusHeadline = "Listening…"
-
-        case .speechStopped:
-            statusHeadline = "Thinking…"
-
-        case .userTranscript(let text):
-            resumeVoiceToolsAfterUserTurn()
-            log.append(channel: .user, title: text)
-
-        case .assistantTranscriptDelta(let delta):
-            lastAssistantReply += delta
-
-        case .audioDeltaPCM16(let pcm, let rate):
-            audioEngine.enqueuePlaybackPCM16(pcm, sampleRate: rate)
-
-        case .toolCall(let call):
-            enqueueVoiceToolCall(call)
-
-        case .turnCompleted:
-            if !lastAssistantReply.isEmpty {
-                log.append(channel: .assistant, title: lastAssistantReply)
-            }
-            if isVoiceActive && !isAgentActing && pendingVoiceToolCalls.isEmpty {
-                runState = .listening
-                statusHeadline = "Listening…"
-            }
-
-        case .error(let msg):
-            noticeMessage = msg
-            log.append(channel: .error, title: "Realtime error", detail: msg)
-
-        case .disconnected(let reason):
-            if isVoiceActive {
-                stopVoiceMode(playSound: false)
-                noticeMessage = "Voice disconnected: \(reason)"
-            }
-        }
-    }
-
-    // MARK: - Serialized Realtime Voice Tool Queue
-
-    private func enqueueVoiceToolCall(_ call: ProposedToolCall) {
-        if voiceToolsSuspended {
-            // The user took control; answer stale calls without letting the model act or reply.
-            log.append(channel: .safety, title: "Dropped voice tool call after takeover", detail: call.action.humanSummary)
-            sendCancelledVoiceToolOutputs([call], message: "Cancelled: the user took physical control. Wait for new instructions.")
-            return
-        }
-        pendingVoiceToolCalls.append(PendingVoiceToolCall(call: call, receivedAt: SessionTimestamp()))
-        guard voiceToolWorkerTask == nil else { return }
-        let workerID = UUID()
-        voiceToolWorkerID = workerID
-        voiceToolWorkerTask = Task { [weak self] in
-            await self?.drainVoiceToolQueue(workerID: workerID)
-        }
-    }
-
-    /// Executes queued voice tool calls strictly one at a time (FIFO). Every output is sent with
-    /// `triggerResponse: false`; a single `createResponse()` is issued once the batch drains, so the
-    /// model replies once per batch instead of once per call (unless the user interrupted).
-    private func drainVoiceToolQueue(workerID: UUID) async {
-        defer {
-            // A cancelled worker finishing late must not clobber a newer worker's state.
-            if voiceToolWorkerID == workerID {
-                voiceToolWorkerID = nil
-                voiceToolWorkerTask = nil
-                isExecutingVoiceTool = false
-                refreshAgentActing()
-            }
-        }
-
-        while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
-            var sentOutputs = 0
-            while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
-                let item = pendingVoiceToolCalls.removeFirst()
-                isExecutingVoiceTool = true
-                refreshAgentActing()
-
-                let focus = FocusTracker.captureCurrentFocus()
-                let readyTs = SessionTimestamp()
-                let outcome = await executeGuardedAction(
-                    item.call.action,
-                    callID: item.call.id,
-                    captureTs: item.receivedAt,
-                    readyTs: readyTs,
-                    focus: focus,
-                    latestFrame: screenCapture.currentLatestFrame,
-                    taskID: activeTask?.id
-                )
-                guard voiceToolWorkerID == workerID, !Task.isCancelled else { return }
-                isExecutingVoiceTool = false
-                refreshAgentActing()
-                log.recordConnectionLatency(item.receivedAt.elapsedMilliseconds(to: SessionTimestamp()), kind: .modelRoundTrip)
-
-                guard let transceiver = realtimeTransceiver else {
-                    pendingVoiceToolCalls.removeAll()
-                    return
-                }
-                if voiceToolsSuspended {
-                    // Interrupted mid-execution: report it, but never trigger a new response.
-                    sendCancelledVoiceToolOutputs([item.call], message: "Interrupted: the user took physical control. Wait for new instructions.")
-                    return
-                }
-                await transceiver.sendToolOutput(
-                    callID: item.call.id,
-                    name: item.call.name,
-                    output: outcome.message,
-                    triggerResponse: false
-                )
-                sentOutputs += 1
-                if outcome.didStop {
-                    statusHeadline = outcome.stopSummary ?? "Done"
-                }
-            }
-
-            if sentOutputs > 0, !voiceToolsSuspended, !Task.isCancelled {
-                await realtimeTransceiver?.createResponse()
-            }
-            // Calls that arrived while `createResponse()` was in flight are drained by the outer loop.
-        }
-    }
-
-    /// Clears queued (not yet started) voice tool calls after a takeover, answering them with
-    /// `message`, and suspends further tool execution until the user's next turn.
-    private func cancelQueuedVoiceToolCalls(reason message: String) {
-        voiceToolsSuspended = true
-        let dropped = pendingVoiceToolCalls.map(\.call)
-        pendingVoiceToolCalls.removeAll()
-        if !dropped.isEmpty {
-            log.append(channel: .safety, title: "Cancelled \(dropped.count) queued voice action\(dropped.count == 1 ? "" : "s")")
-            sendCancelledVoiceToolOutputs(dropped, message: message)
-        }
-    }
-
-    /// Tool outputs for cancelled calls. Only sent to OpenAI Realtime, where they keep the
-    /// conversation consistent without triggering a reply; Gemini Live would resume generation.
-    private func sendCancelledVoiceToolOutputs(_ calls: [ProposedToolCall], message: String) {
-        guard !calls.isEmpty, realtimeProvider == .openAIRealtime, let transceiver = realtimeTransceiver else { return }
-        Task {
-            for call in calls {
-                await transceiver.sendToolOutput(callID: call.id, name: call.name, output: message, triggerResponse: false)
-            }
-        }
-    }
-
-    private func dropVoiceToolQueue() {
-        pendingVoiceToolCalls.removeAll()
-        voiceToolWorkerTask?.cancel()
-        voiceToolWorkerTask = nil
-        voiceToolWorkerID = nil
-        isExecutingVoiceTool = false
-        refreshAgentActing()
-    }
-
-    /// A new user turn (speech, transcript, or typed steering) re-arms voice tool execution.
-    private func resumeVoiceToolsAfterUserTurn() {
-        guard voiceToolsSuspended else { return }
-        voiceToolsSuspended = false
-        desktopInput.resetCancellation()
-        if runState == .paused {
-            runState = .listening
         }
     }
 

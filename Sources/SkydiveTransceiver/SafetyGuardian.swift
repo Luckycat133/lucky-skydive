@@ -270,8 +270,22 @@ public enum SafetyGuardian {
         // Passive & annotation commands are always safe
         switch action {
         case .move, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay:
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive action")
+        case .focusApp(let appName):
+            if strictness == .strict {
+                let lower = appName.lowercased()
+                let sensitiveHints = ["keychain", "1password", "bitwarden", "system settings", "system preferences", "systempreferences", "systemsettings"]
+                if sensitiveHints.contains(where: { lower.contains($0) }) {
+                    return GuardianAssessment(
+                        verdict: .requiresApproval,
+                        actionSummary: summary,
+                        reason: "Strict safety mode requires confirmation before focusing sensitive security/settings app \"\(appName)\".",
+                        riskCategory: "sensitive_app"
+                    )
+                }
+            }
+            return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive app switch")
         default:
             break
         }

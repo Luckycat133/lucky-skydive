@@ -3475,7 +3475,7 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         XCTAssertEqual(SafetyGuardian.evaluate(action: focusAction, focus: nil, strictness: .strict).verdict, .allowed)
     }
 
-    func testVisionTurnClientDanglingToolCallRepairAndHistoryTrimming() async {
+    func testVisionTurnClientDanglingToolCallRepairAndHistoryTrimming() {
         // 1. Repair dangling OpenAI tool_calls before next user turn so reused client never hits HTTP 400
         var openAIMsgs: [[String: Any]] = [
             ["role": "system", "content": "sys"],
@@ -3520,8 +3520,8 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         // 4. Client profile matching helper
         let p = EngineProfile(name: "Test", provider: .openAICompatible, baseURL: "http://127.0.0.1:8080/v1", model: "demo")
         let client = VisionTurnClient(profile: p, apiKey: " key1 ")
-        let matchedSame = await client.matches(profile: p, apiKey: "key1")
-        let matchedDiff = await client.matches(profile: p, apiKey: "key2")
+        let matchedSame = client.matches(profile: p, apiKey: "key1")
+        let matchedDiff = client.matches(profile: p, apiKey: "key2")
         XCTAssertTrue(matchedSame)
         XCTAssertFalse(matchedDiff)
     }

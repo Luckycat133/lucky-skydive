@@ -55,9 +55,9 @@ public final class MicrophoneMeter: @unchecked Sendable {
     }
 
     public func updatePreset(_ preset: BlossomTimingPreset) {
-        lock.lock()
-        self.preset = preset
-        lock.unlock()
+        lock.withLock {
+            self.preset = preset
+        }
     }
 
     public func process(buffer: AVAudioPCMBuffer) -> MicrophoneReading {
@@ -67,39 +67,38 @@ public final class MicrophoneMeter: @unchecked Sendable {
         var rms: Float = 0
         vDSP_rmsqv(channelData, 1, &rms, vDSP_Length(buffer.frameLength))
 
-        lock.lock()
-        defer { lock.unlock() }
+        return lock.withLock {
+            // Adaptive noise floor tracking
+            if rms < noiseFloor {
+                noiseFloor = noiseFloor * 0.92 + rms * 0.08
+            } else if !speaking {
+                noiseFloor = noiseFloor * 0.995 + rms * 0.005
+            }
 
-        // Adaptive noise floor tracking
-        if rms < noiseFloor {
-            noiseFloor = noiseFloor * 0.92 + rms * 0.08
-        } else if !speaking {
-            noiseFloor = noiseFloor * 0.995 + rms * 0.005
+            let aboveFloor = max(0, rms - noiseFloor * 1.15)
+            let normalized = min(1.0, powf(aboveFloor * 9.5, 0.72))
+
+            if normalized > envelope {
+                envelope += (normalized - envelope) * preset.meterAttack
+            } else {
+                envelope += (normalized - envelope) * preset.meterRelease
+            }
+
+            if speaking {
+                if envelope < preset.idleThreshold { speaking = false }
+            } else {
+                if envelope > preset.speakingThreshold { speaking = true }
+            }
+
+            return MicrophoneReading(level: envelope, isSpeaking: speaking, noiseFloor: noiseFloor)
         }
-
-        let aboveFloor = max(0, rms - noiseFloor * 1.15)
-        let normalized = min(1.0, powf(aboveFloor * 9.5, 0.72))
-
-        if normalized > envelope {
-            envelope += (normalized - envelope) * preset.meterAttack
-        } else {
-            envelope += (normalized - envelope) * preset.meterRelease
-        }
-
-        if speaking {
-            if envelope < preset.idleThreshold { speaking = false }
-        } else {
-            if envelope > preset.speakingThreshold { speaking = true }
-        }
-
-        return MicrophoneReading(level: envelope, isSpeaking: speaking, noiseFloor: noiseFloor)
     }
 
     public func reset() {
-        lock.lock()
-        envelope = 0
-        speaking = false
-        lock.unlock()
+        lock.withLock {
+            envelope = 0
+            speaking = false
+        }
     }
 }
 
@@ -112,36 +111,45 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     /// and PCM chunks never reorder across async MainActor tasks.
     public var onPCM16ChunkWithVAD: ((Data, Int, Bool) -> Void)?
     public var onRawBuffer: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    public var onAudioError: ((Error) -> Void)?
 
     public let meter = MicrophoneMeter()
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let lock = NSLock()
+    /// Serializes `AVAudioConverter` creation, teardown, and `convert(...)` across CoreAudio's tap thread
+    /// and caller lifecycle (`start`/`stop`), preventing data races on converter internal state.
+    private let converterLock = NSLock()
 
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
     private var playbackFormat: AVAudioFormat?
+    private var cachedPlaybackFormat: AVAudioFormat?
     private var isCapturing = false
     private var isMuted = false
     private var targetSampleRate: Double = 24_000
+    private var captureGeneration: UInt64 = 0
 
     public init() {}
 
     public func setMuted(_ muted: Bool) {
-        lock.lock()
-        isMuted = muted
-        lock.unlock()
-        if muted {
+        let shouldReset = lock.withLock { () -> Bool in
+            isMuted = muted
+            if muted {
+                captureGeneration &+= 1
+                return true
+            }
+            return false
+        }
+        if shouldReset {
             meter.reset()
             onMeterReading?(MicrophoneReading())
         }
     }
 
     public var muted: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isMuted
+        lock.withLock { isMuted }
     }
 
     public func start(targetSampleRate: Double = 24_000, enablePlayback: Bool = true) throws {
@@ -151,7 +159,6 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             throw SkydiveError.permissionDenied("Allow microphone access to use voice.")
         }
 
-        self.targetSampleRate = targetSampleRate
         let inputNode = engine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
@@ -167,8 +174,10 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
         }
 
-        self.outputFormat = targetFmt
-        self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
+        converterLock.withLock {
+            self.outputFormat = targetFmt
+            self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
+        }
 
         if enablePlayback {
             guard let playFmt = AVAudioFormat(
@@ -179,7 +188,10 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             ) else {
                 throw SkydiveError.apple("Cannot initialize playback audio format.")
             }
-            self.playbackFormat = playFmt
+            lock.withLock {
+                self.playbackFormat = playFmt
+                self.cachedPlaybackFormat = playFmt
+            }
             if !engine.attachedNodes.contains(playerNode) {
                 engine.attach(playerNode)
             }
@@ -191,34 +203,52 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             engine.detach(playerNode)
         }
 
+        let startGen = lock.withLock { () -> UInt64 in
+            self.targetSampleRate = targetSampleRate
+            self.captureGeneration &+= 1
+            self.isCapturing = true
+            return self.captureGeneration
+        }
+
         inputNode.removeTap(onBus: 0)
         // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
         // always deliver their live native format without sample-rate mismatch stalls.
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
-            self?.handleInputBuffer(buffer, time: time)
+            self?.handleInputBuffer(buffer, time: time, generation: startGen)
         }
 
-        engine.prepare()
-        try engine.start()
-        if enablePlayback, !playerNode.isPlaying {
-            playerNode.play()
+        do {
+            engine.prepare()
+            try engine.start()
+            if enablePlayback, !playerNode.isPlaying {
+                playerNode.play()
+            }
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            lock.withLock {
+                isCapturing = false
+                captureGeneration &+= 1
+            }
+            throw error
         }
-
-        lock.lock()
-        isCapturing = true
-        lock.unlock()
     }
 
     public func stop() {
-        lock.lock()
-        let wasCapturing = isCapturing
-        isCapturing = false
-        lock.unlock()
+        let wasCapturing = lock.withLock { () -> Bool in
+            let prev = isCapturing
+            isCapturing = false
+            captureGeneration &+= 1
+            return prev
+        }
 
         guard wasCapturing else { return }
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
+        converterLock.withLock {
+            converter = nil
+            outputFormat = nil
+        }
         meter.reset()
         onMeterReading?(MicrophoneReading())
     }
@@ -228,14 +258,23 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         let sampleCount = data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return }
 
-        guard let fmt = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        ),
-        let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(sampleCount)),
-        let dst = buffer.floatChannelData?[0] else { return }
+        let fmt: AVAudioFormat? = lock.withLock {
+            if let cached = cachedPlaybackFormat, cached.sampleRate == sampleRate {
+                return cached
+            }
+            let created = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: sampleRate,
+                channels: 1,
+                interleaved: false
+            )
+            cachedPlaybackFormat = created
+            return created
+        }
+
+        guard let fmt,
+              let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let dst = buffer.floatChannelData?[0] else { return }
 
         buffer.frameLength = AVAudioFrameCount(sampleCount)
         data.withUnsafeBytes { raw in
@@ -246,7 +285,12 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         }
 
         if !engine.isRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+            } catch {
+                onAudioError?(error)
+                return
+            }
         }
         if !playerNode.isPlaying {
             playerNode.play()
@@ -261,34 +305,42 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         }
     }
 
-    private func handleInputBuffer(_ buffer: AVAudioPCMBuffer, time: AVAudioTime) {
-        lock.lock()
-        let mutedNow = isMuted
-        let rate = Int(targetSampleRate)
-        lock.unlock()
+    private func handleInputBuffer(_ buffer: AVAudioPCMBuffer, time: AVAudioTime, generation: UInt64) {
+        let state = lock.withLock { () -> (active: Bool, muted: Bool, rate: Int) in
+            let active = isCapturing && captureGeneration == generation
+            return (active, isMuted, Int(targetSampleRate))
+        }
+        guard state.active else { return }
 
         onRawBuffer?(buffer, time)
 
-        if mutedNow {
+        if state.muted {
             return
         }
 
         let reading = meter.process(buffer: buffer)
+        // Re-check generation so an in-flight tap callback cannot overwrite reset meter state after mute/stop.
+        let stillActive = lock.withLock { isCapturing && !isMuted && captureGeneration == generation }
+        guard stillActive else { return }
         onMeterReading?(reading)
 
-        guard let outFmt = outputFormat else { return }
-        if converter == nil ||
-            converter?.inputFormat.sampleRate != buffer.format.sampleRate ||
-            converter?.inputFormat.channelCount != buffer.format.channelCount ||
-            converter?.inputFormat.commonFormat != buffer.format.commonFormat {
-            converter = AVAudioConverter(from: buffer.format, to: outFmt)
+        let chunk: Data? = converterLock.withLock {
+            guard let outFmt = outputFormat else { return nil }
+            if converter == nil ||
+                converter?.inputFormat.sampleRate != buffer.format.sampleRate ||
+                converter?.inputFormat.channelCount != buffer.format.channelCount ||
+                converter?.inputFormat.commonFormat != buffer.format.commonFormat {
+                converter = AVAudioConverter(from: buffer.format, to: outFmt)
+            }
+            guard let converter else { return nil }
+            return Self.convertToPCM16(buffer: buffer, using: converter, outputFormat: outFmt)
         }
-        guard let converter,
-              let chunk = Self.convertToPCM16(buffer: buffer, using: converter, outputFormat: outFmt) else {
-            return
-        }
-        onPCM16Chunk?(chunk, rate)
-        onPCM16ChunkWithVAD?(chunk, rate, reading.isSpeaking)
+
+        guard let chunk else { return }
+        let stillValid = lock.withLock { isCapturing && !isMuted && captureGeneration == generation }
+        guard stillValid else { return }
+        onPCM16Chunk?(chunk, state.rate)
+        onPCM16ChunkWithVAD?(chunk, state.rate, reading.isSpeaking)
     }
 
     /// Converts an incoming hardware PCM buffer into mono interleaved Int16 PCM bytes.

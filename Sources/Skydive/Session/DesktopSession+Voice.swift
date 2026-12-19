@@ -1,0 +1,509 @@
+import AccessibilitySupport
+import AVFoundation
+import DesktopCapture
+import DesktopControl
+import Foundation
+import SkyPermissions
+import SkydiveSupport
+import SkydiveTransceiver
+
+/// Voice lifecycle, local Qwen3-ASR live transcription with generation-guarded stop cancellation,
+/// and serialized Realtime WebSocket tool execution extracted from `DesktopSession`.
+extension DesktopSession {
+    public func toggleVoiceMode() {
+        if isVoiceActive {
+            if isLocalVoiceMode, let buffered = utteranceAccumulator.flushIfSpeech() {
+                // Capture the pre-stop teardown generation so manual mic-off still commits the
+                // final spoken phrase, while an explicit `stopEverything` cancels it cleanly.
+                let flushGen = localVoiceGeneration
+                let stopGen = teardownGuard.advance()
+                stopVoiceMode(playSound: true, preserveTeardownGeneration: true)
+                Task { @MainActor [weak self] in
+                    await self?.handleLocalVoiceUtterance(
+                        buffered,
+                        sampleRate: 16_000,
+                        capturedVoiceGeneration: flushGen,
+                        manualFlushTeardownGeneration: stopGen
+                    )
+                }
+            } else {
+                stopVoiceMode()
+            }
+        } else {
+            startVoiceMode()
+        }
+    }
+
+    public func toggleMicrophoneMute() {
+        isMicrophoneMuted.toggle()
+        audioEngine.setMuted(isMicrophoneMuted)
+    }
+
+    public func checkLocalQwenASRHealth() async -> LocalQwenASRHealth {
+        await localASRClient.checkHealth(baseURL: preferences.localVoiceASR.baseURL)
+    }
+
+    public func ensureLocalQwenASRReady() async -> LocalQwenASRHealth {
+        var settings = preferences.localVoiceASR
+        settings.autoStartLocalServer = true
+        return await localASRClient.ensureServerReady(settings: settings)
+    }
+
+    // MARK: - Live Voice Mode (Native Realtime WebSocket OR Local Qwen3-ASR)
+
+    public func startVoiceMode() {
+        applyPreferencesToSubsystems()
+        let profile = preferences.activeProfile
+
+        guard permissions.snapshot.microphone else {
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            if status == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.permissions.refresh()
+                        if granted {
+                            self.noticeMessage = nil
+                            self.startVoiceMode()
+                        } else {
+                            self.noticeMessage = "Allow microphone access in System Settings to use voice."
+                        }
+                    }
+                }
+                noticeMessage = "Confirm macOS microphone access to start speaking…"
+            } else {
+                permissions.request(.microphone)
+                noticeMessage = "Allow microphone access to use voice."
+            }
+            return
+        }
+
+        guard permissions.snapshot.screenRecording else {
+            permissions.request(.screenRecording)
+            noticeMessage = "Allow Screen Recording to see your screen."
+            return
+        }
+
+        // Route 1: Local Qwen3-ASR Voice Mode for any non-realtime LLM
+        if !profile.provider.supportsNativeVoiceStream {
+            guard preferences.localVoiceASR.enabled else {
+                noticeMessage = "Enable Local Qwen3-ASR Voice in Settings → Local Mac, or choose a Realtime voice model."
+                return
+            }
+            startLocalQwenVoiceMode()
+            return
+        }
+
+        // Route 2: Native Realtime WebSocket (OpenAI Realtime / Gemini Live)
+        let apiKey = preferences.apiKey(for: profile.id)
+        guard !apiKey.isEmpty else {
+            noticeMessage = "Add an API key for \(profile.name) in Settings → Providers."
+            return
+        }
+
+        let startGeneration = teardownGuard.advance()
+        sounds.play(.voiceStart)
+        isVoiceActive = true
+        isLocalVoiceMode = false
+        runState = .connecting
+        glassForm = .collapsed
+        statusHeadline = "Starting voice…"
+        noticeMessage = nil
+        desktopInput.resetCancellation()
+
+        let transceiver = RealtimeVoiceTransceiver(profile: profile, apiKey: apiKey)
+        self.realtimeTransceiver = transceiver
+        self.realtimeProvider = profile.provider
+        dropVoiceToolQueue()
+        voiceToolsSuspended = false
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.pendingTeardownTask?.value
+            guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                  self.isVoiceActive else { return }
+            do {
+                try await self.screenCapture.start(settings: self.preferences.captureSettings)
+                let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
+                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
+
+                let memoryText = await self.taskStore?.memoryPromptSummary() ?? ""
+                let systemPrompt = SkydiveSystemPrompt.build(
+                    pictureSize: frame.primaryViewportSize,
+                    displayBounds: frame.displayBounds,
+                    cursorSpeed: self.preferences.inputSettings.cursorSpeed,
+                    symbolicHotKeysEnabled: self.preferences.inputSettings.symbolicHotKeysEnabled,
+                    customInstructions: profile.customInstructions,
+                    memorySummary: memoryText,
+                    activeTasksSummary: "",
+                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
+                    runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary()
+                )
+
+                try self.audioEngine.start(targetSampleRate: profile.provider.audioSampleRate)
+                try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
+                    Task { @MainActor in
+                        self?.handleRealtimeEvent(event)
+                    }
+                }
+            } catch {
+                self.stopVoiceMode(playSound: false)
+                self.noticeMessage = "Couldn’t start voice: \(error.localizedDescription)"
+                self.runState = .error
+                self.log.append(channel: .error, title: "Voice startup failed", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    func startLocalQwenVoiceMode() {
+        localVoiceGeneration &+= 1
+        let generation = localVoiceGeneration
+        let wasWorking = (runState == .working)
+        sounds.play(.voiceStart)
+        utteranceAccumulator.reset()
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
+        isVoiceActive = true
+        isLocalVoiceMode = true
+        isTranscribingLocalVoice = false
+        if !wasWorking {
+            runState = .listening
+            statusHeadline = "Listening (Qwen3-ASR)…"
+            glassForm = .collapsed
+            desktopInput.resetCancellation()
+        }
+        noticeMessage = nil
+
+        do {
+            try audioEngine.start(targetSampleRate: 16_000, enablePlayback: false)
+            log.append(
+                channel: .system,
+                title: "Local Qwen3-ASR voice listening",
+                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)"
+            )
+        } catch {
+            stopVoiceMode(playSound: false)
+            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
+            if !wasWorking {
+                runState = .error
+            }
+            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
+            return
+        }
+
+        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
+        let asrSettings = preferences.localVoiceASR
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
+            guard !quickHealth.isReachable else { return }
+            guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+
+            if asrSettings.autoStartLocalServer {
+                if self.runState != .working {
+                    self.statusHeadline = "Starting Qwen3-ASR…"
+                }
+                let warmed = await self.localASRClient.ensureServerReady(settings: asrSettings)
+                guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+                if warmed.isReachable {
+                    if self.runState != .working && !self.isTranscribingLocalVoice {
+                        self.statusHeadline = "Listening (Qwen3-ASR)…"
+                    }
+                    self.log.append(channel: .system, title: "Qwen3-ASR ready", detail: warmed.detail)
+                } else {
+                    self.noticeMessage = warmed.detail
+                    self.log.append(channel: .error, title: "Qwen3-ASR unavailable", detail: warmed.detail)
+                }
+            } else {
+                self.noticeMessage = "\(quickHealth.detail) — enable Auto-Start in Settings → Local Mac or run `qwen-asr serve --port 8990`."
+                self.log.append(channel: .error, title: "Qwen3-ASR offline", detail: quickHealth.detail)
+            }
+        }
+    }
+
+    /// Evaluates whether an in-flight local ASR transcription is still authorized to submit a prompt.
+    nonisolated public static func shouldCommitLocalVoiceTranscript(
+        isVoiceActive: Bool,
+        isLocalVoiceMode: Bool,
+        currentVoiceGeneration: UInt64,
+        capturedVoiceGeneration: UInt64,
+        isManualFlush: Bool,
+        teardownStillValid: Bool
+    ) -> Bool {
+        if isManualFlush {
+            return teardownStillValid
+        }
+        return isVoiceActive && isLocalVoiceMode && currentVoiceGeneration == capturedVoiceGeneration
+    }
+
+    func handleLocalVoiceUtterance(
+        _ pcm16Data: Data,
+        sampleRate: Int,
+        capturedVoiceGeneration: UInt64? = nil,
+        manualFlushTeardownGeneration: UInt64? = nil
+    ) async {
+        guard !pcm16Data.isEmpty else { return }
+        let capturedGen = capturedVoiceGeneration ?? localVoiceGeneration
+        let isManualFlush = manualFlushTeardownGeneration != nil
+        let priorHeadline = statusHeadline
+        isTranscribingLocalVoice = true
+        if runState != .working {
+            statusHeadline = "Transcribing voice (Qwen3-ASR)…"
+        }
+        defer { isTranscribingLocalVoice = false }
+
+        do {
+            let transcript = try await localASRClient.transcribe(
+                pcm16Data: pcm16Data,
+                sampleRate: sampleRate,
+                settings: preferences.localVoiceASR,
+                contextPrompt: ""
+            )
+            let teardownValid = manualFlushTeardownGeneration.map {
+                teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
+            } ?? true
+            guard Self.shouldCommitLocalVoiceTranscript(
+                isVoiceActive: isVoiceActive,
+                isLocalVoiceMode: isLocalVoiceMode,
+                currentVoiceGeneration: localVoiceGeneration,
+                capturedVoiceGeneration: capturedGen,
+                isManualFlush: isManualFlush,
+                teardownStillValid: teardownValid
+            ) else {
+                return
+            }
+            guard !transcript.isEmpty else {
+                if isVoiceActive && runState != .working {
+                    statusHeadline = "Listening (Qwen3-ASR)…"
+                } else if runState == .working {
+                    statusHeadline = priorHeadline
+                }
+                return
+            }
+            log.append(channel: .user, title: "🎙️ \(transcript)")
+            submitPrompt(transcript, source: .voice)
+        } catch {
+            let teardownValid = manualFlushTeardownGeneration.map {
+                teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
+            } ?? true
+            guard Self.shouldCommitLocalVoiceTranscript(
+                isVoiceActive: isVoiceActive,
+                isLocalVoiceMode: isLocalVoiceMode,
+                currentVoiceGeneration: localVoiceGeneration,
+                capturedVoiceGeneration: capturedGen,
+                isManualFlush: isManualFlush,
+                teardownStillValid: teardownValid
+            ) else {
+                return
+            }
+            noticeMessage = error.localizedDescription
+            log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
+            if isVoiceActive && runState != .working {
+                statusHeadline = "Listening (Qwen3-ASR)…"
+            } else if runState == .working {
+                statusHeadline = priorHeadline
+            }
+        }
+    }
+
+    public func stopVoiceMode(playSound: Bool = true, preserveTeardownGeneration: Bool = false) {
+        localVoiceGeneration &+= 1
+        let isTaskRunning = (runState == .working)
+        let teardownGeneration: UInt64? = (isTaskRunning || preserveTeardownGeneration) ? nil : teardownGuard.advance()
+        if playSound { sounds.play(.voiceEnd) }
+        isVoiceActive = false
+        isLocalVoiceMode = false
+        isTranscribingLocalVoice = false
+        speechLevel = 0
+        isUserSpeaking = false
+        utteranceAccumulator.reset()
+        localSpeaker.stop()
+        audioEngine.stop()
+        if !isTaskRunning {
+            cursorOverlay.hide()
+            cursorOverlay.restoreSystemCursorIfNeeded()
+        }
+        dropVoiceToolQueue()
+
+        let staleTransceiver = realtimeTransceiver
+        realtimeTransceiver = nil
+        if staleTransceiver != nil || teardownGeneration != nil {
+            let priorTeardown = pendingTeardownTask
+            pendingTeardownTask = Task { [weak self] in
+                await priorTeardown?.value
+                await staleTransceiver?.disconnect()
+                guard let self, let teardownGeneration else { return }
+                if self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: teardownGeneration),
+                   self.runState != .working {
+                    await self.screenCapture.stop()
+                }
+            }
+        }
+        if runState == .listening || runState == .connecting {
+            runState = .idle
+            statusHeadline = "Ready"
+        }
+    }
+
+    func handleRealtimeEvent(_ event: RealtimeEvent) {
+        switch event {
+        case .connected(let sid):
+            runState = .listening
+            statusHeadline = "Listening — Speak to Skydive"
+            log.append(channel: .system, title: "Realtime voice connected", detail: "Session ID: \(sid)")
+
+        case .speechStarted:
+            audioEngine.interruptPlayback()
+            resumeVoiceToolsAfterUserTurn()
+            statusHeadline = "Listening…"
+
+        case .speechStopped:
+            statusHeadline = "Thinking…"
+
+        case .userTranscript(let text):
+            resumeVoiceToolsAfterUserTurn()
+            log.append(channel: .user, title: text)
+
+        case .assistantTranscriptDelta(let delta):
+            lastAssistantReply += delta
+
+        case .audioDeltaPCM16(let pcm, let rate):
+            audioEngine.enqueuePlaybackPCM16(pcm, sampleRate: rate)
+
+        case .toolCall(let call):
+            enqueueVoiceToolCall(call)
+
+        case .turnCompleted:
+            if !lastAssistantReply.isEmpty {
+                log.append(channel: .assistant, title: lastAssistantReply)
+            }
+            if isVoiceActive && !isAgentActing && pendingVoiceToolCalls.isEmpty {
+                runState = .listening
+                statusHeadline = "Listening…"
+            }
+
+        case .error(let msg):
+            noticeMessage = msg
+            log.append(channel: .error, title: "Realtime error", detail: msg)
+
+        case .disconnected(let reason):
+            if isVoiceActive {
+                stopVoiceMode(playSound: false)
+                noticeMessage = "Voice disconnected: \(reason)"
+            }
+        }
+    }
+
+    // MARK: - Serialized Realtime Voice Tool Queue
+
+    func enqueueVoiceToolCall(_ call: ProposedToolCall) {
+        if voiceToolsSuspended {
+            log.append(channel: .safety, title: "Dropped voice tool call after takeover", detail: call.action.humanSummary)
+            sendCancelledVoiceToolOutputs([call], message: "Cancelled: the user took physical control. Wait for new instructions.")
+            return
+        }
+        pendingVoiceToolCalls.append(PendingVoiceToolCall(call: call, receivedAt: SessionTimestamp()))
+        guard voiceToolWorkerTask == nil else { return }
+        let workerID = UUID()
+        voiceToolWorkerID = workerID
+        voiceToolWorkerTask = Task { [weak self] in
+            await self?.drainVoiceToolQueue(workerID: workerID)
+        }
+    }
+
+    func drainVoiceToolQueue(workerID: UUID) async {
+        defer {
+            if voiceToolWorkerID == workerID {
+                voiceToolWorkerID = nil
+                voiceToolWorkerTask = nil
+                isExecutingVoiceTool = false
+                refreshAgentActing()
+            }
+        }
+
+        while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
+            var sentOutputs = 0
+            while !pendingVoiceToolCalls.isEmpty, !voiceToolsSuspended, !Task.isCancelled {
+                let item = pendingVoiceToolCalls.removeFirst()
+                isExecutingVoiceTool = true
+                refreshAgentActing()
+
+                let focus = FocusTracker.captureCurrentFocus()
+                let readyTs = SessionTimestamp()
+                let outcome = await executeGuardedAction(
+                    item.call.action,
+                    callID: item.call.id,
+                    captureTs: item.receivedAt,
+                    readyTs: readyTs,
+                    focus: focus,
+                    latestFrame: screenCapture.currentLatestFrame,
+                    taskID: activeTask?.id
+                )
+                guard voiceToolWorkerID == workerID, !Task.isCancelled else { return }
+                isExecutingVoiceTool = false
+                refreshAgentActing()
+                log.recordConnectionLatency(item.receivedAt.elapsedMilliseconds(to: SessionTimestamp()), kind: .modelRoundTrip)
+
+                guard let transceiver = realtimeTransceiver else {
+                    pendingVoiceToolCalls.removeAll()
+                    return
+                }
+                if voiceToolsSuspended {
+                    sendCancelledVoiceToolOutputs([item.call], message: "Interrupted: the user took physical control. Wait for new instructions.")
+                    return
+                }
+                await transceiver.sendToolOutput(
+                    callID: item.call.id,
+                    name: item.call.name,
+                    output: outcome.message,
+                    triggerResponse: false
+                )
+                sentOutputs += 1
+                if outcome.didStop {
+                    statusHeadline = outcome.stopSummary ?? "Done"
+                }
+            }
+
+            if sentOutputs > 0, !voiceToolsSuspended, !Task.isCancelled {
+                await realtimeTransceiver?.createResponse()
+            }
+        }
+    }
+
+    func cancelQueuedVoiceToolCalls(reason message: String) {
+        voiceToolsSuspended = true
+        let dropped = pendingVoiceToolCalls.map(\.call)
+        pendingVoiceToolCalls.removeAll()
+        if !dropped.isEmpty {
+            log.append(channel: .safety, title: "Cancelled \(dropped.count) queued voice action\(dropped.count == 1 ? "" : "s")")
+            sendCancelledVoiceToolOutputs(dropped, message: message)
+        }
+    }
+
+    func sendCancelledVoiceToolOutputs(_ calls: [ProposedToolCall], message: String) {
+        guard !calls.isEmpty, realtimeProvider == .openAIRealtime, let transceiver = realtimeTransceiver else { return }
+        Task {
+            for call in calls {
+                await transceiver.sendToolOutput(callID: call.id, name: call.name, output: message, triggerResponse: false)
+            }
+        }
+    }
+
+    func dropVoiceToolQueue() {
+        pendingVoiceToolCalls.removeAll()
+        voiceToolWorkerTask?.cancel()
+        voiceToolWorkerTask = nil
+        voiceToolWorkerID = nil
+        isExecutingVoiceTool = false
+        refreshAgentActing()
+    }
+
+    func resumeVoiceToolsAfterUserTurn() {
+        guard voiceToolsSuspended else { return }
+        voiceToolsSuspended = false
+        desktopInput.resetCancellation()
+        if runState == .paused {
+            runState = .listening
+        }
+    }
+}

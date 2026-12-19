@@ -101,26 +101,34 @@ public actor VisionTurnClient {
     private let session: URLSession
     private var openAIMessages: [[String: Any]] = []
     private var anthropicMessages: [[String: Any]] = []
+    private var pendingAnthropicToolResults: [(callID: String, name: String, result: String)] = []
     private var resolvedOpenAIModel: String?
 
-    public init(profile: EngineProfile, apiKey: String) {
+    public init(
+        profile: EngineProfile,
+        apiKey: String,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
         self.profile = profile
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 90
-        config.timeoutIntervalForResource = 180
+        let config = sessionConfiguration ?? URLSessionConfiguration.default
+        if sessionConfiguration == nil {
+            config.timeoutIntervalForRequest = 90
+            config.timeoutIntervalForResource = 180
+        }
         self.session = URLSession(configuration: config)
     }
 
     public func resetHistory() {
         openAIMessages.removeAll()
         anthropicMessages.removeAll()
+        pendingAnthropicToolResults.removeAll()
         resolvedOpenAIModel = nil
     }
 
     /// Returns true when this client already targets the same endpoint, provider, model, and key,
     /// allowing `DesktopSession` to preserve multi-turn conversation context across follow-up prompts.
-    public func matches(profile other: EngineProfile, apiKey otherKey: String) -> Bool {
+    nonisolated public func matches(profile other: EngineProfile, apiKey otherKey: String) -> Bool {
         profile.id == other.id &&
         profile.provider == other.provider &&
         profile.baseURL == other.baseURL &&
@@ -132,20 +140,15 @@ public actor VisionTurnClient {
         profile.provider == .anthropic ? anthropicMessages.count : openAIMessages.count
     }
 
-    /// Records final tool outputs when a task finishes early (e.g. `finish_task`) or is interrupted,
-    /// keeping the tool-call / tool-result sequence valid for subsequent turns on the same client.
+    /// Records final tool outputs when a task finishes early (e.g. `finish_task`) or is interrupted.
+    /// - OpenAI: appends `role: "tool"` messages immediately so the next user message follows validly.
+    /// - Anthropic: queues `tool_result` entries to merge into the next `role: "user"` turn,
+    ///   guaranteeing strict `user`/`assistant` role alternation (no consecutive `user` messages).
     public func recordPendingToolResults(_ feedback: [(callID: String, name: String, result: String)]) {
         guard !feedback.isEmpty else { return }
         switch profile.provider {
         case .anthropic:
-            let blocks: [[String: Any]] = feedback.map { fb in
-                [
-                    "type": "tool_result",
-                    "tool_use_id": fb.callID,
-                    "content": fb.result
-                ]
-            }
-            anthropicMessages.append(["role": "user", "content": blocks])
+            pendingAnthropicToolResults.append(contentsOf: feedback)
         case .openAICompatible, .openAIRealtime, .geminiLive:
             for fb in feedback {
                 openAIMessages.append([
@@ -157,86 +160,26 @@ public actor VisionTurnClient {
         }
     }
 
-    /// Ensures any trailing `assistant` message with `tool_calls` has matching `role: "tool"`
-    /// replies before the next user message is appended, preventing HTTP 400 sequence errors.
     public static func repairDanglingOpenAIToolCalls(
         in messages: inout [[String: Any]],
         incomingFeedback: [(callID: String, name: String, result: String)]
     ) {
-        var existingToolIDs = Set(incomingFeedback.map(\.callID))
-        var idx = messages.count - 1
-        while idx >= 0, (messages[idx]["role"] as? String) == "tool" {
-            if let cid = messages[idx]["tool_call_id"] as? String {
-                existingToolIDs.insert(cid)
-            }
-            idx -= 1
-        }
-        guard idx >= 0,
-              (messages[idx]["role"] as? String) == "assistant",
-              let rawCalls = messages[idx]["tool_calls"] as? [[String: Any]] else {
-            return
-        }
-        for call in rawCalls {
-            guard let cid = call["id"] as? String, !existingToolIDs.contains(cid) else { continue }
-            messages.append([
-                "role": "tool",
-                "tool_call_id": cid,
-                "content": "Completed."
-            ])
-        }
+        ConversationHistoryManager.repairDanglingOpenAIToolCalls(in: &messages, incomingFeedback: incomingFeedback)
     }
 
-    /// Ensures any trailing Anthropic `assistant` message with `tool_use` blocks has matching
-    /// `tool_result` blocks in the next `user` turn.
     public static func missingAnthropicToolUseIDs(
         in messages: [[String: Any]],
         incomingFeedback: [(callID: String, name: String, result: String)]
     ) -> [String] {
-        guard let last = messages.last,
-              (last["role"] as? String) == "assistant",
-              let blocks = last["content"] as? [[String: Any]] else {
-            return []
-        }
-        let provided = Set(incomingFeedback.map(\.callID))
-        return blocks.compactMap { block in
-            guard (block["type"] as? String) == "tool_use",
-                  let cid = block["id"] as? String,
-                  !provided.contains(cid) else { return nil }
-            return cid
-        }
+        ConversationHistoryManager.missingAnthropicToolUseIDs(in: messages, incomingFeedback: incomingFeedback)
     }
 
-    /// Caps retained conversation history at a clean `user` turn boundary so multi-turn sessions
-    /// preserve recent context without growing unboundedly or orphaning tool-result messages.
     public static func trimOpenAIHistory(_ messages: inout [[String: Any]], maxNonSystemMessages: Int = 26) {
-        guard messages.count > maxNonSystemMessages + 1 else { return }
-        let startSearch = max(1, messages.count - maxNonSystemMessages)
-        var cutIndex = startSearch
-        while cutIndex < messages.count {
-            if (messages[cutIndex]["role"] as? String) == "user" {
-                break
-            }
-            cutIndex += 1
-        }
-        if cutIndex > 1 && cutIndex < messages.count {
-            messages.removeSubrange(1..<cutIndex)
-        }
+        ConversationHistoryManager.trimOpenAIHistory(&messages, maxNonSystemMessages: maxNonSystemMessages)
     }
 
     public static func trimAnthropicHistory(_ messages: inout [[String: Any]], maxMessages: Int = 26) {
-        guard messages.count > maxMessages else { return }
-        var cutIndex = max(0, messages.count - maxMessages)
-        while cutIndex < messages.count {
-            if (messages[cutIndex]["role"] as? String) == "user",
-               let blocks = messages[cutIndex]["content"] as? [[String: Any]],
-               !blocks.contains(where: { ($0["type"] as? String) == "tool_result" }) {
-                break
-            }
-            cutIndex += 1
-        }
-        if cutIndex > 0 && cutIndex < messages.count {
-            messages.removeSubrange(0..<cutIndex)
-        }
+        ConversationHistoryManager.trimAnthropicHistory(&messages, maxMessages: maxMessages)
     }
 
     public func sendTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
@@ -260,8 +203,6 @@ public actor VisionTurnClient {
             openAIMessages[0] = ["role": "system", "content": systemPrompt]
         }
 
-        let rollbackCount = openAIMessages.count
-
         // Attach prior tool call results and auto-close any dangling tool_calls from an ended/interrupted run
         for fb in input.toolFeedback {
             openAIMessages.append([
@@ -270,44 +211,34 @@ public actor VisionTurnClient {
                 "content": fb.result
             ])
         }
-        Self.repairDanglingOpenAIToolCalls(in: &openAIMessages, incomingFeedback: input.toolFeedback)
+        ConversationHistoryManager.repairDanglingOpenAIToolCalls(in: &openAIMessages, incomingFeedback: input.toolFeedback)
 
         // Strip older base64 screenshots before appending the fresh live frame so each turn
         // carries a single current desktop screenshot (cuts Turn 2+ input tokens by ~50–65%).
         pruneOldOpenAIImages()
-        Self.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
+        ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
 
+        let postTrimRollback = openAIMessages.count
         let contentBlocks = Self.buildOpenAIUserContentBlocks(for: input)
         openAIMessages.append(["role": "user", "content": contentBlocks])
 
-        let postTrimRollback = openAIMessages.count - 1
-        var activeModel = resolvedOpenAIModel ?? profile.model
-        let primaryRequest: URLRequest
-        do {
-            primaryRequest = try Self.buildOpenAIChatRequest(
-                profile: profile,
-                apiKey: apiKey,
-                messages: openAIMessages,
-                modelOverride: activeModel
-            )
-        } catch {
-            if openAIMessages.count > postTrimRollback {
+        // Guaranteed rollback on ANY error or cancellation (initial request, 429 sleep, retry, fallback, or JSON parse).
+        var committed = false
+        defer {
+            if !committed && openAIMessages.count > postTrimRollback {
                 openAIMessages.removeSubrange(postTrimRollback..<openAIMessages.count)
             }
-            throw error
         }
 
-        var (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: primaryRequest)
-        } catch {
-            if openAIMessages.count > postTrimRollback {
-                openAIMessages.removeSubrange(postTrimRollback..<openAIMessages.count)
-            } else if openAIMessages.count > rollbackCount {
-                openAIMessages.removeSubrange(rollbackCount..<openAIMessages.count)
-            }
-            throw error
-        }
+        var activeModel = resolvedOpenAIModel ?? profile.model
+        let primaryRequest = try Self.buildOpenAIChatRequest(
+            profile: profile,
+            apiKey: apiKey,
+            messages: openAIMessages,
+            modelOverride: activeModel
+        )
+
+        var (data, response) = try await session.data(for: primaryRequest)
         guard var http = response as? HTTPURLResponse else {
             throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
         }
@@ -396,9 +327,6 @@ public actor VisionTurnClient {
         }
 
         guard (200...299).contains(http.statusCode) else {
-            if openAIMessages.count > postTrimRollback {
-                openAIMessages.removeSubrange(postTrimRollback..<openAIMessages.count)
-            }
             let friendly = Self.extractProviderErrorMessage(from: data, statusCode: http.statusCode, model: activeModel)
             throw SkydiveError.providerError(friendly)
         }
@@ -411,6 +339,7 @@ public actor VisionTurnClient {
             effectiveModel: activeModel
         )
         openAIMessages.append(parsed.rawMessage)
+        committed = true
         return parsed.response
     }
 
@@ -858,33 +787,19 @@ public actor VisionTurnClient {
         imageBlockType: String,
         maxRetainedImageTurns: Int = 0
     ) {
-        var imageUserIndices: [Int] = []
-        for (idx, msg) in messages.enumerated() {
-            if (msg["role"] as? String) == "user",
-               let blocks = msg["content"] as? [[String: Any]],
-               blocks.contains(where: { ($0["type"] as? String) == imageBlockType }) {
-                imageUserIndices.append(idx)
-            }
-        }
-        let retain = max(0, maxRetainedImageTurns)
-        guard imageUserIndices.count > retain else { return }
-        for idx in imageUserIndices.dropLast(retain) {
-            if let blocks = messages[idx]["content"] as? [[String: Any]] {
-                var stripped = blocks.filter { ($0["type"] as? String) != imageBlockType }
-                if !stripped.contains(where: { (($0["text"] as? String) ?? "").contains("[Earlier screenshot omitted") }) {
-                    stripped.append(["type": "text", "text": "[Earlier screenshot omitted — refer to latest frame]"])
-                }
-                messages[idx]["content"] = stripped
-            }
-        }
+        ConversationHistoryManager.pruneHistoricalImages(
+            in: &messages,
+            imageBlockType: imageBlockType,
+            maxRetainedImageTurns: maxRetainedImageTurns
+        )
     }
 
     private func pruneOldOpenAIImages() {
-        Self.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 0)
+        ConversationHistoryManager.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 0)
     }
 
     private func pruneOldAnthropicImages() {
-        Self.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 0)
+        ConversationHistoryManager.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 0)
     }
 
     // MARK: - Anthropic Messages API Vision + Tools
@@ -894,44 +809,45 @@ public actor VisionTurnClient {
         let viewportSize = input.frame.primaryViewportSize
 
         pruneOldAnthropicImages()
-        Self.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
+        ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
 
-        var effectiveInput = input
-        let danglingIDs = Self.missingAnthropicToolUseIDs(in: anthropicMessages, incomingFeedback: input.toolFeedback)
-        if !danglingIDs.isEmpty {
-            var patched = input.toolFeedback
-            for cid in danglingIDs {
-                patched.append((callID: cid, name: "tool", result: "Completed."))
-            }
-            effectiveInput = ConversationStepInput(
-                userPrompt: input.userPrompt,
-                frame: input.frame,
-                accessibilityText: input.accessibilityText,
-                toolFeedback: patched,
-                attachments: input.attachments
-            )
-        }
+        let deferredSnapshot = pendingAnthropicToolResults
+        let mergedFeedback = ConversationHistoryManager.resolvedAnthropicToolFeedback(
+            in: anthropicMessages,
+            deferredFeedback: deferredSnapshot,
+            incomingFeedback: input.toolFeedback
+        )
+        let effectiveInput = ConversationStepInput(
+            userPrompt: input.userPrompt,
+            frame: input.frame,
+            accessibilityText: input.accessibilityText,
+            toolFeedback: mergedFeedback,
+            attachments: input.attachments
+        )
 
         let userBlocks = Self.buildAnthropicUserContentBlocks(for: effectiveInput)
         let anthropicRollback = anthropicMessages.count
         anthropicMessages.append(["role": "user", "content": userBlocks])
 
-        let request: URLRequest
-        var (data, response): (Data, URLResponse)
-        do {
-            request = try Self.buildAnthropicMessagesRequest(
-                profile: profile,
-                apiKey: apiKey,
-                systemPrompt: systemPrompt,
-                messages: anthropicMessages
-            )
-            (data, response) = try await session.data(for: request)
-        } catch {
-            if anthropicMessages.count > anthropicRollback {
-                anthropicMessages.removeSubrange(anthropicRollback..<anthropicMessages.count)
+        // Guaranteed rollback on ANY error or cancellation (preserves deferred tool results too).
+        var committed = false
+        defer {
+            if !committed {
+                if anthropicMessages.count > anthropicRollback {
+                    anthropicMessages.removeSubrange(anthropicRollback..<anthropicMessages.count)
+                }
+                pendingAnthropicToolResults = deferredSnapshot
             }
-            throw error
         }
+        pendingAnthropicToolResults.removeAll()
+
+        let request = try Self.buildAnthropicMessagesRequest(
+            profile: profile,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            messages: anthropicMessages
+        )
+        var (data, response) = try await session.data(for: request)
         var http = response as? HTTPURLResponse
 
         if let status = http?.statusCode, [429, 502, 503].contains(status) {
@@ -954,9 +870,6 @@ public actor VisionTurnClient {
         }
 
         guard let http, (200...299).contains(http.statusCode) else {
-            if anthropicMessages.count > anthropicRollback {
-                anthropicMessages.removeSubrange(anthropicRollback..<anthropicMessages.count)
-            }
             let status = http?.statusCode ?? 0
             let friendly = Self.extractProviderErrorMessage(from: data, statusCode: status, model: profile.model)
             throw SkydiveError.providerError(friendly)
@@ -968,6 +881,7 @@ public actor VisionTurnClient {
         }
 
         anthropicMessages.append(["role": "assistant", "content": content])
+        committed = true
 
         var textParts: [String] = []
         var thinkingParts: [String] = []
