@@ -25,4 +25,7 @@ A concise description of what went wrong.
 - **Actual**:
 
 ## Diagnostics (Redacted)
-If helpful, paste the redacted JSON export from **Menu Bar → Session Inspector → Export Diagnostics** (please double-check no API keys or private URLs are included).
+Run `./scripts/doctor.sh` (secret-free) and paste the output below, plus any redacted JSON export from **Menu Bar → Session Inspector → Export Diagnostics** (double-check no API keys or private URLs are included):
+```text
+
+```

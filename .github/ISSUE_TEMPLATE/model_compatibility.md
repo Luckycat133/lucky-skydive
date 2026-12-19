@@ -19,3 +19,9 @@ labels: model-compat
 
 ## Error Payload or Notes (Redacted)
 Paste any sanitized HTTP error or suggestions for `ModelCapabilityEmulator` / `docs/MODEL_COMBOS.md`.
+
+## Environment Doctor Output
+Run `./scripts/doctor.sh` (secret-free) and paste the output below:
+```text
+
+```

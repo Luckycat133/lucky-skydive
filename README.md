@@ -73,7 +73,7 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
 | `DesktopControl` | 16 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
-| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings, Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**104/104** unit tests) |
+| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings, Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**106/106** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control
@@ -91,5 +91,6 @@ Contributions, model recipes, and bug reports are warmly welcome!
 - **[Co-Creation Roadmap](docs/ROADMAP.md)** — REA parity tracker, model-combo matrix, and Good First Issues
 - **[Model Combinations Guide](docs/MODEL_COMBOS.md)** — share your local MLX / Ollama / cloud model recipes via the **Model Compatibility** issue template
 - **[Architecture Overview](docs/ARCHITECTURE.md)** — module diagram and concurrency/safety invariants
+- **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** — permissions, local signing cert, Ollama/MLX, voice & quota fixes
 - **[Environment Doctor](scripts/doctor.sh)** — secret-free diagnostic script for GitHub Issues
 - **[Disclaimer](DISCLAIMER.md)** · **[Changelog](CHANGELOG.md)** · **[Code of Conduct](CODE_OF_CONDUCT.md)** · **[Security Policy](SECURITY.md)** · **[MIT License](LICENSE)**

@@ -76,6 +76,7 @@ open ~/Applications/Skydive.app
 - 架构设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 模型组合与实测参数：[docs/MODEL_COMBOS.md](docs/MODEL_COMBOS.md)
 - 共创路线图与新手任务：[docs/ROADMAP.md](docs/ROADMAP.md)
+- 常见问题与排障手册：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 安全策略与隐私规范：[SECURITY.md](SECURITY.md)
 - 行为准则：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)

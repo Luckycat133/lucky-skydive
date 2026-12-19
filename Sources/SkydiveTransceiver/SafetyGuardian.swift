@@ -113,6 +113,8 @@ public struct GuardianAssessment: Sendable, Equatable, Identifiable {
     public let source: Source
     public let riskCategory: String?
     public let latencyMs: Double?
+    public let targetAppName: String?
+    public let targetPreviewJPEG: Data?
 
     public init(
         id: UUID = UUID(),
@@ -121,7 +123,9 @@ public struct GuardianAssessment: Sendable, Equatable, Identifiable {
         reason: String,
         source: Source = .deterministic,
         riskCategory: String? = nil,
-        latencyMs: Double? = nil
+        latencyMs: Double? = nil,
+        targetAppName: String? = nil,
+        targetPreviewJPEG: Data? = nil
     ) {
         self.id = id
         self.verdict = verdict
@@ -130,6 +134,22 @@ public struct GuardianAssessment: Sendable, Equatable, Identifiable {
         self.source = source
         self.riskCategory = riskCategory
         self.latencyMs = latencyMs
+        self.targetAppName = targetAppName
+        self.targetPreviewJPEG = targetPreviewJPEG
+    }
+
+    public func withTargetEvidence(appName: String?, previewJPEG: Data?) -> GuardianAssessment {
+        GuardianAssessment(
+            id: id,
+            verdict: verdict,
+            actionSummary: actionSummary,
+            reason: reason,
+            source: source,
+            riskCategory: riskCategory,
+            latencyMs: latencyMs,
+            targetAppName: appName ?? targetAppName,
+            targetPreviewJPEG: previewJPEG ?? targetPreviewJPEG
+        )
     }
 }
 

@@ -1597,8 +1597,13 @@ public final class DesktopSession {
 
         if assessment.verdict == .requiresApproval {
             statusHeadline = "Safety check required…"
-            log.append(channel: .safety, title: "Approval required: \(assessment.actionSummary)", detail: assessment.reason)
-            let approved = await requestGuardianApproval(assessment)
+            let previewJPEG = makeGuardianPreviewCrop(for: action, latestFrame: latestFrame)
+            let enriched = assessment.withTargetEvidence(
+                appName: focus?.applicationName,
+                previewJPEG: previewJPEG
+            )
+            log.append(channel: .safety, title: "Approval required: \(enriched.actionSummary)", detail: enriched.reason)
+            let approved = await requestGuardianApproval(enriched)
             if !approved {
                 log.append(channel: .safety, title: "Action denied by user", detail: assessment.actionSummary)
                 return ActionOutcome(message: "Blocked: user denied this action for safety (\(assessment.reason)).", didStop: false, stopSummary: nil)
@@ -1883,5 +1888,44 @@ public final class DesktopSession {
             response += "\nInteractive Accessibility elements in region (desktop points):\n\(axTable)"
         }
         return response
+    }
+
+    private func makeGuardianPreviewCrop(for action: DesktopAction, latestFrame: CapturedFrame?) -> Data? {
+        let targetPoint: CGPoint?
+        switch action {
+        case .click(_, _, let pt): targetPoint = pt
+        case .drag(_, let to, _, _, _): targetPoint = to
+        case .confirm(_, let pt, _): targetPoint = pt
+        default: targetPoint = nil
+        }
+        guard let pt = targetPoint,
+              let frame = latestFrame,
+              let nsImage = NSImage(data: frame.jpegData),
+              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        let picSize = frame.primaryViewportSize
+        guard picSize.width > 0, picSize.height > 0 else { return nil }
+        let cropW: CGFloat = min(280, picSize.width)
+        let cropH: CGFloat = min(140, picSize.height)
+        let picRect = CGRect(
+            x: max(0, min(picSize.width - cropW, pt.x - cropW * 0.5)),
+            y: max(0, min(picSize.height - cropH, pt.y - cropH * 0.5)),
+            width: cropW,
+            height: cropH
+        )
+        let scaleX = CGFloat(cgImage.width) / picSize.width
+        let scaleY = CGFloat(cgImage.height) / picSize.height
+        let pixelRect = CGRect(
+            x: picRect.minX * scaleX,
+            y: picRect.minY * scaleY,
+            width: picRect.width * scaleX,
+            height: picRect.height * scaleY
+        ).intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)).integral
+        guard pixelRect.width >= 16, pixelRect.height >= 16,
+              let cropped = cgImage.cropping(to: pixelRect) else {
+            return nil
+        }
+        return NSBitmapImageRep(cgImage: cropped).representation(using: .jpeg, properties: [.compressionFactor: 0.78])
     }
 }

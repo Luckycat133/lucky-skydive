@@ -105,6 +105,7 @@ public actor VisionTurnClient {
     private var pendingEmulatedToolResults: [(callID: String, name: String, result: String)] = []
     private var resolvedOpenAIModel: String?
     private var usesPromptToolEmulation: Bool = false
+    private var usesTextOnlyFallback: Bool = false
     private var omitWireReasoningEffort: Bool = false
 
     public init(
@@ -129,6 +130,7 @@ public actor VisionTurnClient {
         pendingEmulatedToolResults.removeAll()
         resolvedOpenAIModel = nil
         usesPromptToolEmulation = false
+        usesTextOnlyFallback = false
         omitWireReasoningEffort = false
     }
 
@@ -246,6 +248,9 @@ public actor VisionTurnClient {
         if usesPromptToolEmulation {
             effectiveSystemPrompt += "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
         }
+        if usesTextOnlyFallback {
+            effectiveSystemPrompt += "\n\n" + ModelCapabilityEmulator.textOnlyAccessibilityGuidance()
+        }
 
         if openAIMessages.isEmpty {
             openAIMessages.append(["role": "system", "content": effectiveSystemPrompt])
@@ -290,6 +295,9 @@ public actor VisionTurnClient {
         let postTrimRollback = openAIMessages.count
         let contentBlocks = Self.buildOpenAIUserContentBlocks(for: effectiveInput)
         openAIMessages.append(["role": "user", "content": contentBlocks])
+        if usesTextOnlyFallback {
+            ModelCapabilityEmulator.stripOpenAIImagesForTextOnlyModel(&openAIMessages)
+        }
 
         // Guaranteed rollback on ANY error or cancellation (initial request, 429 sleep, retry, fallback, or JSON parse).
         var committed = false
@@ -369,6 +377,31 @@ public actor VisionTurnClient {
             if let retryHTTP = retryResponse as? HTTPURLResponse, (200...299).contains(retryHTTP.statusCode) {
                 usesPromptToolEmulation = true
                 openAIMessages = emulatedMessages
+                data = retryData
+                http = retryHTTP
+            }
+        }
+
+        // Accessibility-only fallback for text-only LLM endpoints that reject `image_url` (400/404/422).
+        if !(200...299).contains(http.statusCode),
+           !usesTextOnlyFallback,
+           ModelCapabilityEmulator.shouldFallbackToTextOnlyVision(statusCode: http.statusCode, responseBody: data) {
+            let textOnlySys = effectiveSystemPrompt + "\n\n" + ModelCapabilityEmulator.textOnlyAccessibilityGuidance()
+            var textOnlyMessages = openAIMessages
+            textOnlyMessages[0] = ["role": "system", "content": textOnlySys]
+            ModelCapabilityEmulator.stripOpenAIImagesForTextOnlyModel(&textOnlyMessages)
+            let textOnlyRequest = try Self.buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: apiKey,
+                messages: textOnlyMessages,
+                modelOverride: activeModel,
+                omitReasoningEffort: omitWireReasoningEffort,
+                omitTools: usesPromptToolEmulation
+            )
+            let (retryData, retryResponse) = try await session.data(for: textOnlyRequest)
+            if let retryHTTP = retryResponse as? HTTPURLResponse, (200...299).contains(retryHTTP.statusCode) {
+                usesTextOnlyFallback = true
+                openAIMessages = textOnlyMessages
                 data = retryData
                 http = retryHTTP
             }

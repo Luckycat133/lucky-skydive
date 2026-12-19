@@ -1152,6 +1152,37 @@ struct GuardianCardView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let app = assessment.targetAppName, !app.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "app.badge.checkmark")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text("Target app: \(app)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let previewData = assessment.targetPreviewJPEG,
+               let previewImage = NSImage(data: previewData) {
+                ZStack {
+                    Image(nsImage: previewImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(maxWidth: .infinity, maxHeight: 96)
+                        .clipped()
+                    Circle()
+                        .strokeBorder(Color.orange.opacity(0.92), lineWidth: 2)
+                        .frame(width: 22, height: 22)
+                        .shadow(color: .black.opacity(0.45), radius: 2)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.42), lineWidth: 0.9)
+                )
+            }
+
             Text(assessment.actionSummary)
                 .font(.system(size: 12, design: .monospaced))
                 .padding(.horizontal, 9)

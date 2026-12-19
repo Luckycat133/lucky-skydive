@@ -30,6 +30,57 @@ public enum ModelCapabilityEmulator {
         return markers.contains { lower.contains($0) }
     }
 
+    /// Detects HTTP 400/404/422 responses indicating the target model does not accept image/vision
+    /// inputs (e.g. text-only DeepSeek, Llama, Qwen-Coder), enabling automatic Accessibility-only fallback.
+    public static func shouldFallbackToTextOnlyVision(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 404 || statusCode == 422 else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        let markers = [
+            "does not support image",
+            "does not support vision",
+            "image input is not supported",
+            "no endpoints found that support image input",
+            "vision is not supported",
+            "multimodal is not supported",
+            "invalid content type: image_url",
+            "cannot process images",
+            "image_url is not supported",
+            "model does not support multimodal"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    /// Prompt instructions appended when operating in automatic text-only Accessibility fallback mode.
+    public static func textOnlyAccessibilityGuidance() -> String {
+        """
+        ## Accessibility-Only Mode (Text-Only Model)
+        This model endpoint does not accept image inputs, so live screenshots are omitted.
+        Rely on the macOS Accessibility tree, Running macOS Apps list, `focus_app`, `hotkey`, `press_key`, `type_text`, and explicit UI element coordinates reported in the Accessibility context.
+        """
+    }
+
+    /// Converts multimodal OpenAI `content` arrays in `messages` into plain strings with `image_url`
+    /// blocks removed so text-only LLM endpoints accept the conversation cleanly.
+    public static func stripOpenAIImagesForTextOnlyModel(_ messages: inout [[String: Any]]) {
+        for idx in messages.indices {
+            guard let parts = messages[idx]["content"] as? [[String: Any]] else { continue }
+            var textPieces: [String] = []
+            var hadImage = false
+            for part in parts {
+                let kind = (part["type"] as? String) ?? ""
+                if kind == "text", let t = part["text"] as? String, !t.isEmpty {
+                    textPieces.append(t)
+                } else if kind == "image_url" {
+                    hadImage = true
+                }
+            }
+            if hadImage {
+                textPieces.append("[Desktop screenshot omitted — text-only Accessibility mode]")
+            }
+            messages[idx]["content"] = textPieces.joined(separator: "\n\n")
+        }
+    }
+
     /// Detects account-wide daily/billing quota exhaustion (e.g. OpenRouter `free-models-per-day`,
     /// `insufficient_quota`, `credits exhausted`) where retrying or failing over to sibling `:free`
     /// models on the same account would immediately fail again with 429/402.

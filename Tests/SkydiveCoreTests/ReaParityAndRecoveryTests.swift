@@ -131,4 +131,44 @@ final class ReaParityAndRecoveryTests: XCTestCase {
         )
         XCTAssertNil(pickedSingle)
     }
+
+    func testGuardianAssessmentWithTargetEvidenceAndTextOnlyVisionFallback() {
+        let base = GuardianAssessment(
+            verdict: .requiresApproval,
+            actionSummary: "left click (420, 310)",
+            reason: "Clicking Send in Mail",
+            source: .semanticLLM,
+            riskCategory: "external_send"
+        )
+        let sampleJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let enriched = base.withTargetEvidence(appName: "Mail", previewJPEG: sampleJPEG)
+        XCTAssertEqual(enriched.targetAppName, "Mail")
+        XCTAssertEqual(enriched.targetPreviewJPEG, sampleJPEG)
+        XCTAssertEqual(enriched.verdict, .requiresApproval)
+
+        let noVisionErr = #"{"error":{"message":"Model deepseek-r1 does not support image input"}}"#.data(using: .utf8)!
+        XCTAssertTrue(ModelCapabilityEmulator.shouldFallbackToTextOnlyVision(statusCode: 400, responseBody: noVisionErr))
+        XCTAssertFalse(ModelCapabilityEmulator.shouldFallbackToTextOnlyVision(statusCode: 500, responseBody: noVisionErr))
+
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": "sys"],
+            [
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": "Open Safari"],
+                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,AAAA"]]
+                ]
+            ]
+        ]
+        ModelCapabilityEmulator.stripOpenAIImagesForTextOnlyModel(&messages)
+        let strippedText = messages[1]["content"] as? String
+        XCTAssertTrue(strippedText?.contains("Open Safari") == true)
+        XCTAssertTrue(strippedText?.contains("text-only Accessibility mode") == true)
+        XCTAssertFalse(strippedText?.contains("base64") == true)
+    }
+
+    func testSanitizeDisplayReplyLeavesNonCitationTextByteForByteUnchanged() {
+        let untouched = "Wait . . . check items[0] and [docs](https://example.com)."
+        XCTAssertEqual(ModelCapabilityEmulator.sanitizeDisplayReply(untouched), untouched)
+    }
 }
