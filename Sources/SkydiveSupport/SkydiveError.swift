@@ -142,7 +142,7 @@ public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiab
         } ?? self
     }
 
-    /// Anthropic extended thinking token budget (nil when disabled).
+    /// Anthropic legacy extended thinking token budget (nil when disabled; Claude 3.7 / 4.0 / 4.1 / 4.5).
     public var anthropicThinkingBudgetTokens: Int? {
         switch self {
         case .none: return nil
@@ -152,6 +152,30 @@ public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiab
         case .extraHigh: return 8192
         case .max: return 12288
         case .pro: return 16384
+        }
+    }
+
+    /// Anthropic Adaptive Thinking `output_config.effort` wire value (Claude 4.6 / 4.7+ / 5.x).
+    /// Claude 4.6 supports `low`/`medium`/`high`/`max`; Claude 4.7+ and 5.x also support `xhigh`.
+    public func anthropicAdaptiveEffortValue(supportsXHigh: Bool) -> String {
+        switch self {
+        case .none, .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .extraHigh: return supportsXHigh ? "xhigh" : "high"
+        case .max, .pro: return "max"
+        }
+    }
+
+    /// Recommended `max_tokens` floor for Anthropic Adaptive Thinking models where thinking tokens
+    /// count toward `max_tokens` (prevents truncation before tool calls or responses).
+    public var anthropicAdaptiveMaxTokens: Int {
+        switch self {
+        case .none, .low: return 4096
+        case .medium: return 8192
+        case .high: return 16384
+        case .extraHigh: return 24576
+        case .max, .pro: return 32768
         }
     }
 }
