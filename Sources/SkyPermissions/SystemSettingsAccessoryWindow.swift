@@ -736,6 +736,7 @@ private extension View {
     @ViewBuilder
     func accessoryLiquidGlassSurface() -> some View {
         let shape = RoundedRectangle(cornerRadius: SystemSettingsAccessoryWindow.cornerRadius, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background(
@@ -760,5 +761,17 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.0)
                 )
         }
+        #else
+        self
+            .background(
+                Color(nsColor: .windowBackgroundColor).opacity(0.32),
+                in: shape
+            )
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.0)
+            )
+        #endif
     }
 }

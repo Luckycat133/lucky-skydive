@@ -294,6 +294,7 @@ private final class GlassClosePanel: NSPanel {
         container.wantsLayer = true
 
         let bgView: NSView
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: container.bounds)
             glass.cornerRadius = 13
@@ -311,6 +312,18 @@ private final class GlassClosePanel: NSPanel {
             effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
             bgView = effect
         }
+        #else
+        let effect = NSVisualEffectView(frame: container.bounds)
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 13
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 0.8
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+        bgView = effect
+        #endif
         bgView.autoresizingMask = [.width, .height]
         container.addSubview(bgView)
 
@@ -692,6 +705,7 @@ private final class DrawingCanvasView: NSView {
             entry.label.textColor = NSColor.labelColor
             entry.label.isHidden = (drawing.text ?? "").isEmpty
 
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *), let nativeGlass = entry.container as? NSGlassEffectView {
                 nativeGlass.cornerRadius = radius
                 nativeGlass.tintColor = tint.withAlphaComponent(0.20)
@@ -700,6 +714,11 @@ private final class DrawingCanvasView: NSView {
                 entry.container.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
                 entry.container.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
             }
+            #else
+            entry.container.layer?.cornerRadius = radius
+            entry.container.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
+            entry.container.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
+            #endif
         }
     }
 
@@ -715,6 +734,7 @@ private final class DrawingCanvasView: NSView {
         label.textColor = NSColor.labelColor
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
             glass.cornerRadius = cornerRadius
@@ -732,25 +752,25 @@ private final class DrawingCanvasView: NSView {
             ])
             glass.contentView = contentHost
             return PlatterEntry(container: glass, label: label)
-        } else {
-            let effect = NSVisualEffectView(frame: frame)
-            effect.material = .hudWindow
-            effect.blendingMode = .behindWindow
-            effect.state = .active
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = cornerRadius
-            effect.layer?.masksToBounds = true
-            effect.layer?.borderWidth = 1.0
-            effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.30).cgColor
-            effect.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
-                label.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -16),
-                label.topAnchor.constraint(equalTo: effect.topAnchor, constant: 12),
-                label.bottomAnchor.constraint(lessThanOrEqualTo: effect.bottomAnchor, constant: -12),
-            ])
-            return PlatterEntry(container: effect, label: label)
         }
+        #endif
+        let effect = NSVisualEffectView(frame: frame)
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = cornerRadius
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 1.0
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.30).cgColor
+        effect.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -16),
+            label.topAnchor.constraint(equalTo: effect.topAnchor, constant: 12),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: effect.bottomAnchor, constant: -12),
+        ])
+        return PlatterEntry(container: effect, label: label)
     }
 
     override func draw(_ dirtyRect: NSRect) {

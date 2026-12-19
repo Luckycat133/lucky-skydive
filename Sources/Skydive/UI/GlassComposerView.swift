@@ -120,6 +120,7 @@ struct GlassComposerView: View {
     var body: some View {
         let platters = activityPlatters
         Group {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 GlassEffectContainer(spacing: 14) {
                     composerStack(platters: platters)
@@ -127,6 +128,9 @@ struct GlassComposerView: View {
             } else {
                 composerStack(platters: platters)
             }
+            #else
+            composerStack(platters: platters)
+            #endif
         }
         .padding(.horizontal, 52)
         .padding(.vertical, 16)
@@ -1087,6 +1091,7 @@ struct ComposerTerminalShieldBadge: View {
 private extension View {
     @ViewBuilder
     func skydiveGlassButton(prominent: Bool = false) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if prominent {
                 self.buttonStyle(.glassProminent)
@@ -1100,6 +1105,13 @@ private extension View {
                 self.buttonStyle(.bordered)
             }
         }
+        #else
+        if prominent {
+            self.buttonStyle(.borderedProminent)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+        #endif
     }
 }
 

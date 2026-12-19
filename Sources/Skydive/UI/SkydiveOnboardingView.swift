@@ -909,6 +909,7 @@ private extension View {
     @ViewBuilder
     func onboardingGlassCard() -> some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background(Color.white.opacity(0.07), in: shape)
@@ -933,5 +934,13 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 )
         }
+        #else
+        self
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+            )
+        #endif
     }
 }

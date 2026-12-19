@@ -432,6 +432,7 @@ private extension View {
     @ViewBuilder
     func folderGuideLiquidGlassSurface() -> some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background(
@@ -456,5 +457,17 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.95)
                 )
         }
+        #else
+        self
+            .background(
+                Color(nsColor: .windowBackgroundColor).opacity(0.28),
+                in: shape
+            )
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.95)
+            )
+        #endif
     }
 }

@@ -2018,6 +2018,7 @@ private extension View {
     func welcomeLiquidGlassCapsule(focusIntensity: Double) -> some View {
         let shape = Capsule()
         let focusBlue = Color(red: 0.24, green: 0.64, blue: 1.0)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background {
@@ -2056,11 +2057,23 @@ private extension View {
                 )
                 .shadow(color: focusBlue.opacity(0.42 * focusIntensity), radius: 8, y: 0)
         }
+        #else
+        self
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape.fill(Color(red: 0.20, green: 0.30, blue: 0.60).opacity(0.28))
+            )
+            .overlay(
+                shape.strokeBorder(focusBlue.opacity(0.90 * focusIntensity), lineWidth: 1.7)
+            )
+            .shadow(color: focusBlue.opacity(0.42 * focusIntensity), radius: 8, y: 0)
+        #endif
     }
 
     @ViewBuilder
     func welcomeLiquidGlassPlatter() -> some View {
         let shape = Capsule()
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background {
@@ -2087,5 +2100,13 @@ private extension View {
                 )
                 .shadow(color: Color.black.opacity(0.26), radius: 8, y: 3)
         }
+        #else
+        self
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(0.26), radius: 8, y: 3)
+        #endif
     }
 }

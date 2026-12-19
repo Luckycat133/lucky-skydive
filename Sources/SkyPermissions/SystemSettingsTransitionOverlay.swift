@@ -307,6 +307,7 @@ private struct TransitionOverlayCardView: View {
 private extension View {
     @ViewBuilder
     func transitionLiquidGlassSurface(shape: RoundedRectangle) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .background(
@@ -331,6 +332,18 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.95)
                 )
         }
+        #else
+        self
+            .background(
+                Color(nsColor: .windowBackgroundColor).opacity(0.30),
+                in: shape
+            )
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.95)
+            )
+        #endif
     }
 }
 

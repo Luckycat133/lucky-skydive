@@ -158,6 +158,7 @@ private struct PermissionRowCard: View {
 public extension View {
     @ViewBuilder
     func skydiveSecondaryGlassButton() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .buttonStyle(.glass)
@@ -165,12 +166,17 @@ public extension View {
             self
                 .buttonStyle(.bordered)
         }
+        #else
+        self
+            .buttonStyle(.bordered)
+        #endif
     }
 
     @ViewBuilder
     func skydiveProminentGlassButton(
         tint: Color = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
     ) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .buttonStyle(.glassProminent)
@@ -180,6 +186,11 @@ public extension View {
                 .buttonStyle(.borderedProminent)
                 .tint(tint)
         }
+        #else
+        self
+            .buttonStyle(.borderedProminent)
+            .tint(tint)
+        #endif
     }
 }
 
@@ -187,6 +198,7 @@ private extension View {
     @ViewBuilder
     func permissionCardSurface() -> some View {
         let shape = RoundedRectangle(cornerRadius: PermissionRowTransitionGeometry.defaultSourceCornerRadius, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self
                 .glassEffect(.regular, in: shape)
@@ -203,6 +215,14 @@ private extension View {
                         .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9)
                 )
         }
+        #else
+        self
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9)
+            )
+        #endif
     }
 }
 

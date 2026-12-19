@@ -17,36 +17,45 @@ struct LiquidGlassBackdrop: NSViewRepresentable {
     var isInteractive: Bool = false
 
     func makeNSView(context: Context) -> NSView {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let host = GlassBackdropHostView()
             apply(to: host)
             return host
-        } else {
-            let host = VisualEffectBackdropHostView()
-            applyFallback(to: host)
-            return host
         }
+        #endif
+        let host = VisualEffectBackdropHostView()
+        applyFallback(to: host)
+        return host
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let host = nsView as? GlassBackdropHostView {
             apply(to: host)
-        } else if let host = nsView as? VisualEffectBackdropHostView {
+            return
+        }
+        #endif
+        if let host = nsView as? VisualEffectBackdropHostView {
             applyFallback(to: host)
         }
     }
 
+    #if compiler(>=6.2)
     @available(macOS 26.0, *)
     private func apply(to host: GlassBackdropHostView) {
         host.isCapsule = isCapsule
         host.fixedCornerRadius = cornerRadius
         host.glassView.style = (style == .clear) ? .clear : .regular
         host.glassView.tintColor = tintColor
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             host.glassView.effectIsInteractive = isInteractive
         }
+        #endif
         host.syncCornerRadius()
     }
+    #endif
 
     private func applyFallback(to host: VisualEffectBackdropHostView) {
         host.isCapsule = isCapsule
@@ -61,6 +70,7 @@ struct LiquidGlassBackdrop: NSViewRepresentable {
     }
 }
 
+#if compiler(>=6.2)
 @available(macOS 26.0, *)
 private final class GlassBackdropHostView: NSView {
     let glassView = NSGlassEffectView()
@@ -100,6 +110,7 @@ private final class GlassBackdropHostView: NSView {
         }
     }
 }
+#endif
 
 private final class VisualEffectBackdropHostView: NSView {
     let effectView = NSVisualEffectView()
@@ -160,6 +171,7 @@ struct LiquidGlassContainer<Content: View>: NSViewRepresentable {
         hosting.translatesAutoresizingMaskIntoConstraints = true
         hosting.autoresizingMask = [.width, .height]
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let container = NSGlassEffectContainerView()
             container.spacing = spacing
@@ -168,29 +180,37 @@ struct LiquidGlassContainer<Content: View>: NSViewRepresentable {
             container.layer?.backgroundColor = NSColor.clear.cgColor
             container.contentView = hosting
             return container
-        } else {
-            return hosting
         }
+        #endif
+        return hosting
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let container = nsView as? NSGlassEffectContainerView {
             container.spacing = spacing
             if let hosting = container.contentView as? NSHostingView<Content> {
                 hosting.rootView = content()
             }
-        } else if let hosting = nsView as? NSHostingView<Content> {
+            return
+        }
+        #endif
+        if let hosting = nsView as? NSHostingView<Content> {
             hosting.rootView = content()
         }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
         let hosting: NSHostingView<Content>?
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let container = nsView as? NSGlassEffectContainerView {
             hosting = container.contentView as? NSHostingView<Content>
         } else {
             hosting = nsView as? NSHostingView<Content>
         }
+        #else
+        hosting = nsView as? NSHostingView<Content>
+        #endif
         guard let hosting else { return nil }
         let fitting = hosting.fittingSize
         return CGSize(
@@ -212,30 +232,38 @@ private struct SkydiveNativeGlassModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let base: Glass = (style == .clear) ? .clear : .regular
             let tinted: Glass = tint.map { base.tint($0) } ?? base
             let resolved: Glass = interactive ? tinted.interactive() : tinted
             content.glassEffect(resolved, in: shape)
         } else {
-            let resolvedNSColor = tint.map { NSColor($0) }
-            content
-                .background {
-                    LiquidGlassBackdrop(
-                        style: style,
-                        cornerRadius: cornerRadius ?? 22,
-                        isCapsule: isCapsule,
-                        tintColor: resolvedNSColor,
-                        isInteractive: interactive
-                    )
-                    .clipShape(shape)
-                    .allowsHitTesting(false)
-                }
-                .overlay {
-                    shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9)
-                        .allowsHitTesting(false)
-                }
+            fallbackBody(content: content)
         }
+        #else
+        fallbackBody(content: content)
+        #endif
+    }
+
+    private func fallbackBody(content: Content) -> some View {
+        let resolvedNSColor = tint.map { NSColor($0) }
+        return content
+            .background {
+                LiquidGlassBackdrop(
+                    style: style,
+                    cornerRadius: cornerRadius ?? 22,
+                    isCapsule: isCapsule,
+                    tintColor: resolvedNSColor,
+                    isInteractive: interactive
+                )
+                .clipShape(shape)
+                .allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
