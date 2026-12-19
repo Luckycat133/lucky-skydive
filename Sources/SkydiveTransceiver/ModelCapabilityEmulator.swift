@@ -96,16 +96,29 @@ public enum ModelCapabilityEmulator {
             return CGPoint(x: pt.x * pictureSize.width, y: pt.y * pictureSize.height)
         }
 
+        func allUnitNormalized(_ points: [CGPoint]) -> Bool {
+            guard !points.isEmpty else { return false }
+            let allInUnitBox = points.allSatisfy { $0.x >= 0 && $0.x <= 1.0 && $0.y >= 0 && $0.y <= 1.0 }
+            let anyFractional = points.contains { ($0.x > 0 && $0.x < 1.0) || ($0.y > 0 && $0.y < 1.0) }
+            return allInUnitBox && anyFractional
+        }
+
+        func scaleUnchecked(_ pt: CGPoint) -> CGPoint {
+            CGPoint(x: pt.x * pictureSize.width, y: pt.y * pictureSize.height)
+        }
+
         switch action {
         case .move(let pt, let speed):
             return .move(point: scale(pt), speed: speed)
         case .click(let btn, let count, let maybePt):
             return .click(button: btn, count: count, point: maybePt.map(scale))
         case .drag(let from, let to, let waypoints, let btn, let speed):
+            let allPts = [from, to] + waypoints
+            guard allUnitNormalized(allPts) else { return action }
             return .drag(
-                from: scale(from),
-                to: scale(to),
-                waypoints: waypoints.map(scale),
+                from: scaleUnchecked(from),
+                to: scaleUnchecked(to),
+                waypoints: waypoints.map(scaleUnchecked),
                 button: btn,
                 speed: speed
             )
@@ -114,9 +127,9 @@ public enum ModelCapabilityEmulator {
         case .confirm(let ms, let pt, let desc):
             return .confirm(milliseconds: ms, point: scale(pt), description: desc)
         case .draw(var drawing):
-            if !drawing.points.isEmpty && drawing.points.allSatisfy({ isUnitFractional($0) }) {
-                drawing.points = drawing.points.map(scale)
-                if let r = drawing.radius, r > 0, r <= 1.0 {
+            if allUnitNormalized(drawing.points) {
+                drawing.points = drawing.points.map(scaleUnchecked)
+                if let r = drawing.radius, r > 0, r < 1.0 {
                     drawing.radius = r * min(pictureSize.width, pictureSize.height)
                 }
             }

@@ -102,6 +102,7 @@ public actor VisionTurnClient {
     private var openAIMessages: [[String: Any]] = []
     private var anthropicMessages: [[String: Any]] = []
     private var pendingAnthropicToolResults: [(callID: String, name: String, result: String)] = []
+    private var pendingEmulatedToolResults: [(callID: String, name: String, result: String)] = []
     private var resolvedOpenAIModel: String?
     private var usesPromptToolEmulation: Bool = false
     private var omitWireReasoningEffort: Bool = false
@@ -125,6 +126,7 @@ public actor VisionTurnClient {
         openAIMessages.removeAll()
         anthropicMessages.removeAll()
         pendingAnthropicToolResults.removeAll()
+        pendingEmulatedToolResults.removeAll()
         resolvedOpenAIModel = nil
         usesPromptToolEmulation = false
         omitWireReasoningEffort = false
@@ -154,14 +156,44 @@ public actor VisionTurnClient {
         case .anthropic:
             pendingAnthropicToolResults.append(contentsOf: feedback)
         case .openAICompatible, .openAIRealtime, .geminiLive:
-            for fb in feedback {
-                openAIMessages.append([
-                    "role": "tool",
-                    "tool_call_id": fb.callID,
-                    "content": fb.result
-                ])
+            if usesPromptToolEmulation {
+                pendingEmulatedToolResults.append(contentsOf: feedback)
+            } else {
+                for fb in feedback {
+                    openAIMessages.append([
+                        "role": "tool",
+                        "tool_call_id": fb.callID,
+                        "content": fb.result
+                    ])
+                }
             }
         }
+    }
+
+    /// Rewrites any historical `role: "tool"` / `tool_calls` entries in `openAIMessages` into plain
+    /// text user/assistant messages when falling back to prompt-emulated tool mode, so strict
+    /// non-tool endpoints never reject prior turns with HTTP 400.
+    public static func sanitizeOpenAIHistoryForPromptToolEmulation(_ messages: inout [[String: Any]]) {
+        var sanitized: [[String: Any]] = []
+        sanitized.reserveCapacity(messages.count)
+        for var msg in messages {
+            let role = (msg["role"] as? String) ?? ""
+            if role == "tool" {
+                let text = (msg["content"] as? String) ?? ""
+                if !text.isEmpty {
+                    sanitized.append(["role": "user", "content": "Previous action result: \(text)"])
+                }
+                continue
+            }
+            if role == "assistant", msg["tool_calls"] != nil {
+                msg.removeValue(forKey: "tool_calls")
+                if msg["content"] == nil || msg["content"] is NSNull {
+                    msg["content"] = "[Executed previous tool actions]"
+                }
+            }
+            sanitized.append(msg)
+        }
+        messages = sanitized
     }
 
     public static func repairDanglingOpenAIToolCalls(
@@ -222,10 +254,13 @@ public actor VisionTurnClient {
         }
 
         // Attach prior tool results (using native `role: "tool"` normally, or user-turn text in prompt-tool emulation mode)
+        let deferredEmulatedSnapshot = pendingEmulatedToolResults
         var effectiveInput = input
         if usesPromptToolEmulation {
-            if !input.toolFeedback.isEmpty {
-                let fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(input.toolFeedback)
+            Self.sanitizeOpenAIHistoryForPromptToolEmulation(&openAIMessages)
+            let mergedEmulated = deferredEmulatedSnapshot + input.toolFeedback
+            if !mergedEmulated.isEmpty {
+                let fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(mergedEmulated)
                 let combinedPrompt = [fbText, input.userPrompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
                 effectiveInput = ConversationStepInput(
                     userPrompt: combinedPrompt,
@@ -235,6 +270,7 @@ public actor VisionTurnClient {
                     attachments: input.attachments
                 )
             }
+            pendingEmulatedToolResults.removeAll()
         } else {
             for fb in input.toolFeedback {
                 openAIMessages.append([
@@ -258,8 +294,11 @@ public actor VisionTurnClient {
         // Guaranteed rollback on ANY error or cancellation (initial request, 429 sleep, retry, fallback, or JSON parse).
         var committed = false
         defer {
-            if !committed && openAIMessages.count > postTrimRollback {
-                openAIMessages.removeSubrange(postTrimRollback..<openAIMessages.count)
+            if !committed {
+                if openAIMessages.count > postTrimRollback {
+                    openAIMessages.removeSubrange(postTrimRollback..<openAIMessages.count)
+                }
+                pendingEmulatedToolResults = deferredEmulatedSnapshot
             }
         }
 
@@ -312,6 +351,7 @@ public actor VisionTurnClient {
             let emulatedSys = effectiveSystemPrompt + "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
             var emulatedMessages = openAIMessages
             emulatedMessages[0] = ["role": "system", "content": emulatedSys]
+            Self.sanitizeOpenAIHistoryForPromptToolEmulation(&emulatedMessages)
             let noToolsRequest = try Self.buildOpenAIChatRequest(
                 profile: profile,
                 apiKey: apiKey,
@@ -323,7 +363,7 @@ public actor VisionTurnClient {
             let (retryData, retryResponse) = try await session.data(for: noToolsRequest)
             if let retryHTTP = retryResponse as? HTTPURLResponse, (200...299).contains(retryHTTP.statusCode) {
                 usesPromptToolEmulation = true
-                openAIMessages[0] = ["role": "system", "content": emulatedSys]
+                openAIMessages = emulatedMessages
                 data = retryData
                 http = retryHTTP
             }

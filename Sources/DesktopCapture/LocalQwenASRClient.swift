@@ -408,16 +408,26 @@ public actor LocalQwenASRClient {
 }
 
 /// Language-aware local spoken reply engine using macOS `AVSpeechSynthesizer` with instant barge-in
-/// interrupt and speaking-state notifications for simulated full-duplex voice mode.
+/// interrupt and explicit utterance-identity tracking for race-free simulated full-duplex voice mode.
 @MainActor
 public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
+    private var activeUtteranceIDs: Set<ObjectIdentifier> = []
     public private(set) var isSpeaking: Bool = false
     public var onSpeakingStateChanged: ((Bool) -> Void)?
 
     public override init() {
         super.init()
         synthesizer.delegate = self
+    }
+
+    /// Pure utterance-ID tracker helper (testable without invoking system audio playback).
+    nonisolated public static func applyUtteranceCompletion(
+        completedID: ObjectIdentifier,
+        activeIDs: inout Set<ObjectIdentifier>
+    ) -> Bool {
+        activeIDs.remove(completedID)
+        return !activeIDs.isEmpty
     }
 
     /// Detects the primary script of `text` so Chinese/Japanese/Korean replies are spoken by a
@@ -471,6 +481,7 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         guard !trimmed.isEmpty else { return }
         stop()
         let utterance = makeUtterance(for: trimmed)
+        activeUtteranceIDs.insert(ObjectIdentifier(utterance))
         setSpeakingState(true)
         synthesizer.speak(utterance)
     }
@@ -480,11 +491,13 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
         let utterance = makeUtterance(for: trimmed)
+        activeUtteranceIDs.insert(ObjectIdentifier(utterance))
         setSpeakingState(true)
         synthesizer.speak(utterance)
     }
 
     public func stop() {
+        activeUtteranceIDs.removeAll()
         if synthesizer.isSpeaking || isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
             setSpeakingState(false)
@@ -514,26 +527,28 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let uid = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.setSpeakingState(true)
+            guard let self, self.activeUtteranceIDs.contains(uid) else { return }
+            self.setSpeakingState(true)
         }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let uid = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.synthesizer.isSpeaking {
-                self.setSpeakingState(false)
-            }
+            let stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            self.setSpeakingState(stillActive)
         }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let uid = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if !self.synthesizer.isSpeaking {
-                self.setSpeakingState(false)
-            }
+            let stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            self.setSpeakingState(stillActive)
         }
     }
 }

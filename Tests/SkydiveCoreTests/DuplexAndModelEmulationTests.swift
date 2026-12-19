@@ -235,4 +235,49 @@ final class DuplexAndModelEmulationTests: XCTestCase {
         // REA symbolic hotkey parity
         XCTAssertEqual(SymbolicHotKey.toggleVoiceOver.rawValue, "toggle_voice_over")
     }
+
+    func testPromptToolEmulationSanitizesPriorToolMessagesAndUtteranceIDTrackingPreventsStaleCancel() async throws {
+        // 1. Historical `role: "tool"` & `tool_calls` are rewritten cleanly when prompt-tool emulation activates
+        var msgs: [[String: Any]] = [
+            ["role": "system", "content": "sys"],
+            ["role": "user", "content": "hi"],
+            [
+                "role": "assistant",
+                "content": NSNull(),
+                "tool_calls": [["id": "c1", "type": "function", "function": ["name": "focus_app", "arguments": "{}"]]]
+            ],
+            ["role": "tool", "tool_call_id": "c1", "content": "OK: focused"]
+        ]
+        VisionTurnClient.sanitizeOpenAIHistoryForPromptToolEmulation(&msgs)
+        XCTAssertFalse(msgs.contains(where: { ($0["role"] as? String) == "tool" }))
+        XCTAssertNil(msgs[2]["tool_calls"])
+        XCTAssertEqual((msgs[3]["role"] as? String), "user")
+        XCTAssertTrue(((msgs[3]["content"] as? String) ?? "").contains("OK: focused"))
+
+        // 2. LocalVoiceSpeaker utterance-ID tracker: stale didCancel from utterance A must NOT clear active utterance B
+        let uA = AVSpeechUtterance(string: "Old")
+        let uB = AVSpeechUtterance(string: "New")
+        var active: Set<ObjectIdentifier> = [ObjectIdentifier(uB)]
+        let stillSpeakingAfterStaleCancel = LocalVoiceSpeaker.applyUtteranceCompletion(
+            completedID: ObjectIdentifier(uA),
+            activeIDs: &active
+        )
+        XCTAssertTrue(stillSpeakingAfterStaleCancel, "Stale didCancel for old utterance must not drop isSpeaking while new utterance is active")
+        let stillSpeakingAfterNewFinish = LocalVoiceSpeaker.applyUtteranceCompletion(
+            completedID: ObjectIdentifier(uB),
+            activeIDs: &active
+        )
+        XCTAssertFalse(stillSpeakingAfterNewFinish)
+
+        // 3. Tight coordinate heuristic: a 1px-radius drawing with pixel coordinates is NOT scaled
+        let smallPixelCircle = DesktopAction.draw(DesktopDrawing(
+            kind: .circle,
+            points: [CGPoint(x: 1, y: 1)],
+            radius: 1.0
+        ))
+        XCTAssertEqual(
+            ModelCapabilityEmulator.adaptNormalizedCoordinates(action: smallPixelCircle, pictureSize: CGSize(width: 1280, height: 720)),
+            smallPixelCircle
+        )
+    }
 }
