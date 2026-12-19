@@ -632,6 +632,7 @@ private struct ProvidersSettingsTab: View {
                         }
                     }
                     .onChange(of: session.preferences.selectedProfileID) { _, _ in
+                        session.log.resetConnectionHealth()
                         loadKey()
                     }
 

@@ -194,6 +194,34 @@ public actor VisionTurnClient {
             }
         }
 
+        // OpenRouter :free-only automatic failover when an upstream free provider returns 429/502/503/404.
+        // Strictly restricted to `:free` vision candidates so paid models are NEVER invoked unexpectedly.
+        if !(200...299).contains(http.statusCode),
+           [404, 429, 502, 503].contains(http.statusCode) {
+            let freeCandidates = Self.openRouterFreeVisionFallbacks(
+                baseURL: profile.baseURL,
+                attemptedModel: activeModel
+            )
+            for candidate in freeCandidates.prefix(2) {
+                let candidateReq = try Self.buildOpenAIChatRequest(
+                    profile: profile,
+                    apiKey: apiKey,
+                    messages: openAIMessages,
+                    modelOverride: candidate
+                )
+                let (candData, candResp) = try await session.data(for: candidateReq)
+                if let candHTTP = candResp as? HTTPURLResponse {
+                    data = candData
+                    http = candHTTP
+                    activeModel = candidate
+                    if (200...299).contains(candHTTP.statusCode) {
+                        resolvedOpenAIModel = candidate
+                        break
+                    }
+                }
+            }
+        }
+
         if !(200...299).contains(http.statusCode),
            let fallbackModel = Self.localVisionFallbackModel(
                statusCode: http.statusCode,
@@ -244,6 +272,24 @@ public actor VisionTurnClient {
             return baseURL.contains("127.0.0.1") || baseURL.contains("localhost")
         }
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local")
+    }
+
+    /// Strict `:free`-only multimodal vision fallback chain for OpenRouter when an upstream
+    /// free provider is transiently rate-limited (`429`) or unavailable (`502`/`503`).
+    /// Never returns a paid model.
+    public static let openRouterFreeVisionPool: [String] = [
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "openrouter/free"
+    ]
+
+    public static func openRouterFreeVisionFallbacks(baseURL: String, attemptedModel: String) -> [String] {
+        guard baseURL.lowercased().contains("openrouter.ai") else { return [] }
+        let trimmed = attemptedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix(":free") || trimmed == "openrouter/free" else { return [] }
+        return openRouterFreeVisionPool.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
     }
 
     /// Fallback handler when a local loopback OpenAI-compatible gateway returns a model

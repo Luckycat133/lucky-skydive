@@ -923,8 +923,8 @@ public final class DesktopSession {
                     loggedModelFallback = true
                     log.append(
                         channel: .system,
-                        title: "Vision fallback: \(profile.model) → \(turn.effectiveModel)",
-                        detail: "Local gateway reported vision capability unavailable for \(profile.model); switched to \(turn.effectiveModel)."
+                        title: "Model fallback: \(profile.model) → \(turn.effectiveModel)",
+                        detail: "Primary model \(profile.model) was unavailable; switched automatically to \(turn.effectiveModel)."
                     )
                 }
 

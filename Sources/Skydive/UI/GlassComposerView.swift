@@ -609,7 +609,15 @@ struct GlassComposerView: View {
                         ? profile.name
                         : "\(profile.name) (\(profile.model))"
                     Button {
-                        session.preferences.selectedProfileID = profile.id
+                        if session.preferences.selectedProfileID != profile.id {
+                            session.preferences.selectedProfileID = profile.id
+                            session.log.resetConnectionHealth()
+                            if session.runState == .error {
+                                session.runState = .idle
+                                session.statusHeadline = "Ready"
+                                session.noticeMessage = nil
+                            }
+                        }
                         Task { await session.preferences.refreshModelsForActiveProfile() }
                     } label: {
                         if profile.id == active.id {
@@ -626,7 +634,15 @@ struct GlassComposerView: View {
             Section("Model (\(active.name))") {
                 ForEach(models) { item in
                     Button {
-                        session.preferences.applyDiscoveredModel(item, toProfileID: active.id)
+                        if item.id != active.model {
+                            session.preferences.applyDiscoveredModel(item, toProfileID: active.id)
+                            session.log.resetConnectionHealth()
+                            if session.runState == .error {
+                                session.runState = .idle
+                                session.statusHeadline = "Ready"
+                                session.noticeMessage = nil
+                            }
+                        }
                     } label: {
                         if item.id == active.model {
                             Label(item.displayName, systemImage: "checkmark")
@@ -1417,7 +1433,8 @@ struct AssistantReplyPlatter: View {
                 .font(.system(size: 13))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-                .lineLimit(8)
+                .lineLimit(5)
+                .truncationMode(.tail)
             Spacer(minLength: 4)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")

@@ -316,6 +316,14 @@ public final class WebSocketLogModel {
         publishConnectionState()
     }
 
+    /// Resets connection-health metrics when switching providers/models so stale errors
+    /// or latency samples from a previous provider never linger on the new one.
+    public func resetConnectionHealth() {
+        pendingTurnStartedAt = nil
+        connectionDetector.reset()
+        publishConnectionState()
+    }
+
     public func clear() {
         entries.removeAll()
         contextTurns.removeAll()

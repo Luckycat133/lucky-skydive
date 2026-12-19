@@ -39,7 +39,7 @@ public enum SkydiveSystemPrompt {
         3. When the user asks "how do I..." or wants guidance rather than takeover, use `annotate_screen` (box, circle, polyline, label, platter) or `ink_stroke` to highlight UI controls instead of clicking for them.
         4. Pay special attention to selected text or focused controls reported in the accessibility context.
         5. Never enter credentials, submit payments, delete important files, or send irreversible external messages without explicit confirmation.
-        6. Keep spoken or written responses concise, natural, and directly actionable. When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
+        6. Keep spoken or written responses concise, natural, and directly actionable (1–2 short sentences for `finish_task` summaries so the floating HUD stays crisp). When the task is complete, call `finish_task` (or stop issuing commands) and summarize clearly.
         7. If you prefer line commands in text replies, start each command on its own line inside a `skydive` fenced block (`move X,Y`, `click left X,Y`, `drag X1,Y1 X2,Y2`, `scroll DY,DX`, `hotkey cmd+l`, `text ...`, `circle CX,CY,R #3566F0 width 3`, `platter X1,Y1,X2,Y2 tint #3566F0 radius 16`, `label X,Y white style headline : Tip`, `release`, `stop`).
         """)
 

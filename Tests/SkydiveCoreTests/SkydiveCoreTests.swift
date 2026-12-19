@@ -3382,6 +3382,23 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         let msg429 = VisionTurnClient.extractProviderErrorMessage(from: openRouter429, statusCode: 429, model: "google/gemma-4-31b-it:free")
         XCTAssertTrue(msg429.contains("Google AI Studio"))
         XCTAssertTrue(msg429.contains("temporarily rate-limited upstream"))
+
+        // 6. OpenRouter :free failover ONLY returns :free vision candidates and NEVER fires for paid models
+        let freeFallbacks = VisionTurnClient.openRouterFreeVisionFallbacks(
+            baseURL: "https://openrouter.ai/api/v1",
+            attemptedModel: "nvidia/nemotron-3.5-super-vl:free"
+        )
+        XCTAssertFalse(freeFallbacks.isEmpty)
+        XCTAssertFalse(freeFallbacks.contains("nvidia/nemotron-3.5-super-vl:free"))
+        XCTAssertTrue(freeFallbacks.allSatisfy { $0.hasSuffix(":free") || $0 == "openrouter/free" })
+        XCTAssertTrue(VisionTurnClient.openRouterFreeVisionFallbacks(
+            baseURL: "https://openrouter.ai/api/v1",
+            attemptedModel: "openai/gpt-4o"
+        ).isEmpty)
+        XCTAssertTrue(VisionTurnClient.openRouterFreeVisionFallbacks(
+            baseURL: "https://api.openai.com/v1",
+            attemptedModel: "nvidia/nemotron-3.5-super-vl:free"
+        ).isEmpty)
     }
 }
 
