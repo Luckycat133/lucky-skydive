@@ -65,6 +65,12 @@ struct GlassComposerView: View {
             if session.isMicrophoneMuted { return "Muted" }
             return session.isLocalVoiceMode ? "Listening · Qwen ASR" : "Listening"
         }
+        // When idle with an AssistantReplyPlatter already showing the full summary
+        // below, keep the Blossom pill compact ("Done") rather than duplicating a
+        // truncated 80-char sentence inside the tiny status pill.
+        if session.runState == .idle && !session.lastAssistantReply.isEmpty {
+            return "Done"
+        }
         return session.statusHeadline
     }
 
@@ -309,7 +315,7 @@ struct GlassComposerView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: 280)
                     .titleShimmer(active: isWorkingOnTask && !session.isTranscribingLocalVoice)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -700,6 +706,7 @@ private struct FloatingTaskTitlePill: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 7.5)
             .frame(maxWidth: 320)
+            .clipShape(Capsule())
             .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
             .shadow(color: Color.black.opacity(0.16), radius: 12, y: 5)
     }

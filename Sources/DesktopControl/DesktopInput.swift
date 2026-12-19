@@ -255,12 +255,12 @@ public final class DesktopInput: @unchecked Sendable {
 
     // MARK: - Coordinate Mapping & Guard Rails
 
-    private func desktopPoint(from picturePoint: CGPoint) -> CGPoint {
+    public func desktopPoint(from picturePoint: CGPoint) -> CGPoint {
         lock.lock()
         let bounds = displayBounds
         let pic = pictureSize
-        let keepBelowMenu = settings.keepMouseBelowMenuBar
-        let avoidDock = settings.avoidDock
+        let keepBelowMenu = _settings.keepMouseBelowMenuBar
+        let avoidDock = _settings.avoidDock
         lock.unlock()
 
         let nx = pic.width > 0 ? (picturePoint.x / pic.width) : 0.5

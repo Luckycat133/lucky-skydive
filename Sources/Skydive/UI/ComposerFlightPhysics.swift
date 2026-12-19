@@ -777,12 +777,19 @@ public final class GlassDockTileController {
         let flight: DockFlightState
     }
 
+    private struct PulseCacheKey: Hashable {
+        let state: State
+        let flight: DockFlightState
+        let bucket: Int
+    }
+
     public private(set) var state: State?
     public private(set) var flightState: DockFlightState = .seated
 
     private weak var session: DesktopSession?
     private let originalIcon: NSImage?
     private var staticCache: [CacheKey: NSImage] = [:]
+    private var pulseCache: [PulseCacheKey: NSImage] = [:]
     private var pulseTimer: Timer?
     private var pulseStart: CFTimeInterval = 0
     private let observedApp = NSRunningApplication.current
@@ -790,6 +797,7 @@ public final class GlassDockTileController {
 
     nonisolated public static let iconSide: CGFloat = 512
     private static let pulsePeriod: Double = 1.5
+    private static let pulseBucketCount = 12
     /// Canonical 6-petal cloud Blossom count matching `welcome_2.png`.
     public static let petalCount = SixPetalBlossomArtwork.petalCount
 
@@ -932,7 +940,17 @@ public final class GlassDockTileController {
         }
         let elapsed = CACurrentMediaTime() - pulseStart
         let phase = CGFloat(elapsed.truncatingRemainder(dividingBy: Self.pulsePeriod) / Self.pulsePeriod)
-        NSApp.applicationIconImage = Self.renderIcon(state: currentState, flightState: flightState, pulse: phase)
+        let bucket = Int((phase * CGFloat(Self.pulseBucketCount)).rounded(.down)) % Self.pulseBucketCount
+        let key = PulseCacheKey(state: currentState, flight: flightState, bucket: bucket)
+        let image: NSImage
+        if let cached = pulseCache[key] {
+            image = cached
+        } else {
+            let quantizedPhase = CGFloat(bucket) / CGFloat(Self.pulseBucketCount)
+            image = Self.renderIcon(state: currentState, flightState: flightState, pulse: quantizedPhase)
+            pulseCache[key] = image
+        }
+        NSApp.applicationIconImage = image
     }
 
     // MARK: Artwork

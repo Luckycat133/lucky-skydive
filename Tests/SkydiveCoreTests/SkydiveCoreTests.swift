@@ -3152,6 +3152,25 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         XCTAssertEqual(openAIProfile.effectiveReasoningEffort, .extraHigh)
         XCTAssertEqual(VisionTurnClient.reasoningEffortPayload(for: openAIProfile)["reasoning_effort"] as? String, "xhigh")
     }
+
+    func testDesktopInputDesktopPointDoesNotDeadlockAndAppliesGuardRails() {
+        let settings = DesktopInputSettings(keepMouseBelowMenuBar: true, avoidDock: true)
+        let input = DesktopInput(
+            settings: settings,
+            displayBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            pictureSize: CGSize(width: 1280, height: 720)
+        )
+        // Regression guard for NSLock self-deadlock when reading settings inside `desktopPoint(from:)`
+        let center = input.desktopPoint(from: CGPoint(x: 640, y: 360))
+        XCTAssertEqual(center.x, 960, accuracy: 0.5)
+        XCTAssertEqual(center.y, 540, accuracy: 0.5)
+
+        let topClamped = input.desktopPoint(from: CGPoint(x: 100, y: 0))
+        XCTAssertEqual(topClamped.y, 26, accuracy: 0.5)
+
+        let bottomClamped = input.desktopPoint(from: CGPoint(x: 100, y: 720))
+        XCTAssertEqual(bottomClamped.y, 1070, accuracy: 0.5)
+    }
 }
 
 

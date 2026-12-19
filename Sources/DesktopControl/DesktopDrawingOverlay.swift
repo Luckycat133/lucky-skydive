@@ -350,10 +350,15 @@ private final class DrawingCanvasView: NSView {
         var smoothed: Bool
     }
 
+    private struct PlatterEntry {
+        let container: NSView
+        let label: NSTextField
+    }
+
     private var drawings: [DesktopDrawing] = []
     private var inkStrokes: [AnimatedInkEntry] = []
     private var inkClipboard: [AnimatedInkEntry] = []
-    private var platterViews: [String: NSView] = [:]
+    private var platterViews: [String: PlatterEntry] = [:]
     private var animationTimer: Timer?
 
     override var isFlipped: Bool { true }
@@ -384,7 +389,7 @@ private final class DrawingCanvasView: NSView {
     func removeItem(id: String) {
         drawings.removeAll { $0.id == id }
         inkStrokes.removeAll { $0.id == id }
-        platterViews[id]?.removeFromSuperview()
+        platterViews[id]?.container.removeFromSuperview()
         platterViews.removeValue(forKey: id)
         needsDisplay = true
     }
@@ -515,8 +520,8 @@ private final class DrawingCanvasView: NSView {
         stopAnimations()
         drawings.removeAll()
         inkStrokes.removeAll()
-        for view in platterViews.values {
-            view.removeFromSuperview()
+        for entry in platterViews.values {
+            entry.container.removeFromSuperview()
         }
         platterViews.removeAll()
         needsDisplay = true
@@ -552,6 +557,8 @@ private final class DrawingCanvasView: NSView {
             let fontSize = CGFloat(drawing.fontSize ?? Double(style.fontSize))
             let sz = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)])
             return CGRect(x: origin.x, y: origin.y, width: sz.width + 28, height: sz.height + 14)
+        case .platter:
+            return platterRect(for: drawing)
         default:
             return Self.boundingRect(of: mapped, padding: 6)
         }
@@ -615,60 +622,116 @@ private final class DrawingCanvasView: NSView {
         return CGPoint(x: pt.x * sx, y: pt.y * sy)
     }
 
-    private func rebuildPlatters() {
-        let activePlatterIDs = Set(drawings.filter { $0.kind == .platter }.map(\.id))
-        for (id, view) in platterViews where !activePlatterIDs.contains(id) {
-            view.removeFromSuperview()
-            platterViews.removeValue(forKey: id)
-        }
+    private func platterFont(for drawing: DesktopDrawing) -> NSFont {
+        let style = drawing.textStyle ?? .body
+        let defaultSize: Double = drawing.textStyle == nil ? 13.5 : Double(style.fontSize)
+        let fontSize = CGFloat(drawing.fontSize ?? defaultSize)
+        let weight: NSFont.Weight = drawing.emphasized ? .semibold : (drawing.textStyle == nil ? .medium : style.fontWeight)
+        return NSFont.systemFont(ofSize: fontSize, weight: weight)
+    }
 
-        for drawing in drawings where drawing.kind == .platter && drawing.points.count >= 2 {
-            let p1 = mapPoint(drawing.points[0], pictureSize: drawing.pictureSize)
+    private func platterRect(for drawing: DesktopDrawing) -> CGRect? {
+        guard let first = drawing.points.first else { return nil }
+        let p1 = mapPoint(first, pictureSize: drawing.pictureSize)
+        if drawing.points.count >= 2 {
             let p2 = mapPoint(drawing.points[1], pictureSize: drawing.pictureSize)
-            let rect = CGRect(
+            return CGRect(
                 x: min(p1.x, p2.x),
                 y: min(p1.y, p2.y),
                 width: max(24, abs(p2.x - p1.x)),
                 height: max(24, abs(p2.y - p1.y))
             )
+        }
+        // Single-point platter: auto-size around the anchor point to fit its text cleanly.
+        let text = drawing.text ?? ""
+        let font = platterFont(for: drawing)
+        let maxTextWidth: CGFloat = 320
+        let measured = (text as NSString).boundingRect(
+            with: CGSize(width: maxTextWidth, height: 400),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        let width = max(140, min(maxTextWidth + 32, ceil(measured.width) + 34))
+        let height = max(46, ceil(measured.height) + 26)
+        return CGRect(x: p1.x, y: p1.y, width: width, height: height)
+    }
+
+    private func rebuildPlatters() {
+        let activePlatterIDs = Set(drawings.filter { $0.kind == .platter }.map(\.id))
+        for (id, entry) in platterViews where !activePlatterIDs.contains(id) {
+            entry.container.removeFromSuperview()
+            platterViews.removeValue(forKey: id)
+        }
+
+        for drawing in drawings where drawing.kind == .platter {
+            guard let rect = platterRect(for: drawing) else { continue }
             let radius = CGFloat(drawing.radius ?? 20)
             let tint = SkydiveColorParser.parse(
                 drawing.fillColor ?? drawing.color,
                 fallback: NSColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.22)
             )
+            let font = platterFont(for: drawing)
 
-            let glassView: NSView
+            let entry: PlatterEntry
             if let existing = platterViews[drawing.id] {
-                glassView = existing
+                entry = existing
             } else {
-                glassView = makeNativePlatterView(frame: rect, cornerRadius: radius, tint: tint)
-                glassView.alphaValue = 0
-                addSubview(glassView)
-                platterViews[drawing.id] = glassView
+                entry = makeNativePlatterEntry(frame: rect, cornerRadius: radius, tint: tint)
+                entry.container.alphaValue = 0
+                addSubview(entry.container)
+                platterViews[drawing.id] = entry
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.24
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    glassView.animator().alphaValue = 1
+                    entry.container.animator().alphaValue = 1
                 }
             }
-            glassView.frame = rect
-            if #available(macOS 26.0, *), let nativeGlass = glassView as? NSGlassEffectView {
+            entry.container.frame = rect
+            entry.label.stringValue = drawing.text ?? ""
+            entry.label.font = font
+            entry.label.textColor = NSColor.labelColor
+            entry.label.isHidden = (drawing.text ?? "").isEmpty
+
+            if #available(macOS 26.0, *), let nativeGlass = entry.container as? NSGlassEffectView {
                 nativeGlass.cornerRadius = radius
                 nativeGlass.tintColor = tint.withAlphaComponent(0.20)
             } else {
-                glassView.layer?.cornerRadius = radius
-                glassView.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
-                glassView.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
+                entry.container.layer?.cornerRadius = radius
+                entry.container.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
+                entry.container.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
             }
         }
     }
 
-    private func makeNativePlatterView(frame: CGRect, cornerRadius: CGFloat, tint: NSColor) -> NSView {
+    private func makeNativePlatterEntry(frame: CGRect, cornerRadius: CGFloat, tint: NSColor) -> PlatterEntry {
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.isEditable = false
+        label.isSelectable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.textColor = NSColor.labelColor
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
             glass.cornerRadius = cornerRadius
             glass.tintColor = tint.withAlphaComponent(0.20)
-            return glass
+            // Host text inside `contentView` so macOS 26 Liquid Glass renders glyphs
+            // razor-sharp above the refractive surface instead of frosting them behind it.
+            let contentHost = NSView(frame: CGRect(origin: .zero, size: frame.size))
+            contentHost.autoresizingMask = [.width, .height]
+            contentHost.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 16),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: contentHost.trailingAnchor, constant: -16),
+                label.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
+                label.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
+            ])
+            glass.contentView = contentHost
+            return PlatterEntry(container: glass, label: label)
         } else {
             let effect = NSVisualEffectView(frame: frame)
             effect.material = .hudWindow
@@ -679,7 +742,14 @@ private final class DrawingCanvasView: NSView {
             effect.layer?.masksToBounds = true
             effect.layer?.borderWidth = 1.0
             effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.30).cgColor
-            return effect
+            effect.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -16),
+                label.topAnchor.constraint(equalTo: effect.topAnchor, constant: 12),
+                label.bottomAnchor.constraint(lessThanOrEqualTo: effect.bottomAnchor, constant: -12),
+            ])
+            return PlatterEntry(container: effect, label: label)
         }
     }
 
@@ -815,14 +885,10 @@ private final class DrawingCanvasView: NSView {
             attrStr.draw(at: CGPoint(x: pillRect.minX + padding.width, y: pillRect.minY + padding.height))
 
         case .platter:
-            if let text = drawing.text, !text.isEmpty, drawing.points.count >= 2 {
-                let p1 = mapPoint(drawing.points[0], pictureSize: drawing.pictureSize)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 13.5, weight: .medium),
-                    .foregroundColor: NSColor.labelColor
-                ]
-                NSAttributedString(string: text, attributes: attrs).draw(at: CGPoint(x: p1.x + 16, y: p1.y + 14))
-            }
+            // Platter glass and foreground text are rendered natively inside
+            // `rebuildPlatters()` (`NSGlassEffectView.contentView`) so the text
+            // never gets frosted behind the refractive glass layer.
+            break
         }
     }
 
