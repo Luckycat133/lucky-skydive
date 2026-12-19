@@ -16,5 +16,5 @@
 ## 约定
 
 - `Package.swift` 使用 Swift 5 语言模式搭配 Swift 6 工具链，目标平台 macOS 15+。
-- 所有敏感凭据默认通过 macOS Keychain 读写，绝不硬编码私有端点或个人密钥。
+- 所有敏感凭据默认通过 `0600` 权限的 `~/Library/Application Support/Skydive/credentials.json` 与环境变量回退读写，绝不硬编码私有端点或个人密钥。
 - 构建与打包脚本见 `scripts/bundle_app.sh`。

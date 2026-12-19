@@ -1817,10 +1817,10 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
         XCTAssertEqual(noVerdict.riskCategory, "parse_fallback")
 
         // 6. Loopback URLRequest omits empty/whitespace Authorization header
-        let localCfg = GuardianModelConfig(baseURL: "http://127.0.0.1:18090/v1", model: "gemini-4-auto")
+        let localCfg = GuardianModelConfig(baseURL: "http://127.0.0.1:8080/v1", model: "gemini-4-auto")
         let reqNoKey = try XCTUnwrap(GuardianDecisionClient.buildURLRequest(config: localCfg, apiKey: "   ", httpBody: Data("{}".utf8)))
         XCTAssertNil(reqNoKey.value(forHTTPHeaderField: "Authorization"))
-        XCTAssertEqual(reqNoKey.url?.absoluteString, "http://127.0.0.1:18090/v1/chat/completions")
+        XCTAssertEqual(reqNoKey.url?.absoluteString, "http://127.0.0.1:8080/v1/chat/completions")
 
         let reqWithKey = try XCTUnwrap(GuardianDecisionClient.buildURLRequest(config: localCfg, apiKey: "tok_123", httpBody: Data("{}".utf8)))
         XCTAssertEqual(reqWithKey.value(forHTTPHeaderField: "Authorization"), "Bearer tok_123")
@@ -1829,7 +1829,7 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
     func testVisionTurnClientParsingAndLocalGatewayFallback() throws {
         let viewport = CGSize(width: 1440, height: 900)
 
-        // 1. OpenAI tool_calls with stringified arguments + content: null (exact 127.0.0.1:18090 shape)
+        // 1. OpenAI tool_calls with stringified arguments + content: null (standard loopback gateway shape)
         let openAIPayload = #"""
         {
           "id": "chatcmpl-test",
@@ -1940,7 +1940,7 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
             VisionTurnClient.localVisionFallbackModel(
                 statusCode: 502,
                 responseBody: err502,
-                baseURL: "http://127.0.0.1:18090/v1",
+                baseURL: "http://127.0.0.1:8080/v1",
                 attemptedModel: "gemini-4-hydrogen"
             ),
             "gemini-4-auto"
@@ -1957,7 +1957,7 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
             VisionTurnClient.localVisionFallbackModel(
                 statusCode: 502,
                 responseBody: err502,
-                baseURL: "http://127.0.0.1:18090/v1",
+                baseURL: "http://127.0.0.1:8080/v1",
                 attemptedModel: "gemini-4-auto"
             )
         )
@@ -2162,14 +2162,14 @@ final class SkydiveWorker4CTests: XCTestCase {
     }
 
     func testVisionTurnClientOpenAIReasoningEffortAndAnthropicThinkingPayloads() throws {
-        // 1. OpenAI-compatible reasoning models (including local 18090 & OpenRouter slugs) receive clamped reasoning_effort
+        // 1. OpenAI-compatible reasoning models (including local gateway & OpenRouter slugs) receive clamped reasoning_effort
         let reasoningModels: [(model: String, baseURL: String, expectedEffort: String)] = [
             ("o1", "https://api.openai.com/v1", "xhigh"),
             ("o3-mini", "https://api.openai.com/v1", "xhigh"),
             ("o4-mini", "https://api.openai.com/v1", "xhigh"),
             ("gpt-5", "https://api.openai.com/v1", "xhigh"),
-            ("gemini-4-helium", "http://127.0.0.1:18090/v1", "high"),
-            ("gemini-4-auto", "http://127.0.0.1:18090/v1", "low"),
+            ("gemini-4-helium", "http://127.0.0.1:8080/v1", "high"),
+            ("gemini-4-auto", "http://127.0.0.1:8080/v1", "low"),
             ("deepseek-reasoner", "https://api.deepseek.com/v1", "xhigh"),
             ("deepseek-r1", "https://openrouter.ai/api/v1", "xhigh"),
             ("deepseek/deepseek-r1", "https://openrouter.ai/api/v1", "xhigh"),
@@ -2215,7 +2215,7 @@ final class SkydiveWorker4CTests: XCTestCase {
         let instantHeliumProfile = EngineProfile(
             name: "Instant Helium",
             provider: .openAICompatible,
-            baseURL: "http://127.0.0.1:18090/v1",
+            baseURL: "http://127.0.0.1:8080/v1",
             model: "gemini-4-helium",
             reasoningEffort: .none
         )
@@ -2977,7 +2977,7 @@ final class SkydiveSwarmVerificationTests: XCTestCase {
 /// Coverage for `crouter`-aligned Model Catalog Discovery, `gemini-4-helium` defaults,
 /// wire-exact `ReasoningEffort` mapping, and per-model effort clamping.
 final class ModelCatalogAndEffortTests: XCTestCase {
-    func testModelCatalogClientParsesLive18090PayloadAndFiltersNonChatModels() throws {
+    func testModelCatalogClientParsesLocalGatewayPayloadAndFiltersNonChatModels() throws {
         let payload = #"""
         {
           "object": "list",
@@ -3041,8 +3041,8 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         let neon = try XCTUnwrap(models.first(where: { $0.id == "gemini-4-neon" }))
         XCTAssertEqual(neon.effortLevels, [.low, .medium, .high])
 
-        let req = try ModelCatalogClient.buildModelsRequest(baseURL: "http://127.0.0.1:18090/v1/", apiKey: "  ")
-        XCTAssertEqual(req.url?.absoluteString, "http://127.0.0.1:18090/v1/models")
+        let req = try ModelCatalogClient.buildModelsRequest(baseURL: "http://127.0.0.1:8080/v1/", apiKey: "  ")
+        XCTAssertEqual(req.url?.absoluteString, "http://127.0.0.1:8080/v1/models")
         XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"))
 
         let authedReq = try ModelCatalogClient.buildModelsRequest(baseURL: "https://openrouter.ai/api/v1", apiKey: "sk-or-test")
@@ -3051,7 +3051,7 @@ final class ModelCatalogAndEffortTests: XCTestCase {
     }
 
     func testModelCatalogClientParsesCrouterTieredSuffixesAndThinkingLevels() throws {
-        // 1. Bare family + tiered suffix variants (18080/crouter style)
+        // 1. Bare family + tiered suffix variants (OpenAI-compatible router style)
         let bareAndTiered = #"""
         {
           "models": [
@@ -3136,14 +3136,14 @@ final class ModelCatalogAndEffortTests: XCTestCase {
 
         // Legacy profile JSON without `supportedEffortLevels` decodes seamlessly and infers smart defaults
         let legacyJSON = Data(#"""
-        {"id":"11111111-2222-3333-4444-555555555555","name":"Helium","provider":"openAICompatible","baseURL":"http://127.0.0.1:18090/v1","model":"gemini-4-helium","voiceName":"alloy","reasoningEffort":"pro","customInstructions":"","maxStepsPerTurn":25}
+        {"id":"11111111-2222-3333-4444-555555555555","name":"Helium","provider":"openAICompatible","baseURL":"http://127.0.0.1:8080/v1","model":"gemini-4-helium","voiceName":"alloy","reasoningEffort":"pro","customInstructions":"","maxStepsPerTurn":25}
         """#.replacingOccurrences(of: "openAICompatible", with: "openai_compatible").utf8)
         let decoded = try JSONDecoder().decode(EngineProfile.self, from: legacyJSON)
         XCTAssertNil(decoded.supportedEffortLevels)
         XCTAssertEqual(decoded.availableEffortLevels, [.low, .medium, .high])
         XCTAssertEqual(decoded.effectiveReasoningEffort, .high)
 
-        let autoProfile = EngineProfile(name: "Auto", provider: .openAICompatible, baseURL: "http://127.0.0.1:18090/v1", model: "gemini-4-auto", reasoningEffort: .high)
+        let autoProfile = EngineProfile(name: "Auto", provider: .openAICompatible, baseURL: "http://127.0.0.1:8080/v1", model: "gemini-4-auto", reasoningEffort: .high)
         XCTAssertEqual(autoProfile.availableEffortLevels, [.low])
         XCTAssertEqual(autoProfile.effectiveReasoningEffort, .low)
 
@@ -3251,7 +3251,7 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         ))
 
         // Legacy GuardianModelConfig JSON without `reviewPolicy` decodes cleanly to `.smartRisk`
-        let legacyJSON = Data(#"{"enabled":true,"baseURL":"http://127.0.0.1:18090/v1","model":"gemini-4-auto","timeoutSeconds":20,"inspectVisionFrame":false,"failClosed":true}"#.utf8)
+        let legacyJSON = Data(#"{"enabled":true,"baseURL":"http://127.0.0.1:8080/v1","model":"gemini-4-auto","timeoutSeconds":20,"inspectVisionFrame":false,"failClosed":true}"#.utf8)
         let decoded = try JSONDecoder().decode(GuardianModelConfig.self, from: legacyJSON)
         XCTAssertEqual(decoded.reviewPolicy, .smartRisk)
     }
@@ -3326,11 +3326,11 @@ final class ModelCatalogAndEffortTests: XCTestCase {
         )
         XCTAssertNotNil(VisionTurnClient.anthropicThinkingPayload(for: claude4)["thinking"])
 
-        // 3. Local Splash Qwen-4 (`qwen4-35b-a3b`) supports reasoning effort, `<think>` separation, and `<tool_call>` parsing
+        // 3. Local Qwen-4 (`qwen4-35b-a3b`) supports reasoning effort, `<think>` separation, and `<tool_call>` parsing
         let qwen4 = EngineProfile(
-            name: "Local Splash (Qwen-4 35B)",
+            name: "Local (Qwen-4 35B)",
             provider: .openAICompatible,
-            baseURL: "http://127.0.0.1:7613/v1",
+            baseURL: "http://127.0.0.1:11434/v1",
             model: "qwen4-35b-a3b",
             reasoningEffort: .medium,
             supportedEffortLevels: [.none, .low, .medium, .high]
