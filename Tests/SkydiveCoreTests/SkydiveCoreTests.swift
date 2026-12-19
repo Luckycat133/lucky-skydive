@@ -3121,15 +3121,18 @@ final class ModelCatalogAndEffortTests: XCTestCase {
     }
 
     func testEngineProfileHeliumDefaultAvailableEffortLevelsAndClamping() throws {
-        // Public repo defaults expose clean universal OpenAI / Anthropic / OpenRouter / Local standards
+        // Public repo defaults expose clean crouter-style OpenAI / Anthropic / OpenRouter (:free only) / Local standards
         let defaults = EngineProfile.defaultProfiles()
         let first = try XCTUnwrap(defaults.first)
+        XCTAssertEqual(first.name, "openai/gpt-4o")
         XCTAssertEqual(first.provider, .openAICompatible)
         XCTAssertEqual(first.baseURL, "https://api.openai.com/v1")
         XCTAssertEqual(first.model, "gpt-4o")
         XCTAssertEqual(first.availableEffortLevels, [.none])
         XCTAssertTrue(defaults.contains(where: { $0.provider == .anthropic }))
-        XCTAssertTrue(defaults.contains(where: { $0.model == "anthropic/claude-3.5-sonnet" && $0.baseURL.contains("openrouter.ai") }))
+        let openRouterDefaults = defaults.filter { $0.baseURL.contains("openrouter.ai") }
+        XCTAssertFalse(openRouterDefaults.isEmpty)
+        XCTAssertTrue(openRouterDefaults.allSatisfy { $0.model.hasSuffix(":free") }, "Default OpenRouter presets must be :free models only")
 
         // Legacy profile JSON without `supportedEffortLevels` decodes seamlessly and infers smart defaults
         let legacyJSON = Data(#"""

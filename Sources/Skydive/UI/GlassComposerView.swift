@@ -586,14 +586,17 @@ struct GlassComposerView: View {
 
             Section("Provider Profile") {
                 ForEach(session.preferences.profiles) { profile in
+                    let label = profile.name.hasSuffix(profile.model)
+                        ? profile.name
+                        : "\(profile.name) (\(profile.model))"
                     Button {
                         session.preferences.selectedProfileID = profile.id
                         Task { await session.preferences.refreshModelsForActiveProfile() }
                     } label: {
                         if profile.id == active.id {
-                            Label("\(profile.name) (\(profile.model))", systemImage: "checkmark")
+                            Label(label, systemImage: "checkmark")
                         } else {
-                            Text("\(profile.name) (\(profile.model))")
+                            Text(label)
                         }
                     }
                 }

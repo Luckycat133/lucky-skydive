@@ -121,7 +121,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
     public static func defaultProfiles() -> [EngineProfile] {
         [
             EngineProfile(
-                name: "OpenAI Compatible (GPT-4o)",
+                name: "openai/gpt-4o",
                 provider: .openAICompatible,
                 baseURL: "https://api.openai.com/v1",
                 model: "gpt-4o",
@@ -129,7 +129,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 supportedEffortLevels: [.none]
             ),
             EngineProfile(
-                name: "Anthropic Compatible (Claude Sonnet 4)",
+                name: "anthropic/claude-sonnet-4-20250514",
                 provider: .anthropic,
                 baseURL: "https://api.anthropic.com/v1",
                 model: "claude-sonnet-4-20250514",
@@ -137,34 +137,34 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 supportedEffortLevels: [.none, .low, .medium, .high]
             ),
             EngineProfile(
-                name: "OpenRouter (Claude 3.5 Sonnet)",
+                name: "openrouter/nvidia/nemotron-3.5-super-vl:free",
                 provider: .openAICompatible,
                 baseURL: "https://openrouter.ai/api/v1",
-                model: "anthropic/claude-3.5-sonnet",
-                reasoningEffort: .none,
-                supportedEffortLevels: [.none]
+                model: "nvidia/nemotron-3.5-super-vl:free",
+                reasoningEffort: .none
             ),
             EngineProfile(
-                name: "OpenRouter Free Vision (Nemotron VL)",
+                name: "openrouter/google/gemma-4-31b-it:free",
                 provider: .openAICompatible,
                 baseURL: "https://openrouter.ai/api/v1",
-                model: "nvidia/nemotron-3.5-super-vl:free"
+                model: "google/gemma-4-31b-it:free",
+                reasoningEffort: .none
             ),
             EngineProfile(
-                name: "Local OpenAI-Compatible (Splash / Ollama / LM Studio)",
+                name: "local/qwen2.5vl:7b",
                 provider: .openAICompatible,
                 baseURL: "http://127.0.0.1:11434/v1",
                 model: "qwen2.5vl:7b"
             ),
             EngineProfile(
-                name: "OpenAI Realtime Voice",
+                name: "openai-realtime/gpt-4o-realtime-preview",
                 provider: .openAIRealtime,
                 baseURL: "wss://api.openai.com/v1/realtime",
                 model: "gpt-4o-realtime-preview",
                 voiceName: "verse"
             ),
             EngineProfile(
-                name: "Gemini Live Voice & Vision",
+                name: "gemini-live/gemini-2.0-flash-exp",
                 provider: .geminiLive,
                 baseURL: EngineProviderKind.geminiLive.defaultBaseURL,
                 model: "models/gemini-2.0-flash-exp",
