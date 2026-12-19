@@ -444,7 +444,48 @@ public final class SystemSettingsAccessCoordinator {
     @ObservationIgnored private let transitionController = SystemSettingsAccessoryTransitionController()
     @ObservationIgnored private var workspaceObserver: NSObjectProtocol?
 
+    public static let pendingResumeDefaultsKey = "skydive.pendingPermissionGuideAfterRestart"
+
     public init() {}
+
+    /// Resumes the guided System Settings companion after macOS forces `Quit & Reopen`
+    /// upon granting Screen Recording, seamlessly advancing to the next missing core permission.
+    @discardableResult
+    public func resumeGuideAfterRestartIfNeeded(manager: PermissionManager) -> Bool {
+        guard UserDefaults.standard.bool(forKey: Self.pendingResumeDefaultsKey) else { return false }
+        manager.refresh()
+        if let nextMissing = manager.snapshot.nextMissingCorePermission {
+            manager.openGuidedApproval(for: nextMissing)
+            return true
+        }
+        UserDefaults.standard.removeObject(forKey: Self.pendingResumeDefaultsKey)
+        return false
+    }
+
+    /// Uses Apple's `/usr/bin/tccutil reset` to clear any stale ad-hoc `cdhash` entry for
+    /// Skydive's own bundle ID so the next drag-and-drop writes the persistent certificate requirement.
+    public func resetStaleTCCEntryForCurrentPermission() {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return }
+        let service: String
+        switch guide.permission {
+        case .screenRecording: service = "ScreenCapture"
+        case .accessibility: service = "Accessibility"
+        case .microphone: service = "Microphone"
+        }
+        let targetKind = guide.permission
+        Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", service, bundleID]
+            try? process.run()
+            process.waitUntilExit()
+            await MainActor.run { [weak self] in
+                self?.manager?.refresh()
+                self?.manager?.openSystemSettings(for: targetKind)
+                self?.activateSystemSettings()
+            }
+        }
+    }
 
     public func updateDraggableTileMidY(_ midYFromTop: CGFloat) {
         guard midYFromTop.isFinite, midYFromTop > 20 else { return }
@@ -486,6 +527,7 @@ public final class SystemSettingsAccessCoordinator {
         guide = nextGuide
         isPresentingGuide = true
         manager.activeGuidePermission = kind
+        UserDefaults.standard.set(true, forKey: Self.pendingResumeDefaultsKey)
 
         ensureWindowsCreated()
         suspendBlockingWindows()
@@ -635,6 +677,7 @@ public final class SystemSettingsAccessCoordinator {
         guide.isDraggingApplication = false
         activeTransitionSourceKind = nil
         manager?.activeGuidePermission = nil
+        UserDefaults.standard.removeObject(forKey: Self.pendingResumeDefaultsKey)
 
         if reactivateSkydive {
             NSApplication.shared.activate()

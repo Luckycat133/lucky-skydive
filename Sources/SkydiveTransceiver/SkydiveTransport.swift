@@ -219,9 +219,9 @@ public actor VisionTurnClient {
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasSuffix(".local")
     }
 
-    /// On the local Gemini Web gateway (`127.0.0.1:18090`), `gemini-4-hydrogen` supports text+tools
-    /// but returns HTTP 502 ("The requested model or capability is unavailable.") for `image_url`
-    /// vision turns, whereas `gemini-4-auto` handles multimodal `image_url` + `tools` cleanly.
+    /// On the local Gemini Web gateway (`127.0.0.1:18090`), `gemini-4-helium` supports multimodal
+    /// `image_url` + `tools` natively; this fallback handles any loopback model that returns a
+    /// capability error by retrying with `gemini-4-auto`.
     public static func localVisionFallbackModel(
         statusCode: Int,
         responseBody: Data,
@@ -268,8 +268,17 @@ public actor VisionTurnClient {
         modelOverride: String? = nil
     ) -> [String: Any] {
         let model = modelOverride ?? profile.model
-        guard let effortValue = profile.reasoningEffort.openAIReasoningEffortValue,
-              supportsOpenAIReasoningEffort(model: model, baseURL: profile.baseURL) else {
+        guard supportsOpenAIReasoningEffort(model: model, baseURL: profile.baseURL) else {
+            return [:]
+        }
+        let resolvedEffort: ReasoningEffort
+        if let modelOverride, modelOverride != profile.model {
+            let overrideSupported = EngineProfile.defaultSupportedEffortLevels(for: modelOverride)
+            resolvedEffort = profile.reasoningEffort.clamped(to: overrideSupported)
+        } else {
+            resolvedEffort = profile.effectiveReasoningEffort
+        }
+        guard let effortValue = resolvedEffort.openAIReasoningEffortValue else {
             return [:]
         }
         return ["reasoning_effort": effortValue]
@@ -296,7 +305,7 @@ public actor VisionTurnClient {
         for profile: EngineProfile,
         maxTokens: Int = 1200
     ) -> [String: Any] {
-        anthropicThinkingPayload(for: profile.reasoningEffort, maxTokens: maxTokens)
+        anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
     }
 
     public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -> String {

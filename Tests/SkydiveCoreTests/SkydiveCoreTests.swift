@@ -2141,14 +2141,14 @@ final class SkydiveWorker4CTests: XCTestCase {
         }
         XCTAssertEqual(ReasoningEffort.pro.gaugeProgress, 1.0, accuracy: 1e-9)
 
-        // OpenAI reasoning_effort mapping
+        // OpenAI / crouter reasoning_effort mapping
         XCTAssertNil(ReasoningEffort.none.openAIReasoningEffortValue)
         XCTAssertEqual(ReasoningEffort.low.openAIReasoningEffortValue, "low")
         XCTAssertEqual(ReasoningEffort.medium.openAIReasoningEffortValue, "medium")
         XCTAssertEqual(ReasoningEffort.high.openAIReasoningEffortValue, "high")
-        XCTAssertEqual(ReasoningEffort.extraHigh.openAIReasoningEffortValue, "high")
-        XCTAssertEqual(ReasoningEffort.max.openAIReasoningEffortValue, "high")
-        XCTAssertEqual(ReasoningEffort.pro.openAIReasoningEffortValue, "high")
+        XCTAssertEqual(ReasoningEffort.extraHigh.openAIReasoningEffortValue, "xhigh")
+        XCTAssertEqual(ReasoningEffort.max.openAIReasoningEffortValue, "max")
+        XCTAssertEqual(ReasoningEffort.pro.openAIReasoningEffortValue, "max")
 
         // Anthropic extended thinking budget monotonicity
         XCTAssertNil(ReasoningEffort.none.anthropicThinkingBudgetTokens)
@@ -2162,20 +2162,20 @@ final class SkydiveWorker4CTests: XCTestCase {
     }
 
     func testVisionTurnClientOpenAIReasoningEffortAndAnthropicThinkingPayloads() throws {
-        // 1. OpenAI-compatible reasoning models (including local 18090 & OpenRouter slugs) receive reasoning_effort
-        let reasoningModels: [(model: String, baseURL: String)] = [
-            ("o1", "https://api.openai.com/v1"),
-            ("o3-mini", "https://api.openai.com/v1"),
-            ("o4-mini", "https://api.openai.com/v1"),
-            ("gpt-5", "https://api.openai.com/v1"),
-            ("gemini-4-hydrogen", "http://127.0.0.1:18090/v1"),
-            ("gemini-4-auto", "http://127.0.0.1:18090/v1"),
-            ("deepseek-reasoner", "https://api.deepseek.com/v1"),
-            ("deepseek-r1", "https://openrouter.ai/api/v1"),
-            ("deepseek/deepseek-r1", "https://openrouter.ai/api/v1"),
-            ("qwq-32b", "https://openrouter.ai/api/v1"),
-            ("qwen3-235b-a22b", "https://openrouter.ai/api/v1"),
-            ("anthropic/claude-sonnet-4", "https://openrouter.ai/api/v1")
+        // 1. OpenAI-compatible reasoning models (including local 18090 & OpenRouter slugs) receive clamped reasoning_effort
+        let reasoningModels: [(model: String, baseURL: String, expectedEffort: String)] = [
+            ("o1", "https://api.openai.com/v1", "xhigh"),
+            ("o3-mini", "https://api.openai.com/v1", "xhigh"),
+            ("o4-mini", "https://api.openai.com/v1", "xhigh"),
+            ("gpt-5", "https://api.openai.com/v1", "xhigh"),
+            ("gemini-4-helium", "http://127.0.0.1:18090/v1", "high"),
+            ("gemini-4-auto", "http://127.0.0.1:18090/v1", "low"),
+            ("deepseek-reasoner", "https://api.deepseek.com/v1", "xhigh"),
+            ("deepseek-r1", "https://openrouter.ai/api/v1", "xhigh"),
+            ("deepseek/deepseek-r1", "https://openrouter.ai/api/v1", "xhigh"),
+            ("qwq-32b", "https://openrouter.ai/api/v1", "xhigh"),
+            ("qwen3-235b-a22b", "https://openrouter.ai/api/v1", "xhigh"),
+            ("anthropic/claude-sonnet-4", "https://openrouter.ai/api/v1", "xhigh")
         ]
 
         for entry in reasoningModels {
@@ -2191,7 +2191,7 @@ final class SkydiveWorker4CTests: XCTestCase {
                 reasoningEffort: .extraHigh
             )
             let payload = VisionTurnClient.reasoningEffortPayload(for: profile)
-            XCTAssertEqual(payload["reasoning_effort"] as? String, "high")
+            XCTAssertEqual(payload["reasoning_effort"] as? String, entry.expectedEffort, "model=\(entry.model)")
 
             let req = try VisionTurnClient.buildOpenAIChatRequest(
                 profile: profile,
@@ -2199,18 +2199,27 @@ final class SkydiveWorker4CTests: XCTestCase {
                 messages: [["role": "user", "content": "hi"]]
             )
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
-            XCTAssertEqual(body["reasoning_effort"] as? String, "high")
+            XCTAssertEqual(body["reasoning_effort"] as? String, entry.expectedEffort, "model=\(entry.model)")
         }
 
-        // 2. `.none` (Instant) omits `reasoning_effort`, and non-reasoning models omit it
-        let instantProfile = EngineProfile(
+        // 2. `.none` (Instant) omits `reasoning_effort` when supported; clamps to `low` on Helium; non-reasoning models omit it
+        let instantOpenAIProfile = EngineProfile(
             name: "Instant",
             provider: .openAICompatible,
-            baseURL: "http://127.0.0.1:18090/v1",
-            model: "gemini-4-hydrogen",
+            baseURL: "https://api.openai.com/v1",
+            model: "o3-mini",
             reasoningEffort: .none
         )
-        XCTAssertTrue(VisionTurnClient.reasoningEffortPayload(for: instantProfile).isEmpty)
+        XCTAssertTrue(VisionTurnClient.reasoningEffortPayload(for: instantOpenAIProfile).isEmpty)
+
+        let instantHeliumProfile = EngineProfile(
+            name: "Instant Helium",
+            provider: .openAICompatible,
+            baseURL: "http://127.0.0.1:18090/v1",
+            model: "gemini-4-helium",
+            reasoningEffort: .none
+        )
+        XCTAssertEqual(VisionTurnClient.reasoningEffortPayload(for: instantHeliumProfile)["reasoning_effort"] as? String, "low")
 
         let gpt4oProfile = EngineProfile(
             name: "GPT-4o",
@@ -2964,5 +2973,186 @@ final class SkydiveSwarmVerificationTests: XCTestCase {
         }
     }
 }
+
+/// Coverage for `crouter`-aligned Model Catalog Discovery, `gemini-4-helium` defaults,
+/// wire-exact `ReasoningEffort` mapping, and per-model effort clamping.
+final class ModelCatalogAndEffortTests: XCTestCase {
+    func testModelCatalogClientParsesLive18090PayloadAndFiltersNonChatModels() throws {
+        let payload = #"""
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "gemini-4-auto",
+              "name": "Gemini 4 Auto",
+              "context_length": 1000000,
+              "max_output_tokens": 65536,
+              "effort_levels": ["low"]
+            },
+            {
+              "id": "gemini-4-helium",
+              "name": "Gemini 4 Helium",
+              "context_length": 1000000,
+              "max_output_tokens": 65536,
+              "effort_levels": ["low", "medium", "high"]
+            },
+            {
+              "id": "gemini-4-neon",
+              "display_name": "Gemini 4 Neon",
+              "effort": { "supported_levels": ["low", "medium", "high"] }
+            },
+            {
+              "id": "gemini-4-carbon",
+              "effort_levels": ["low", "medium", "high"]
+            },
+            {
+              "id": "imagen-4",
+              "type": "image"
+            },
+            {
+              "id": "text-embedding-004",
+              "type": "embedding"
+            },
+            {
+              "id": "gemini-batch-job",
+              "batch_only": true
+            },
+            {
+              "id": "tts-model",
+              "output_modalities": ["audio"]
+            }
+          ]
+        }
+        """#
+
+        let models = ModelCatalogClient.parseModelsPayload(Data(payload.utf8))
+        XCTAssertEqual(models.map(\.id), ["gemini-4-auto", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"])
+
+        let auto = try XCTUnwrap(models.first(where: { $0.id == "gemini-4-auto" }))
+        XCTAssertEqual(auto.displayName, "Gemini 4 Auto")
+        XCTAssertEqual(auto.contextLength, 1_000_000)
+        XCTAssertEqual(auto.maxOutputTokens, 65_536)
+        XCTAssertEqual(auto.effortLevels, [.low])
+
+        let helium = try XCTUnwrap(models.first(where: { $0.id == "gemini-4-helium" }))
+        XCTAssertEqual(helium.displayName, "Gemini 4 Helium")
+        XCTAssertEqual(helium.effortLevels, [.low, .medium, .high])
+
+        let neon = try XCTUnwrap(models.first(where: { $0.id == "gemini-4-neon" }))
+        XCTAssertEqual(neon.effortLevels, [.low, .medium, .high])
+
+        let req = try ModelCatalogClient.buildModelsRequest(baseURL: "http://127.0.0.1:18090/v1/", apiKey: "  ")
+        XCTAssertEqual(req.url?.absoluteString, "http://127.0.0.1:18090/v1/models")
+        XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"))
+
+        let authedReq = try ModelCatalogClient.buildModelsRequest(baseURL: "https://openrouter.ai/api/v1", apiKey: "sk-or-test")
+        XCTAssertEqual(authedReq.url?.absoluteString, "https://openrouter.ai/api/v1/models")
+        XCTAssertEqual(authedReq.value(forHTTPHeaderField: "Authorization"), "Bearer sk-or-test")
+    }
+
+    func testModelCatalogClientParsesCrouterTieredSuffixesAndThinkingLevels() throws {
+        // 1. Bare family + tiered suffix variants (18080/crouter style)
+        let bareAndTiered = #"""
+        {
+          "models": [
+            { "id": "gemini-helium", "context_window": 200000 },
+            { "id": "gemini-helium-low", "context_window": 200000 },
+            { "id": "gemini-helium-medium", "context_window": 200000 },
+            { "id": "gemini-helium-tiered-high", "context_window": 200000 },
+            { "id": "gemini-helium-xhigh", "context_window": 200000 },
+            { "id": "gemini-helium-tiered-max", "context_window": 200000 }
+          ]
+        }
+        """#
+        let collapsedBare = ModelCatalogClient.parseModelsPayload(Data(bareAndTiered.utf8))
+        XCTAssertEqual(collapsedBare.count, 1)
+        XCTAssertEqual(collapsedBare[0].id, "gemini-helium")
+        XCTAssertEqual(collapsedBare[0].contextLength, 200_000)
+        XCTAssertEqual(collapsedBare[0].effortLevels, [.low, .medium, .high, .extraHigh, .max])
+
+        // 2. Variant-only list (no bare row) + standalone thinking_level.id model
+        let variantsOnly = #"""
+        [
+          { "id": "gemini-helium-low", "max_tokens": 8192 },
+          { "id": "gemini-helium-medium", "max_tokens": 8192 },
+          { "id": "gemini-helium-tiered-high", "max_tokens": 8192 },
+          { "id": "claude-sonnet-4", "thinking_level": { "id": "xhigh" } }
+        ]
+        """#
+        let parsedVariants = ModelCatalogClient.parseModelsPayload(Data(variantsOnly.utf8))
+        XCTAssertEqual(parsedVariants.map(\.id), ["gemini-helium", "claude-sonnet-4"])
+        XCTAssertEqual(parsedVariants[0].effortLevels, [.low, .medium, .high])
+        XCTAssertEqual(parsedVariants[0].maxOutputTokens, 8_192)
+        XCTAssertEqual(parsedVariants[1].effortLevels, [.extraHigh])
+    }
+
+    func testReasoningEffortWireValuesFromWireValueAndClamping() {
+        XCTAssertEqual(ReasoningEffort.crouterCanonicalOrder, [.low, .medium, .high, .extraHigh, .max])
+
+        XCTAssertNil(ReasoningEffort.none.openAIReasoningEffortValue)
+        XCTAssertEqual(ReasoningEffort.low.openAIReasoningEffortValue, "low")
+        XCTAssertEqual(ReasoningEffort.medium.openAIReasoningEffortValue, "medium")
+        XCTAssertEqual(ReasoningEffort.high.openAIReasoningEffortValue, "high")
+        XCTAssertEqual(ReasoningEffort.extraHigh.openAIReasoningEffortValue, "xhigh")
+        XCTAssertEqual(ReasoningEffort.max.openAIReasoningEffortValue, "max")
+        XCTAssertEqual(ReasoningEffort.pro.openAIReasoningEffortValue, "max")
+
+        XCTAssertEqual(ReasoningEffort.fromWireValue("NONE"), ReasoningEffort.none)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("off"), ReasoningEffort.none)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("Instant"), ReasoningEffort.none)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("low"), .low)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("MEDIUM"), .medium)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("high"), .high)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("xhigh"), .extraHigh)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("extra_high"), .extraHigh)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("extra-high"), .extraHigh)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("max"), .max)
+        XCTAssertEqual(ReasoningEffort.fromWireValue("pro"), .pro)
+        XCTAssertNil(ReasoningEffort.fromWireValue("unknown_tier"))
+
+        let heliumLevels: [ReasoningEffort] = [.low, .medium, .high]
+        XCTAssertEqual(ReasoningEffort.medium.clamped(to: heliumLevels), .medium)
+        XCTAssertEqual(ReasoningEffort.extraHigh.clamped(to: heliumLevels), .high)
+        XCTAssertEqual(ReasoningEffort.max.clamped(to: heliumLevels), .high)
+        XCTAssertEqual(ReasoningEffort.pro.clamped(to: heliumLevels), .high)
+        XCTAssertEqual(ReasoningEffort.none.clamped(to: heliumLevels), .low)
+        XCTAssertEqual(ReasoningEffort.high.clamped(to: [.low]), .low)
+        XCTAssertEqual(ReasoningEffort.extraHigh.clamped(to: []), .extraHigh)
+    }
+
+    func testEngineProfileHeliumDefaultAvailableEffortLevelsAndClamping() throws {
+        let defaults = EngineProfile.defaultProfiles()
+        let first = try XCTUnwrap(defaults.first)
+        XCTAssertEqual(first.name, "Gemini Web API (Helium)")
+        XCTAssertEqual(first.model, "gemini-4-helium")
+        XCTAssertEqual(first.baseURL, "http://127.0.0.1:18090/v1")
+        XCTAssertEqual(first.reasoningEffort, .medium)
+        XCTAssertEqual(first.availableEffortLevels, [.low, .medium, .high])
+        XCTAssertEqual(first.effectiveReasoningEffort, .medium)
+
+        // Legacy profile JSON without `supportedEffortLevels` decodes seamlessly and infers smart defaults
+        let legacyJSON = Data(#"""
+        {"id":"11111111-2222-3333-4444-555555555555","name":"Helium","provider":"openAICompatible","baseURL":"http://127.0.0.1:18090/v1","model":"gemini-4-helium","voiceName":"alloy","reasoningEffort":"pro","customInstructions":"","maxStepsPerTurn":25}
+        """#.replacingOccurrences(of: "openAICompatible", with: "openai_compatible").utf8)
+        let decoded = try JSONDecoder().decode(EngineProfile.self, from: legacyJSON)
+        XCTAssertNil(decoded.supportedEffortLevels)
+        XCTAssertEqual(decoded.availableEffortLevels, [.low, .medium, .high])
+        XCTAssertEqual(decoded.effectiveReasoningEffort, .high)
+
+        let autoProfile = EngineProfile(name: "Auto", provider: .openAICompatible, baseURL: "http://127.0.0.1:18090/v1", model: "gemini-4-auto", reasoningEffort: .high)
+        XCTAssertEqual(autoProfile.availableEffortLevels, [.low])
+        XCTAssertEqual(autoProfile.effectiveReasoningEffort, .low)
+
+        // Model override fallback to `gemini-4-auto` clamps payload reasoning_effort to `"low"`
+        let fallbackPayload = VisionTurnClient.reasoningEffortPayload(for: decoded, modelOverride: "gemini-4-auto")
+        XCTAssertEqual(fallbackPayload["reasoning_effort"] as? String, "low")
+
+        let openAIProfile = EngineProfile(name: "OpenAI", provider: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "o3", reasoningEffort: .extraHigh)
+        XCTAssertEqual(openAIProfile.availableEffortLevels, [.none, .low, .medium, .high, .extraHigh, .max])
+        XCTAssertEqual(openAIProfile.effectiveReasoningEffort, .extraHigh)
+        XCTAssertEqual(VisionTurnClient.reasoningEffortPayload(for: openAIProfile)["reasoning_effort"] as? String, "xhigh")
+    }
+}
+
 
 

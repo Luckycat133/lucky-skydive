@@ -70,6 +70,14 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         } else {
             showComposer(expand: true)
         }
+
+        // If macOS forced Quit & Reopen after Screen Recording approval, automatically resume
+        // the guided System Settings companion on the next missing core permission (Accessibility).
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self else { return }
+            _ = self.session.permissions.guideCoordinator.resumeGuideAfterRestartIfNeeded(manager: self.session.permissions)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

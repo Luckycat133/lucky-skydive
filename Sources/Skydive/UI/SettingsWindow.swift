@@ -613,6 +613,10 @@ private struct ProvidersSettingsTab: View {
         return u.contains("127.0.0.1") || u.contains("localhost")
     }
 
+    private var discoveredModels: [DiscoveredCatalogModel] {
+        session.preferences.discoveredModelsByProfile[session.preferences.selectedProfileID] ?? []
+    }
+
     var body: some View {
         Form {
             Section {
@@ -631,7 +635,9 @@ private struct ProvidersSettingsTab: View {
                             name: "Custom Profile",
                             provider: .openAICompatible,
                             baseURL: "http://127.0.0.1:18090/v1",
-                            model: "gemini-4-hydrogen"
+                            model: "gemini-4-helium",
+                            reasoningEffort: .medium,
+                            supportedEffortLevels: [.low, .medium, .high]
                         )
                         session.preferences.profiles.append(custom)
                         session.preferences.selectedProfileID = custom.id
@@ -653,14 +659,79 @@ private struct ProvidersSettingsTab: View {
                     var p = session.preferences.activeProfile
                     p.baseURL = newKind.defaultBaseURL
                     p.model = newKind.defaultModel
+                    p.supportedEffortLevels = nil
+                    p.reasoningEffort = p.effectiveReasoningEffort
                     session.preferences.activeProfile = p
                 }
 
                 TextField("Base URL", text: activeProfileBinding.baseURL)
                     .font(.system(.body, design: .monospaced))
 
-                TextField("Model ID", text: activeProfileBinding.model)
-                    .font(.system(.body, design: .monospaced))
+                LabeledContent("Model ID") {
+                    HStack(spacing: 8) {
+                        TextField("Model ID", text: Binding(
+                            get: { session.preferences.activeProfile.model },
+                            set: { newModel in
+                                var p = session.preferences.activeProfile
+                                p.model = newModel
+                                let discovered = session.preferences.discoveredModelsByProfile[p.id] ?? []
+                                if let matched = discovered.first(where: { $0.id == newModel }), !matched.effortLevels.isEmpty {
+                                    p.supportedEffortLevels = matched.effortLevels
+                                    p.reasoningEffort = p.reasoningEffort.clamped(to: matched.effortLevels)
+                                } else {
+                                    p.supportedEffortLevels = nil
+                                    p.reasoningEffort = p.effectiveReasoningEffort
+                                }
+                                session.preferences.activeProfile = p
+                            }
+                        ))
+                        .font(.system(.body, design: .monospaced))
+                        .labelsHidden()
+
+                        Button {
+                            Task { await session.preferences.refreshModelsForActiveProfile() }
+                        } label: {
+                            if session.preferences.isRefreshingModels {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Label("Refresh Models", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        .disabled(session.preferences.isRefreshingModels)
+                        .help("Discover available models and supported reasoning levels from /models")
+                    }
+                }
+
+                if !discoveredModels.isEmpty {
+                    Picker(
+                        "Discovered Models",
+                        selection: Binding<String>(
+                            get: {
+                                let current = session.preferences.activeProfile.model
+                                return discoveredModels.contains(where: { $0.id == current }) ? current : ""
+                            },
+                            set: { chosenID in
+                                guard let match = discoveredModels.first(where: { $0.id == chosenID }) else { return }
+                                session.preferences.applyDiscoveredModel(match, toProfileID: session.preferences.selectedProfileID)
+                            }
+                        )
+                    ) {
+                        if !discoveredModels.contains(where: { $0.id == session.preferences.activeProfile.model }) {
+                            Text("Custom (\(session.preferences.activeProfile.model))").tag("")
+                        }
+                        ForEach(discoveredModels) { item in
+                            Text(item.displayName.isEmpty || item.displayName == item.id ? item.id : "\(item.displayName) (\(item.id))")
+                                .tag(item.id)
+                        }
+                    }
+                }
+
+                if let status = session.preferences.modelCatalogStatus, !status.isEmpty {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 if session.preferences.activeProfile.provider.supportsNativeVoiceStream {
                     TextField("Voice Name", text: activeProfileBinding.voiceName)
@@ -691,10 +762,26 @@ private struct ProvidersSettingsTab: View {
                     }
                 }
 
-                Picker("Reasoning Effort", selection: activeProfileBinding.reasoningEffort) {
-                    ForEach(ReasoningEffort.allCases) { eff in
+                Picker(
+                    "Reasoning Effort",
+                    selection: Binding(
+                        get: { session.preferences.activeProfile.effectiveReasoningEffort },
+                        set: { newEffort in
+                            var p = session.preferences.activeProfile
+                            p.reasoningEffort = newEffort
+                            session.preferences.activeProfile = p
+                        }
+                    )
+                ) {
+                    ForEach(session.preferences.activeProfile.availableEffortLevels) { eff in
                         Text(eff.displayName).tag(eff)
                     }
+                }
+
+                if let supported = session.preferences.activeProfile.supportedEffortLevels, !supported.isEmpty {
+                    Text("Supported by model: \(supported.map(\.displayName).joined(separator: " · "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Stepper(

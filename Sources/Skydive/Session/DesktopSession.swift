@@ -43,7 +43,7 @@ public final class DesktopSession {
 
     /// Active profile's reasoning effort level, persisted back into `preferences.profiles`.
     public var activeReasoningEffort: ReasoningEffort {
-        get { preferences.activeProfile.reasoningEffort }
+        get { preferences.activeProfile.effectiveReasoningEffort }
         set {
             let idx = preferences.profiles.firstIndex(where: { $0.id == preferences.selectedProfileID })
                 ?? (preferences.profiles.isEmpty ? nil : 0)
@@ -168,6 +168,11 @@ public final class DesktopSession {
         applyPreferencesToSubsystems()
         agentLink.register(launcher: preferences.launcherShortcut, stop: preferences.stopShortcut)
         _ = physicalMonitor.start()
+        if VisionTurnClient.isLocalLoopbackEndpoint(preferences.activeProfile.baseURL) {
+            Task { @MainActor [weak self] in
+                await self?.preferences.refreshModelsForActiveProfile()
+            }
+        }
     }
 
     public func applyPreferencesToSubsystems() {

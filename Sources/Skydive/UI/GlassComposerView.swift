@@ -36,12 +36,13 @@ struct GlassComposerView: View {
     private let adaptiveGlassTint = Color(nsColor: .windowBackgroundColor).opacity(0.22)
 
     private var currentReasoningEffort: ReasoningEffort {
-        session.preferences.activeProfile.reasoningEffort
+        session.preferences.activeProfile.effectiveReasoningEffort
     }
 
     private func setReasoningEffort(_ effort: ReasoningEffort) {
         if let idx = session.preferences.profiles.firstIndex(where: { $0.id == session.preferences.selectedProfileID }) {
-            session.preferences.profiles[idx].reasoningEffort = effort
+            let available = session.preferences.profiles[idx].availableEffortLevels
+            session.preferences.profiles[idx].reasoningEffort = effort.clamped(to: available)
         }
     }
 
@@ -546,8 +547,9 @@ struct GlassComposerView: View {
 
     private var reasoningGaugeMenu: some View {
         let iconImage = ReasoningGaugeIcon.menuImage(for: currentReasoningEffort)
+        let availableEfforts = session.preferences.activeProfile.availableEffortLevels
         return Menu {
-            ForEach(ReasoningEffort.allCases) { effort in
+            ForEach(availableEfforts) { effort in
                 Button {
                     setReasoningEffort(effort)
                 } label: {
@@ -588,7 +590,7 @@ struct GlassComposerView: View {
         }
 
         Menu("Reasoning: \(currentReasoningEffort.displayName)") {
-            ForEach(ReasoningEffort.allCases) { effort in
+            ForEach(session.preferences.activeProfile.availableEffortLevels) { effort in
                 Button {
                     setReasoningEffort(effort)
                 } label: {

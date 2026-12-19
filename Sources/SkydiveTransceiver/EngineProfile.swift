@@ -61,6 +61,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
     public var model: String
     public var voiceName: String
     public var reasoningEffort: ReasoningEffort
+    public var supportedEffortLevels: [ReasoningEffort]?
     public var customInstructions: String
     public var maxStepsPerTurn: Int
 
@@ -72,6 +73,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
         model: String? = nil,
         voiceName: String = "alloy",
         reasoningEffort: ReasoningEffort = .medium,
+        supportedEffortLevels: [ReasoningEffort]? = nil,
         customInstructions: String = "",
         maxStepsPerTurn: Int = 25
     ) {
@@ -82,17 +84,44 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
         self.model = model ?? provider.defaultModel
         self.voiceName = voiceName
         self.reasoningEffort = reasoningEffort
+        self.supportedEffortLevels = supportedEffortLevels
         self.customInstructions = customInstructions
         self.maxStepsPerTurn = maxStepsPerTurn
+    }
+
+    public static func defaultSupportedEffortLevels(for model: String) -> [ReasoningEffort] {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let slug = lower.split(separator: "/").last.map(String.init) ?? lower
+        switch slug {
+        case "gemini-4-auto":
+            return [.low]
+        case "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon":
+            return [.low, .medium, .high]
+        default:
+            return [ReasoningEffort.none] + ReasoningEffort.crouterCanonicalOrder
+        }
+    }
+
+    public var availableEffortLevels: [ReasoningEffort] {
+        if let supportedEffortLevels, !supportedEffortLevels.isEmpty {
+            return supportedEffortLevels
+        }
+        return Self.defaultSupportedEffortLevels(for: model)
+    }
+
+    public var effectiveReasoningEffort: ReasoningEffort {
+        reasoningEffort.clamped(to: availableEffortLevels)
     }
 
     public static func defaultProfiles() -> [EngineProfile] {
         [
             EngineProfile(
-                name: "Gemini Web API (Hydrogen)",
+                name: "Gemini Web API (Helium)",
                 provider: .openAICompatible,
                 baseURL: "http://127.0.0.1:18090/v1",
-                model: "gemini-4-hydrogen"
+                model: "gemini-4-helium",
+                reasoningEffort: .medium,
+                supportedEffortLevels: [.low, .medium, .high]
             ),
             EngineProfile(
                 name: "OpenRouter Free Vision (Nemotron VL)",

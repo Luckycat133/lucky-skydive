@@ -525,7 +525,8 @@ private struct SystemSettingsAccessoryContentView: View {
             SidebarInstructions(
                 guide: guide,
                 onToggleRecovery: { coordinator.toggleExistingEntryRecovery() },
-                onRevealInFinder: { coordinator.revealApplicationInFinder() }
+                onRevealInFinder: { coordinator.revealApplicationInFinder() },
+                onResetStaleEntry: { coordinator.resetStaleTCCEntryForCurrentPermission() }
             )
         }
         .padding(16)
@@ -604,17 +605,20 @@ public struct SidebarInstructions: View {
     public var guide: PermissionSidebarGuide
     public var onToggleRecovery: () -> Void
     public var onRevealInFinder: () -> Void
+    public var onResetStaleEntry: () -> Void
 
     private let cobalt = Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0)
 
     public init(
         guide: PermissionSidebarGuide,
         onToggleRecovery: @escaping () -> Void,
-        onRevealInFinder: @escaping () -> Void
+        onRevealInFinder: @escaping () -> Void,
+        onResetStaleEntry: @escaping () -> Void = {}
     ) {
         self.guide = guide
         self.onToggleRecovery = onToggleRecovery
         self.onRevealInFinder = onRevealInFinder
+        self.onResetStaleEntry = onResetStaleEntry
     }
 
     public var body: some View {
@@ -679,12 +683,21 @@ public struct SidebarInstructions: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Button(action: onRevealInFinder) {
-                            Label("Reveal Skydive.app", systemImage: "folder")
-                                .font(.system(size: 11, weight: .semibold))
+                        HStack(spacing: 6) {
+                            Button(action: onResetStaleEntry) {
+                                Label("Clear Stale Entry", systemImage: "arrow.counterclockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .skydiveSecondaryGlassButton()
+                            .controlSize(.mini)
+
+                            Button(action: onRevealInFinder) {
+                                Label("Reveal App", systemImage: "folder")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .skydiveSecondaryGlassButton()
+                            .controlSize(.mini)
                         }
-                        .skydiveSecondaryGlassButton()
-                        .controlSize(.mini)
                     }
                     .padding(9)
                     .frame(maxWidth: .infinity, alignment: .leading)

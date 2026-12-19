@@ -86,15 +86,60 @@ public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiab
         }
     }
 
-    /// Standard OpenAI / OpenRouter `reasoning_effort` wire value (nil for `.none` / Instant).
+    /// Standard OpenAI / `crouter` `reasoning_effort` wire value (nil for `.none` / Instant).
     public var openAIReasoningEffortValue: String? {
         switch self {
         case .none: return nil
         case .low: return "low"
         case .medium: return "medium"
         case .high: return "high"
-        case .extraHigh, .max, .pro: return "high"
+        case .extraHigh: return "xhigh"
+        case .max, .pro: return "max"
         }
+    }
+
+    /// Canonical `crouter` effort tier order (`TIER_ORDER = ['low', 'medium', 'high', 'xhigh', 'max']`).
+    public static let crouterCanonicalOrder: [ReasoningEffort] = [.low, .medium, .high, .extraHigh, .max]
+
+    /// Parses wire strings emitted by OpenAI / `crouter` `/v1/models` catalogs and variant suffixes.
+    public static func fromWireValue(_ raw: String) -> ReasoningEffort? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "none", "off", "instant":
+            return ReasoningEffort.none
+        case "low":
+            return .low
+        case "medium":
+            return .medium
+        case "high":
+            return .high
+        case "xhigh", "extra_high", "extra-high":
+            return .extraHigh
+        case "max":
+            return .max
+        case "pro":
+            return .pro
+        default:
+            return nil
+        }
+    }
+
+    /// Clamps this effort to the closest supported level by `gaugeProgress`,
+    /// preferring the highest supported level when the requested level exceeds max or ties.
+    public func clamped(to supported: [ReasoningEffort]) -> ReasoningEffort {
+        guard !supported.isEmpty else { return self }
+        if supported.contains(self) { return self }
+        if let highest = supported.max(by: { $0.gaugeProgress < $1.gaugeProgress }),
+           gaugeProgress >= highest.gaugeProgress {
+            return highest
+        }
+        return supported.min { lhs, rhs in
+            let dL = abs(lhs.gaugeProgress - gaugeProgress)
+            let dR = abs(rhs.gaugeProgress - gaugeProgress)
+            if dL == dR {
+                return lhs.gaugeProgress > rhs.gaugeProgress
+            }
+            return dL < dR
+        } ?? self
     }
 
     /// Anthropic extended thinking token budget (nil when disabled).

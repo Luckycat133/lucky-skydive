@@ -92,21 +92,45 @@ public final class SkydivePreferences {
         didSet { defaults.set(showInDock, forKey: "skydive.showInDock") }
     }
 
+    /// Live runtime model catalog cache keyed by profile ID (not persisted to UserDefaults).
+    public var discoveredModelsByProfile: [UUID: [DiscoveredCatalogModel]] = [:]
+    public var isRefreshingModels: Bool = false
+    public var modelCatalogStatus: String? = nil
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
         var loadedProfiles: [EngineProfile] = Self.loadCodable(from: defaults, key: "skydive.profiles")
             ?? EngineProfile.defaultProfiles()
-        var migratedHydrogenID: UUID?
-        if !loadedProfiles.contains(where: { $0.model == "gemini-4-hydrogen" }) {
-            let hydrogen = EngineProfile(
-                name: "Gemini Web API (Hydrogen)",
+        var didMutateProfiles = false
+        var insertedHeliumID: UUID?
+
+        for idx in loadedProfiles.indices {
+            let p = loadedProfiles[idx]
+            let isGateway18090 = p.baseURL.contains("127.0.0.1:18090") || p.baseURL.contains("localhost:18090")
+            if isGateway18090 && p.model == "gemini-4-hydrogen" {
+                loadedProfiles[idx].model = "gemini-4-helium"
+                if loadedProfiles[idx].name == "Gemini Web API (Hydrogen)" {
+                    loadedProfiles[idx].name = "Gemini Web API (Helium)"
+                }
+                loadedProfiles[idx].supportedEffortLevels = [.low, .medium, .high]
+                loadedProfiles[idx].reasoningEffort = loadedProfiles[idx].reasoningEffort.clamped(to: [.low, .medium, .high])
+                didMutateProfiles = true
+            }
+        }
+
+        if !loadedProfiles.contains(where: { $0.model == "gemini-4-helium" || $0.baseURL.contains("127.0.0.1:18090") }) {
+            let helium = EngineProfile(
+                name: "Gemini Web API (Helium)",
                 provider: .openAICompatible,
                 baseURL: "http://127.0.0.1:18090/v1",
-                model: "gemini-4-hydrogen"
+                model: "gemini-4-helium",
+                reasoningEffort: .medium,
+                supportedEffortLevels: [.low, .medium, .high]
             )
-            loadedProfiles.insert(hydrogen, at: 0)
-            migratedHydrogenID = hydrogen.id
+            loadedProfiles.insert(helium, at: 0)
+            insertedHeliumID = helium.id
+            didMutateProfiles = true
         }
         if !loadedProfiles.contains(where: { $0.baseURL.contains("openrouter.ai") }) {
             let openRouterFree = EngineProfile(
@@ -116,18 +140,16 @@ public final class SkydivePreferences {
                 model: "nvidia/nemotron-3.5-super-vl:free"
             )
             loadedProfiles.insert(openRouterFree, at: min(1, loadedProfiles.count))
-            if let data = try? JSONEncoder().encode(loadedProfiles) {
-                defaults.set(data, forKey: "skydive.profiles")
-            }
+            didMutateProfiles = true
+        }
+        if didMutateProfiles, let data = try? JSONEncoder().encode(loadedProfiles) {
+            defaults.set(data, forKey: "skydive.profiles")
         }
         self.profiles = loadedProfiles
 
-        if let migratedHydrogenID {
-            self.selectedProfileID = migratedHydrogenID
-            if let data = try? JSONEncoder().encode(loadedProfiles) {
-                defaults.set(data, forKey: "skydive.profiles")
-            }
-            defaults.set(migratedHydrogenID.uuidString, forKey: "skydive.selectedProfileID")
+        if let insertedHeliumID {
+            self.selectedProfileID = insertedHeliumID
+            defaults.set(insertedHeliumID.uuidString, forKey: "skydive.selectedProfileID")
         } else if let rawID = defaults.string(forKey: "skydive.selectedProfileID"),
            let parsed = UUID(uuidString: rawID),
            loadedProfiles.contains(where: { $0.id == parsed }) {
@@ -164,6 +186,47 @@ public final class SkydivePreferences {
             if let idx = profiles.firstIndex(where: { $0.id == newValue.id }) {
                 profiles[idx] = newValue
             }
+        }
+    }
+
+    public func applyDiscoveredModel(_ catalogModel: DiscoveredCatalogModel, toProfileID profileID: UUID) {
+        guard let idx = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        profiles[idx].model = catalogModel.id
+        if !catalogModel.effortLevels.isEmpty {
+            profiles[idx].supportedEffortLevels = catalogModel.effortLevels
+            profiles[idx].reasoningEffort = profiles[idx].reasoningEffort.clamped(to: catalogModel.effortLevels)
+        } else {
+            profiles[idx].supportedEffortLevels = nil
+            profiles[idx].reasoningEffort = profiles[idx].effectiveReasoningEffort
+        }
+    }
+
+    public func refreshModelsForActiveProfile() async {
+        let profile = activeProfile
+        let targetID = profile.id
+        let baseURL = profile.baseURL
+        let key = apiKey(for: targetID)
+        isRefreshingModels = true
+        defer { isRefreshingModels = false }
+
+        do {
+            let models = try await ModelCatalogClient.fetchModels(baseURL: baseURL, apiKey: key)
+            discoveredModelsByProfile[targetID] = models
+            modelCatalogStatus = models.isEmpty
+                ? "No chat models returned"
+                : "\(models.count) model\(models.count == 1 ? "" : "s") discovered"
+
+            if let idx = profiles.firstIndex(where: { $0.id == targetID }) {
+                let currentModel = profiles[idx].model
+                if let matched = models.first(where: { $0.id == currentModel })
+                    ?? models.first(where: { $0.id.caseInsensitiveCompare(currentModel) == .orderedSame }),
+                   !matched.effortLevels.isEmpty {
+                    profiles[idx].supportedEffortLevels = matched.effortLevels
+                    profiles[idx].reasoningEffort = profiles[idx].reasoningEffort.clamped(to: matched.effortLevels)
+                }
+            }
+        } catch {
+            modelCatalogStatus = "Catalog unavailable: \(error.localizedDescription)"
         }
     }
 
