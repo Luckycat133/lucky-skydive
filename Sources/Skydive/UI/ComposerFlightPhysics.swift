@@ -234,7 +234,7 @@ public enum SixPetalBlossomArtwork {
     public static func makePetalMaskPath(center: CGPoint, radius: CGFloat) -> CGPath {
         let geom = lobeCenters(center: center, radius: radius)
         let cosAlpha = max(-0.999, min(0.999, geom.ringRadius / (2.0 * geom.lobeRadius)))
-        let halfSweep = (2.0 * .pi / 3.0) - acos(cosAlpha)
+        let halfSweep = (2.0 * .pi / 3.0) - CGFloat(Foundation.acos(Double(cosAlpha)))
 
         let path = CGMutablePath()
         for (i, c) in geom.centers.enumerated() {
