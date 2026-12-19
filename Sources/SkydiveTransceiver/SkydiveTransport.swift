@@ -316,8 +316,13 @@ public actor VisionTurnClient {
             throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
         }
 
-        // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503)
-        if [429, 502, 503].contains(http.statusCode) {
+        // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503),
+        // skipped immediately when the account's daily/billing quota is exhausted.
+        let accountQuotaExhausted = ModelCapabilityEmulator.isAccountWideQuotaExhausted(
+            statusCode: http.statusCode,
+            responseBody: data
+        )
+        if !accountQuotaExhausted && [429, 502, 503].contains(http.statusCode) {
             try await Task.sleep(for: .milliseconds(1200))
             let (retryData, retryResponse) = try await session.data(for: primaryRequest)
             if let retryHTTP = retryResponse as? HTTPURLResponse {
@@ -370,8 +375,14 @@ public actor VisionTurnClient {
         }
 
         // OpenRouter :free-only automatic failover when an upstream free provider returns 429/502/503/404.
-        // Strictly restricted to `:free` vision candidates so paid models are NEVER invoked unexpectedly.
+        // Strictly restricted to `:free` vision candidates so paid models are NEVER invoked unexpectedly,
+        // and skipped immediately on account-wide daily quota exhaustion to avoid wasted 429 spam.
+        let stillAccountQuotaExhausted = ModelCapabilityEmulator.isAccountWideQuotaExhausted(
+            statusCode: http.statusCode,
+            responseBody: data
+        )
         if !(200...299).contains(http.statusCode),
+           !stillAccountQuotaExhausted,
            [404, 429, 502, 503].contains(http.statusCode) {
             let freeCandidates = Self.openRouterFreeVisionFallbacks(
                 baseURL: profile.baseURL,
@@ -716,7 +727,13 @@ public actor VisionTurnClient {
             }
             if !detail.isEmpty {
                 let prefix = providerName.map { "HTTP \(statusCode) (\($0) · \(model))" } ?? "HTTP \(statusCode) (\(model))"
-                return "\(prefix): \(String(detail.prefix(240)))"
+                var suffix = ""
+                if let resetHint = ModelCapabilityEmulator.formatQuotaResetHint(from: data) {
+                    suffix = " (\(resetHint) — switch to a local model or another provider)"
+                } else if ModelCapabilityEmulator.isAccountWideQuotaExhausted(statusCode: statusCode, responseBody: data) {
+                    suffix = " (switch to a local model or another provider)"
+                }
+                return "\(prefix): \(String(detail.prefix(240)))\(suffix)"
             }
         }
         let fallback = (String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)")

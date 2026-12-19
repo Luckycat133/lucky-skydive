@@ -1,0 +1,40 @@
+name: macOS SwiftPM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift & Xcode versions
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Hygiene check (no leaked secrets or personal paths)
+        run: |
+          if git grep -nE "/Users/[a-zA-Z0-9._-]+/|/Volumes/|sk-or-v1-|sk-ant-api03-"; then
+            echo "::error::Found personal path or live secret pattern in tracked files."
+            exit 1
+          fi
+
+      - name: Run SwiftPM unit tests
+        run: swift test
+
+      - name: Build Skydive & SkydiveHelper targets
+        run: |
+          swift build --product Skydive
+          swift build --product SkydiveHelper

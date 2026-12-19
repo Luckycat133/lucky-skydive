@@ -280,4 +280,73 @@ final class DuplexAndModelEmulationTests: XCTestCase {
             smallPixelCircle
         )
     }
+
+    func testAccountWideQuotaFastFailoverSkipResetHintAndLocalModelOptimization() async throws {
+        let dailyLimitJSON = Data(#"""
+        {
+          "error": {
+            "message": "Rate limit exceeded: free-models-per-day-high-balance.",
+            "code": 429,
+            "metadata": {
+              "headers": {
+                "X-RateLimit-Limit": "1000",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": "1797724800000"
+              }
+            }
+          }
+        }
+        """#.utf8)
+
+        XCTAssertTrue(ModelCapabilityEmulator.isAccountWideQuotaExhausted(statusCode: 429, responseBody: dailyLimitJSON))
+        let resetHint = ModelCapabilityEmulator.formatQuotaResetHint(from: dailyLimitJSON, timeZone: TimeZone(secondsFromGMT: 0)!)
+        XCTAssertEqual(resetHint, "resets at 00:00")
+
+        let friendly = VisionTurnClient.extractProviderErrorMessage(
+            from: dailyLimitJSON,
+            statusCode: 429,
+            model: "nvidia/nemotron-3.5-super-vl:free"
+        )
+        XCTAssertTrue(friendly.contains("resets at"), "Expected formatted reset time in error: \(friendly)")
+        XCTAssertTrue(friendly.contains("switch to a local model"))
+
+        // Verify VisionTurnClient makes strictly 1 HTTP call (skipping 1.2s retry + 2 sibling :free failovers)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [EmulationMockURLProtocol.self]
+        let profile = EngineProfile(
+            name: "OpenRouter Free",
+            provider: .openAICompatible,
+            baseURL: "https://openrouter.ai/api/v1",
+            model: "nvidia/nemotron-3.5-super-vl:free"
+        )
+        let client = VisionTurnClient(profile: profile, apiKey: "sk-or-test", sessionConfiguration: cfg)
+        var calls = 0
+        EmulationMockURLProtocol.reset { req, _ in
+            calls += 1
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!
+            return (resp, dailyLimitJSON)
+        }
+        do {
+            _ = try await client.sendTurn(
+                systemPrompt: "sys",
+                input: ConversationStepInput(userPrompt: "Hi", frame: makeFrame(), accessibilityText: "ax")
+            )
+            XCTFail("Expected HTTP 429 error")
+        } catch {}
+        XCTAssertEqual(calls, 1, "Account-wide daily quota exhaustion must fail fast without wasteful retries or sibling :free failovers")
+
+        // Verify local on-device MLX/Ollama model capture tuning & `.localModel` latency thresholds
+        let localTuning = ModelCapabilityEmulator.recommendedLocalCaptureDimension(
+            baseURL: "http://127.0.0.1:11434/v1",
+            model: "qwen4-35b-a3b",
+            userConfiguredMaxDimension: 1280
+        )
+        XCTAssertEqual(localTuning.maxDimension, 1024)
+        XCTAssertEqual(localTuning.jpegQuality, 0.62, accuracy: 0.001)
+
+        var localDetector = SlowConnectionDetector(thresholds: .localModel)
+        localDetector.record(.modelRoundTrip, latencyMs: 31_460)
+        localDetector.record(.modelRoundTrip, latencyMs: 28_900)
+        XCTAssertEqual(localDetector.evaluation.status, .healthy)
+    }
 }

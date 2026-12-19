@@ -111,6 +111,7 @@ public final class DesktopSession {
     let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
     let localSpeaker = LocalVoiceSpeaker()
     private let metadataBuilder = PromptMetadataBuilder()
+    public let borrowedFocus = BorrowedFocusController()
 
     var taskStore: TaskStore?
     private var visionClient: VisionTurnClient?
@@ -484,6 +485,10 @@ public final class DesktopSession {
     /// while keeping local Qwen3-ASR listening for the next instruction.
     public static func isVoiceStopCommand(_ raw: String) -> Bool {
         LocalVoiceCommitPolicy.isVoiceStopCommand(raw)
+    }
+
+    public func captureBorrowedFocusBeforeSummon() {
+        borrowedFocus.captureCurrentFrontmostIfExternal()
     }
 
     public func startNewConversation() {
@@ -898,6 +903,10 @@ public final class DesktopSession {
         _ = teardownGuard.advance()
         runState = .working
         glassForm = .collapsed
+        // Return borrowed focus back to the user's prior app before Step 1 captures AX tree or types/clicks.
+        if let returnedTo = borrowedFocus.returnFocusIfAppropriate() {
+            log.append(channel: .system, title: "Returned focus to \(returnedTo)")
+        }
         currentGoalPrompt = prompt
         statusHeadline = prompt
         lastAssistantReply = ""
@@ -944,7 +953,11 @@ public final class DesktopSession {
     ) async {
         let runToken = UUID()
         activeVisionRunToken = runToken
-        log.configureConnectionThresholds(isRealtime: false)
+        let isLocalOnDevice = VisionTurnClient.isLocalLoopbackEndpoint(profile.baseURL)
+            && !profile.model.lowercased().hasPrefix("gemini-")
+            && !profile.model.lowercased().hasPrefix("claude-")
+            && !profile.model.lowercased().hasPrefix("gpt-")
+        log.configureConnectionThresholds(isRealtime: false, isLocalOnDeviceModel: isLocalOnDevice)
         refreshAgentActing()
         defer {
             activeTurnStartedAt = nil
@@ -1030,7 +1043,17 @@ public final class DesktopSession {
 
                 statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
                 let captureTs = SessionTimestamp()
-                let captureConfig = preferences.captureSettings
+                let captureConfig: ScreenCaptureSettings = {
+                    var cfg = preferences.captureSettings
+                    let tunedCapture = ModelCapabilityEmulator.recommendedLocalCaptureDimension(
+                        baseURL: profile.baseURL,
+                        model: profile.model,
+                        userConfiguredMaxDimension: cfg.maxDimension
+                    )
+                    cfg.maxDimension = tunedCapture.maxDimension
+                    cfg.jpegQuality = min(cfg.jpegQuality, tunedCapture.jpegQuality)
+                    return cfg
+                }()
                 let store = taskStore
                 async let capturedFrameTask = screenCapture.captureSingleFrame(settings: captureConfig)
                 async let memorySummaryTask: String = {
@@ -1407,6 +1430,45 @@ public final class DesktopSession {
     ) async -> ActionOutcome {
         if case .stop(let summary) = action {
             return ActionOutcome(message: "Task finished.", didStop: true, stopSummary: summary)
+        }
+
+        if case .task(let taskCmd) = action {
+            switch taskCmd {
+            case .title(let newTitle):
+                let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    statusHeadline = trimmed
+                    if let taskID {
+                        try? await taskStore?.updateTask(id: taskID, title: String(trimmed.prefix(64)))
+                        await reloadTasksAndNotes()
+                    }
+                }
+                log.append(channel: .command, title: action.humanSummary)
+                return ActionOutcome(message: "Updated task title to \"\(trimmed)\".", didStop: false, stopSummary: nil)
+
+            case .queue(let title, let request):
+                let priority = TaskPriorityClassifier.classify(request: request, source: .text)
+                if let created = try? await taskStore?.createTask(
+                    title: String(title.prefix(64)),
+                    request: request,
+                    state: .queued,
+                    priority: priority
+                ) {
+                    await reloadTasksAndNotes()
+                    log.append(channel: .command, title: "Model queued task #\(created.id)", detail: created.title)
+                    return ActionOutcome(message: "Queued task #\(created.id): \(created.title)", didStop: false, stopSummary: nil)
+                }
+                return ActionOutcome(message: "Failed to queue task.", didStop: false, stopSummary: nil)
+
+            case .activate(let targetID):
+                try? await taskStore?.updateTask(id: targetID, priority: TaskPriorityClassifier.runNextPromotionPriority)
+                await reloadTasksAndNotes()
+                log.append(channel: .command, title: "Promoted task #\(targetID) to Run Next")
+                return ActionOutcome(message: "Promoted task #\(targetID) to run next.", didStop: false, stopSummary: nil)
+
+            case .stop(let reason, _):
+                return ActionOutcome(message: "Task stopped: \(reason)", didStop: true, stopSummary: reason)
+            }
         }
 
         if case .vfs(let vfsCmd) = action {

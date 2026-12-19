@@ -52,6 +52,7 @@ public final class LauncherPanelController {
     }
 
     public func show(expand: Bool = true) {
+        session.captureBorrowedFocusBeforeSummon()
         if panel == nil {
             createPanel()
         }

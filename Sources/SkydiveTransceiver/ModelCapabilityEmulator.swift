@@ -30,6 +30,68 @@ public enum ModelCapabilityEmulator {
         return markers.contains { lower.contains($0) }
     }
 
+    /// Detects account-wide daily/billing quota exhaustion (e.g. OpenRouter `free-models-per-day`,
+    /// `insufficient_quota`, `credits exhausted`) where retrying or failing over to sibling `:free`
+    /// models on the same account would immediately fail again with 429/402.
+    public static func isAccountWideQuotaExhausted(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 402 || statusCode == 429 else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        let markers = [
+            "free-models-per-day",
+            "daily limit",
+            "insufficient_quota",
+            "exceeded your current quota",
+            "out of credits",
+            "credit limit",
+            "\"x-ratelimit-remaining\":\"0\""
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    /// Extracts a human-readable rate-limit reset hint from OpenRouter / OpenAI error metadata
+    /// headers (e.g. `X-RateLimit-Reset` in epoch milliseconds or seconds).
+    public static func formatQuotaResetHint(from responseBody: Data, timeZone: TimeZone = .current) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: responseBody) as? [String: Any],
+              let errObj = json["error"] as? [String: Any],
+              let meta = errObj["metadata"] as? [String: Any],
+              let headers = meta["headers"] as? [String: Any] else {
+            return nil
+        }
+        let rawReset: Double? = {
+            for (k, v) in headers where k.caseInsensitiveCompare("X-RateLimit-Reset") == .orderedSame {
+                if let s = v as? String, let d = Double(s) { return d }
+                if let n = v as? NSNumber { return n.doubleValue }
+            }
+            return nil
+        }()
+        guard let rawReset, rawReset > 1_000_000_000 else { return nil }
+        let epochSeconds = rawReset > 10_000_000_000 ? (rawReset / 1000.0) : rawReset
+        let resetDate = Date(timeIntervalSince1970: epochSeconds)
+        let formatter = DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return "resets at \(formatter.string(from: resetDate))"
+    }
+
+    /// Optimal capture-resolution tuning for different model deployment classes so local MLX/Ollama
+    /// models stay fast without degrading cloud flagship legibility.
+    public static func recommendedLocalCaptureDimension(
+        baseURL: String,
+        model: String,
+        userConfiguredMaxDimension: Int
+    ) -> (maxDimension: Int, jpegQuality: Double) {
+        let lowerURL = baseURL.lowercased()
+        let lowerModel = model.lowercased()
+        let isLocalInference = (lowerURL.contains("127.0.0.1") || lowerURL.contains("localhost"))
+            && !lowerModel.hasPrefix("gemini-")
+            && !lowerModel.hasPrefix("claude-")
+            && !lowerModel.hasPrefix("gpt-")
+        if isLocalInference {
+            return (min(userConfiguredMaxDimension, 1024), 0.62)
+        }
+        return (userConfiguredMaxDimension, 0.68)
+    }
+
     /// Compact system-prompt contract injected when a model runs in prompt-emulated tool mode
     /// (without wire `tools` JSON schema), ensuring any vision LLM can still drive the Mac cleanly.
     public static func promptToolEmulationInstructions() -> String {

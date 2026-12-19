@@ -317,11 +317,19 @@ public final class WebSocketLogModel {
         publishConnectionState()
     }
 
-    /// Configures `SlowConnectionDetector` thresholds to match the active transport mode:
-    /// tight (`3s/6s`) for low-latency native Realtime WebSocket voice, or relaxed (`18s/35s`)
-    /// for HTTP multimodal vision/reasoning models.
-    public func configureConnectionThresholds(isRealtime: Bool) {
-        let target: SlowConnectionDetector.Thresholds = isRealtime ? .realtimeVoice : .visionTurn
+    /// Configures `SlowConnectionDetector` thresholds to match the active transport & model class:
+    /// tight (`3s/6s`) for low-latency native Realtime WebSocket voice, relaxed (`18s/35s`) for
+    /// cloud HTTP vision/reasoning models, or extended (`50s/95s`) for on-device local MLX/Ollama models.
+    /// Deliberately resets previous-transport samples so stale latency never lingers across mode switches.
+    public func configureConnectionThresholds(isRealtime: Bool, isLocalOnDeviceModel: Bool = false) {
+        let target: SlowConnectionDetector.Thresholds
+        if isRealtime {
+            target = .realtimeVoice
+        } else if isLocalOnDeviceModel {
+            target = .localModel
+        } else {
+            target = .visionTurn
+        }
         if connectionDetector.thresholds != target {
             connectionDetector.thresholds = target
             connectionDetector.reset()

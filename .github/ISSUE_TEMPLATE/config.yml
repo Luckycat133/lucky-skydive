@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Model Combinations & Recipes Guide
+    url: https://github.com/Luckycat133/lucky-skydive/blob/main/docs/MODEL_COMBOS.md
+    about: Check verified local MLX, Ollama, OpenRouter :free, and BYOK model stacks
+  - name: Architecture & Contributing Guide
+    url: https://github.com/Luckycat133/lucky-skydive/blob/main/CONTRIBUTING.md
+    about: Local build, persistent signing, and PR guidelines

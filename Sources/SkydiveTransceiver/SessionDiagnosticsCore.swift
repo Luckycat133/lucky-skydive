@@ -179,7 +179,7 @@ public struct SlowConnectionDetector: Hashable, Sendable {
             spikeFactor: 3.0
         )
 
-        /// Relaxed thresholds for HTTP multimodal vision/reasoning models (Gemini, Qwen-4, Claude, OpenRouter)
+        /// Relaxed thresholds for HTTP multimodal vision/reasoning models (Gemini, Claude, OpenRouter)
         /// where 6–15s per reasoning turn is normal and must not trigger false "Slow connection" alerts.
         public static let visionTurn = Thresholds(
             modelDegradedMs: 18_000,
@@ -189,6 +189,18 @@ public struct SlowConnectionDetector: Hashable, Sendable {
             rttDegradedMs: 400,
             rttSlowMs: 1_000,
             spikeFactor: 4.0
+        )
+
+        /// Extended thresholds for on-device local MLX / Ollama / llama.cpp multimodal models
+        /// (e.g. 27B–35B Qwen-4 running locally on Apple Silicon) where 20–40s per visual turn is expected.
+        public static let localModel = Thresholds(
+            modelDegradedMs: 50_000,
+            modelSlowMs: 95_000,
+            turnDegradedMs: 65_000,
+            turnSlowMs: 120_000,
+            rttDegradedMs: 1_000,
+            rttSlowMs: 2_500,
+            spikeFactor: 4.5
         )
 
         func limits(for kind: SampleKind) -> (degraded: Double, slow: Double) {
