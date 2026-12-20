@@ -1,4 +1,5 @@
 import AVFoundation
+import DesktopControl
 import Foundation
 import SkydiveSupport
 import SkydiveTransceiver
@@ -208,6 +209,69 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(maxAbs, 1000, "10-channel VPIO downmix must NOT silently zero out PCM16 samples")
+    }
+
+    func testASRContextBiasFillerGuardElementIDClickManageAppAndStallDetector() {
+        // 1. ASR domain vocabulary context prompt
+        let ctx = LocalVoiceCommitPolicy.buildASRContextPrompt(
+            runningAppsSummary: "Gemini Web Studio (com.gemini.studio) [frontmost], Antigravity, Blender",
+            activeWindowTitle: "GEMINI-4-NEON Logs",
+            activeModelName: "gemini-4-helium"
+        )
+        XCTAssertTrue(ctx.contains("Gemini Web Studio"))
+        XCTAssertTrue(ctx.contains("Antigravity"))
+        XCTAssertTrue(ctx.contains("Blender"))
+        XCTAssertTrue(ctx.contains("gemini-4-helium"))
+
+        // 2. Meaningless 1-char voice filler guard (preserves real stop commands)
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("一"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("嗯。"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("uh"))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("停"))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("打开终端"))
+
+        // 3. Direct AX element_id click & atomic relaunch/quit parsing
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "click_mouse", arguments: ["element_id": 42, "button": "left"]),
+            .clickElement(id: 42, button: .left, count: .single)
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "focus_app", arguments: ["name": "Gemini", "action": "relaunch"]),
+            .manageApp(name: "Gemini", operation: .relaunch)
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "focus_app", arguments: ["name": "Gemini", "action": "quit"]),
+            .manageApp(name: "Gemini", operation: .quit)
+        )
+
+        // 4. Post-action visual/AX stall detector
+        var detector = ActionStallDetector()
+        let frameA = Data(repeating: 0xAA, count: 4096)
+        let frameB = Data(repeating: 0x55, count: 5120)
+        let fpA = ActionStallDetector.StateFingerprint(
+            appBundleOrName: "com.google.Chrome",
+            windowTitle: "Docs",
+            focusedElement: "Search",
+            jpegData: frameA
+        )
+        let fpB = ActionStallDetector.StateFingerprint(
+            appBundleOrName: "com.google.Chrome",
+            windowTitle: "Settings",
+            focusedElement: "Save",
+            jpegData: frameB
+        )
+        detector.recordAction(summary: "left click (400, 300)", preState: fpA)
+        let firstStall = detector.evaluateNewObservation(fpA)
+        XCTAssertNotNil(firstStall)
+        XCTAssertTrue(firstStall?.contains("did not visibly change") == true)
+
+        detector.recordAction(summary: "left click (400, 300)", preState: fpA)
+        let secondStall = detector.evaluateNewObservation(fpA)
+        XCTAssertNotNil(secondStall)
+        XCTAssertTrue(secondStall?.contains("Stall warning") == true)
+
+        detector.recordAction(summary: "hotkey(cmd+s)", preState: fpA)
+        XCTAssertNil(detector.evaluateNewObservation(fpB))
     }
 
     func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {

@@ -110,10 +110,15 @@ public final class DesktopSession {
     private let guardianClient = GuardianDecisionClient()
     let localASRClient = LocalQwenASRClient()
     let appleSpeechRecognizer = AppleOfflineSpeechRecognizer()
-    let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
+    let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: LocalVoiceASRSettings.defaultSilenceCommitMs)
     let localSpeaker = LocalVoiceSpeaker()
     private let metadataBuilder = PromptMetadataBuilder()
     public let borrowedFocus = BorrowedFocusController()
+    public private(set) var isPushToTalkKeyHeld: Bool = false
+    private var pushToTalkGlobalMonitor: Any?
+    private var pushToTalkLocalMonitor: Any?
+    private var pendingVoiceUtterances: [(pcm: Data, sampleRate: Int, generation: UInt64)] = []
+    private var voiceTranscriptionWorkerTask: Task<Void, Never>?
 
     var taskStore: TaskStore?
     private var visionClient: VisionTurnClient?
@@ -145,6 +150,9 @@ public final class DesktopSession {
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
     private var latestAXContext: String = ""
+    private var latestAXElementsByID: [Int: CGRect] = [:]
+    private var lastTaskCompletedAt: Date?
+    private var lastTaskEndedCleanly: Bool = true
     private var queuedTaskAttachments: [Int: [ComposerAttachment]] = [:]
     private var accumulatedCachedTokens: Int = 0
     private var accumulatedActiveSeconds: TimeInterval = 0
@@ -194,6 +202,65 @@ public final class DesktopSession {
         audioEngine.meter.updatePreset(preferences.blossomTiming)
         audioEngine.meter.setSpeechThreshold(preferences.localVoiceASR.vadSpeechThreshold)
         utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
+        updatePushToTalkMonitors()
+    }
+
+    private func updatePushToTalkMonitors() {
+        let shouldMonitor = preferences.localVoiceASR.enabled && preferences.localVoiceASR.pushToTalkEnabled
+        if shouldMonitor {
+            guard pushToTalkGlobalMonitor == nil else { return }
+            let handler: @MainActor (NSEvent) -> Void = { [weak self] event in
+                self?.handlePushToTalkFlagsChanged(event)
+            }
+            pushToTalkGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
+                Task { @MainActor in handler(event) }
+            }
+            pushToTalkLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+                Task { @MainActor in handler(event) }
+                return event
+            }
+        } else {
+            if let g = pushToTalkGlobalMonitor { NSEvent.removeMonitor(g); pushToTalkGlobalMonitor = nil }
+            if let l = pushToTalkLocalMonitor { NSEvent.removeMonitor(l); pushToTalkLocalMonitor = nil }
+            isPushToTalkKeyHeld = false
+        }
+    }
+
+    private func handlePushToTalkFlagsChanged(_ event: NSEvent) {
+        // Right Option key (`kVK_RightOption` = 61) for Hold-to-Talk without conflicting with Left Option shortcuts
+        guard event.keyCode == 61 else { return }
+        let optionDown = event.modifierFlags.contains(.option)
+        if optionDown && !isPushToTalkKeyHeld {
+            isPushToTalkKeyHeld = true
+            localSpeaker.stop()
+            if !isVoiceActive {
+                startLocalQwenVoiceMode()
+            } else {
+                utteranceAccumulator.reset()
+            }
+        } else if !optionDown && isPushToTalkKeyHeld {
+            isPushToTalkKeyHeld = false
+            if isVoiceActive && isLocalVoiceMode, let flushed = utteranceAccumulator.flushIfSpeech() {
+                enqueueLocalVoiceUtterance(pcm: flushed, sampleRate: 16_000, generation: localVoiceGeneration)
+            }
+        }
+    }
+
+    func enqueueLocalVoiceUtterance(pcm: Data, sampleRate: Int, generation: UInt64) {
+        pendingVoiceUtterances.append((pcm, sampleRate, generation))
+        guard voiceTranscriptionWorkerTask == nil else { return }
+        voiceTranscriptionWorkerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.voiceTranscriptionWorkerTask = nil }
+            while !self.pendingVoiceUtterances.isEmpty {
+                let next = self.pendingVoiceUtterances.removeFirst()
+                await self.handleLocalVoiceUtterance(
+                    next.pcm,
+                    sampleRate: next.sampleRate,
+                    capturedVoiceGeneration: next.generation
+                )
+            }
+        }
     }
 
     private func wireSubsystems() {
@@ -276,14 +343,15 @@ public final class DesktopSession {
             guard let self else { return }
             Task { @MainActor in
                 if self.isLocalVoiceMode {
-                    guard !self.isTranscribingLocalVoice else { return }
                     let capturedGen = self.localVoiceGeneration
-                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: isSpeaking) {
-                        await self.handleLocalVoiceUtterance(
-                            completedPCM,
-                            sampleRate: rate,
-                            capturedVoiceGeneration: capturedGen
-                        )
+                    let effectiveSpeaking: Bool
+                    if self.preferences.localVoiceASR.pushToTalkEnabled {
+                        effectiveSpeaking = self.isPushToTalkKeyHeld
+                    } else {
+                        effectiveSpeaking = isSpeaking
+                    }
+                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: effectiveSpeaking) {
+                        self.enqueueLocalVoiceUtterance(pcm: completedPCM, sampleRate: rate, generation: capturedGen)
                     }
                 } else {
                     await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
@@ -555,6 +623,7 @@ public final class DesktopSession {
 
         if let active = activeTask {
             activeTask = nil
+            lastTaskEndedCleanly = false
             Task {
                 try? await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
                 await reloadTasksAndNotes()
@@ -955,12 +1024,24 @@ public final class DesktopSession {
             thumbnailJPEG: firstAttachmentThumb
         )
 
+        let shouldResetStaleHistory: Bool = {
+            if !lastTaskEndedCleanly { return true }
+            if let lastDone = lastTaskCompletedAt, Date().timeIntervalSince(lastDone) > 180 {
+                return true
+            }
+            return false
+        }()
+
         let client: VisionTurnClient
-        if let existingClient = self.visionClient, existingClient.matches(profile: profile, apiKey: apiKey), existingTask == nil {
+        if !shouldResetStaleHistory,
+           let existingClient = self.visionClient,
+           existingClient.matches(profile: profile, apiKey: apiKey),
+           existingTask == nil {
             client = existingClient
         } else {
             client = VisionTurnClient(profile: profile, apiKey: apiKey)
             self.visionClient = client
+            lastTaskEndedCleanly = true
         }
         steeringMailbox.clear()
         pendingRegionCropAttachments.removeAll()
@@ -1038,6 +1119,7 @@ public final class DesktopSession {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
             var loggedModelFallback = false
+            var stallDetector = ActionStallDetector()
 
             for step in 1...max(1, profile.maxStepsPerTurn) {
                 if Task.isCancelled { break }
@@ -1105,7 +1187,23 @@ public final class DesktopSession {
                     ? axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
+                latestAXElementsByID = axPresentation.elementsByID
                 let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
+
+                let currentFingerprint = ActionStallDetector.StateFingerprint(
+                    appBundleOrName: axPresentation.focus?.bundleIdentifier ?? axPresentation.focus?.applicationName ?? "",
+                    windowTitle: axPresentation.focus?.windowTitle ?? "",
+                    focusedElement: axPresentation.focus?.focusedElementTitle ?? "",
+                    jpegData: frame.jpegData
+                )
+                if let stallHint = stallDetector.evaluateNewObservation(currentFingerprint) {
+                    if let existingPrompt = stepPrompt, !existingPrompt.isEmpty {
+                        stepPrompt = "\(existingPrompt)\n\n\(stallHint)"
+                    } else {
+                        stepPrompt = stallHint
+                    }
+                    log.append(channel: .system, title: "Post-action stall check", detail: stallHint)
+                }
 
                 let memoryText = await memorySummaryTask
                 desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
@@ -1380,6 +1478,9 @@ public final class DesktopSession {
                     }
                 }
                 if needsDesktopSettle {
+                    if let lastMutating = executedActions.last(where: { SafetyGuardian.isMutatingAction($0) }) {
+                        stallDetector.recordAction(summary: lastMutating.humanSummary, preState: currentFingerprint)
+                    }
                     try await Task.sleep(for: .milliseconds(140))
                 }
             }
@@ -1444,6 +1545,8 @@ public final class DesktopSession {
             }
         }
         activeTask = nil
+        lastTaskCompletedAt = Date()
+        lastTaskEndedCleanly = true
         await reloadTasksAndNotes()
 
         // Optional local spoken summary when using Qwen ASR Voice Mode
@@ -1552,7 +1655,19 @@ public final class DesktopSession {
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
-        if case .inspectRegion(let rx, let ry, let rw, let rh) = action {
+        // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) to exact picture center
+        var effectiveAction = action
+        if case .clickElement(let elementID, let button, let count) = action {
+            guard let rect = latestAXElementsByID[elementID] else {
+                let msg = "Element [\(elementID)] was not found in the current Accessibility tree. Check the latest Accessibility context or use (x, y) coordinates."
+                log.append(channel: .error, title: action.humanSummary, detail: msg)
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+            }
+            let center = CGPoint(x: rect.midX.rounded(), y: rect.midY.rounded())
+            effectiveAction = .click(button: button, count: count, point: center)
+        }
+
+        if case .inspectRegion(let rx, let ry, let rw, let rh) = effectiveAction {
             let msg = handleInspectRegion(
                 pictureRect: CGRect(x: rx, y: ry, width: rw, height: rh),
                 latestFrame: latestFrame
@@ -1562,7 +1677,7 @@ public final class DesktopSession {
         }
 
         // If click targets a bottom multi-display thumbnail slot, switch active display smoothly
-        if case .click(_, _, let maybePt) = action,
+        if case .click(_, _, let maybePt) = effectiveAction,
            let pt = maybePt,
            let slot = latestFrame?.multiDisplayLayout?.hitTestThumbnail(atPicturePoint: pt) {
             // Temporary 15 s peek — never overwrites the user's permanent preferred display.
@@ -1577,7 +1692,7 @@ public final class DesktopSession {
 
         // Two-Layer Safety Guardian evaluation (only flash safety status when Layer 2 LLM will actually run)
         let willCallLLMGuardian = SafetyGuardian.shouldInvokeSemanticGuardian(
-            action: action,
+            action: effectiveAction,
             focus: focus,
             accessibilityContext: latestAXContext,
             strictness: preferences.safetyStrictness,
@@ -1590,7 +1705,7 @@ public final class DesktopSession {
         // Dedicated Guardian credential — never the main provider's key.
         let guardianKey = preferences.guardianAPIKey()
         let assessment = await guardianClient.assess(
-            action: action,
+            action: effectiveAction,
             userGoal: currentGoalPrompt,
             focus: focus,
             accessibilityContext: latestAXContext,
@@ -1616,7 +1731,7 @@ public final class DesktopSession {
 
         if assessment.verdict == .requiresApproval {
             statusHeadline = "Safety check required…"
-            let previewJPEG = makeGuardianPreviewCrop(for: action, latestFrame: latestFrame)
+            let previewJPEG = makeGuardianPreviewCrop(for: effectiveAction, latestFrame: latestFrame)
             let enriched = assessment.withTargetEvidence(
                 appName: focus?.applicationName,
                 previewJPEG: previewJPEG
@@ -1632,14 +1747,29 @@ public final class DesktopSession {
             return ActionOutcome(message: "Blocked by safety guardian: \(assessment.reason)", didStop: false, stopSummary: nil)
         }
 
+        if case .manageApp(let appName, let op) = effectiveAction {
+            statusHeadline = effectiveAction.humanSummary
+            let msg: String
+            switch op {
+            case .focus:
+                msg = await MacAppFocusController.focusApplication(named: appName)
+            case .relaunch:
+                msg = await MacAppFocusController.manageApplication(named: appName, quitOnly: false)
+            case .quit:
+                msg = await MacAppFocusController.manageApplication(named: appName, quitOnly: true)
+            }
+            log.append(channel: .command, title: effectiveAction.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
         let resolvedAction: DesktopAction
-        if case .draw(var drawing) = action {
+        if case .draw(var drawing) = effectiveAction {
             if drawing.pictureSize == nil {
                 drawing.pictureSize = latestFrame?.primaryViewportSize ?? desktopInput.pictureSize
             }
             resolvedAction = .draw(drawing)
         } else {
-            resolvedAction = action
+            resolvedAction = effectiveAction
         }
 
         let startTs = SessionTimestamp()

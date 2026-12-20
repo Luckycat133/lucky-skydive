@@ -212,8 +212,10 @@ public enum SafetyGuardian {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
              .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
             return false
-        case .click, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
+        case .click, .clickElement, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
             return true
+        case .manageApp(_, let op):
+            return op != .focus
         }
     }
 
@@ -306,6 +308,19 @@ public enum SafetyGuardian {
                 }
             }
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive app switch")
+        case .manageApp(let appName, let op):
+            if op == .focus {
+                return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive app switch")
+            }
+            if strictness == .strict {
+                return GuardianAssessment(
+                    verdict: .requiresApproval,
+                    actionSummary: summary,
+                    reason: "Strict safety mode requires confirmation before \(op.rawValue)ing \"\(appName)\".",
+                    riskCategory: "app_lifecycle"
+                )
+            }
+            return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Graceful app \(op.rawValue)")
         default:
             break
         }

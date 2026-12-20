@@ -230,7 +230,7 @@ public final class DesktopInput: @unchecked Sendable {
         case .clearAnnotations(let id):
             onClearAnnotations?(id)
 
-        case .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
+        case .task, .vfs, .stop, .switchDisplay, .focusApp, .manageApp, .clickElement, .inspectRegion:
             break
         }
     }

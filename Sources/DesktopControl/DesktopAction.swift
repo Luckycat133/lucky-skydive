@@ -219,9 +219,16 @@ public enum TaskCommandKind: Codable, Hashable, Sendable {
     case stop(reason: String, isSuccess: Bool)
 }
 
+public enum AppLifecycleOperation: String, Codable, Hashable, Sendable {
+    case focus
+    case relaunch
+    case quit
+}
+
 public enum DesktopAction: Equatable, Sendable {
     case move(point: CGPoint, speed: Double?)
     case click(button: MouseButtonKind, count: ClickCountKind, point: CGPoint?)
+    case clickElement(id: Int, button: MouseButtonKind, count: ClickCountKind)
     case drag(from: CGPoint, to: CGPoint, waypoints: [CGPoint], button: MouseButtonKind, speed: Double?)
     case scroll(deltaY: Int32, deltaX: Int32, at: CGPoint?)
     case press(key: String)
@@ -239,6 +246,7 @@ public enum DesktopAction: Equatable, Sendable {
     case clearAnnotations(id: String?)
     case switchDisplay(identifier: String)
     case focusApp(name: String)
+    case manageApp(name: String, operation: AppLifecycleOperation)
     case inspectRegion(x: Double, y: Double, width: Double, height: Double)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
@@ -250,6 +258,8 @@ public enum DesktopAction: Equatable, Sendable {
         case .click(let btn, let cnt, let pt):
             let pos = pt.map { "(\(Int($0.x)), \(Int($0.y)))" } ?? "here"
             return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click \(pos)"
+        case .clickElement(let id, let btn, let cnt):
+            return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click element [\(id)]"
         case .drag(let from, let to, _, _, _):
             return "drag (\(Int(from.x)),\(Int(from.y))) → (\(Int(to.x)),\(Int(to.y)))"
         case .scroll(let dy, let dx, _):
@@ -269,6 +279,7 @@ public enum DesktopAction: Equatable, Sendable {
         case .clearAnnotations(let id): return id.map { "clearAnnotation(\($0))" } ?? "clearAnnotations"
         case .switchDisplay(let id): return "switchDisplay(\(id))"
         case .focusApp(let name): return "focusApp(\"\(name)\")"
+        case .manageApp(let name, let op): return "\(op.rawValue)App(\"\(name)\")"
         case .inspectRegion(let x, let y, let w, let h):
             return "inspectRegion(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
         case .task(let t): return "task(\(t))"
@@ -434,9 +445,15 @@ public enum DesktopCommandParser {
             guard let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) else { return nil }
             return .move(point: CGPoint(x: x, y: y), speed: doubleVal(arguments["speed"]))
 
-        case "click_mouse", "click":
+        case "click_mouse", "click", "click_element":
             let btn = MouseButtonKind(rawValue: (arguments["button"] as? String)?.lowercased() ?? "left") ?? .left
             let cnt = ClickCountKind(rawValue: (arguments["click_type"] as? String)?.lowercased() ?? "single") ?? .single
+            if let eid = doubleVal(arguments["element_id"] ?? arguments["ax_id"] ?? (name == "click_element" ? arguments["id"] : nil)) {
+                let intID = Int(eid.rounded())
+                if intID > 0 {
+                    return .clickElement(id: intID, button: btn, count: cnt)
+                }
+            }
             let pt: CGPoint?
             if let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) {
                 pt = CGPoint(x: x, y: y)
@@ -568,7 +585,7 @@ public enum DesktopCommandParser {
             }
             return .switchDisplay(identifier: id)
 
-        case "focus_app", "activate_app", "open_app", "switch_app":
+        case "focus_app", "activate_app", "open_app", "switch_app", "relaunch_app", "quit_app":
             let appName = (arguments["app"] as? String)
                 ?? (arguments["name"] as? String)
                 ?? (arguments["app_name"] as? String)
@@ -577,6 +594,13 @@ public enum DesktopCommandParser {
                 ?? ""
             let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
+            let rawOp = (arguments["action"] as? String)?.lowercased()
+            if name == "relaunch_app" || rawOp == "relaunch" || rawOp == "restart" {
+                return .manageApp(name: trimmed, operation: .relaunch)
+            }
+            if name == "quit_app" || rawOp == "quit" || rawOp == "close" {
+                return .manageApp(name: trimmed, operation: .quit)
+            }
             return .focusApp(name: trimmed)
 
         case "inspect_region", "zoom_region", "crop_region":

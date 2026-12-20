@@ -127,6 +127,70 @@ public enum MacAppFocusController {
         return "App \"\(raw)\" was not found among running or installed apps. Currently running: \(available)."
     }
 
+    /// Gracefully quits a running macOS application (never force-kills) and optionally relaunches it
+    /// in one atomic tool call, avoiding multi-turn Cmd+Q + wait + reopen round-trips.
+    public static func manageApplication(named query: String, quitOnly: Bool) async -> String {
+        let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "Error: app name was empty." }
+        let needle = raw.lowercased()
+        let selfBundle = Bundle.main.bundleIdentifier
+
+        let regularApps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.bundleIdentifier != selfBundle
+        }
+        let target = regularApps
+            .map({ ($0, matchScore(queryLower: needle, name: $0.localizedName, bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL)) })
+            .filter({ $0.1 > 0 })
+            .max(by: { $0.1 < $1.1 })?.0
+
+        guard let target else {
+            if quitOnly {
+                return "App \"\(raw)\" is not currently running."
+            }
+            return await focusApplication(named: raw)
+        }
+
+        let displayName = target.localizedName ?? raw
+        let bundleURL = target.bundleURL
+        let bundleID = target.bundleIdentifier
+        let pid = target.processIdentifier
+
+        _ = target.terminate()
+        // Wait up to 3.0s for graceful termination (so unsaved-document sheets can abort safely)
+        var terminated = false
+        for _ in 0..<30 {
+            if target.isTerminated || NSRunningApplication(processIdentifier: pid) == nil {
+                terminated = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+
+        if !terminated {
+            return "Requested graceful quit for \(displayName), but it is still open (it may have an unsaved changes dialog — check the screenshot)."
+        }
+
+        if quitOnly {
+            return "OK: gracefully quit \(displayName)."
+        }
+
+        if let bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            do {
+                let relaunched = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
+                try? await Task.sleep(for: .milliseconds(350))
+                return "OK: quit and relaunched \(relaunched.localizedName ?? displayName)."
+            } catch {
+                return "Quit \(displayName), but failed to relaunch: \(error.localizedDescription)"
+            }
+        }
+        if let bundleID {
+            return await focusApplication(named: bundleID)
+        }
+        return await focusApplication(named: displayName)
+    }
+
     public static func matchScore(
         queryLower needle: String,
         name rawName: String?,

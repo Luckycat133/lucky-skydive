@@ -37,11 +37,20 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
     public let text: String
     public let focus: FocusedAppSnapshot?
     public let nodeCount: Int
+    /// Map of rendered Accessibility node `[id]` to its bounding rect (in picture pixels when
+    /// `pictureMapping` is supplied, or desktop points otherwise) for direct `element_id` clicking.
+    public let elementsByID: [Int: CGRect]
 
-    public init(text: String, focus: FocusedAppSnapshot?, nodeCount: Int) {
+    public init(
+        text: String,
+        focus: FocusedAppSnapshot?,
+        nodeCount: Int,
+        elementsByID: [Int: CGRect] = [:]
+    ) {
         self.text = text
         self.focus = focus
         self.nodeCount = nodeCount
+        self.elementsByID = elementsByID
     }
 }
 
@@ -455,21 +464,32 @@ public final class UIElementTreeInspector {
             lines.append("SecureInput: ACTIVE (password/sensitive field focused)")
         }
 
+        var elementsByID: [Int: CGRect] = [:]
         if let root = pruned {
             lines.append("Elements:")
-            renderLines(node: root, indent: 0, pictureMapping: pictureMapping, into: &lines)
+            renderLines(node: root, indent: 0, pictureMapping: pictureMapping, into: &lines, elementsByID: &elementsByID)
         }
 
         var full = lines.joined(separator: "\n")
         if full.count > limits.maxCharacters {
             full = String(full.prefix(limits.maxCharacters)) + "\n... [truncated]"
         }
-        let presentation = AccessibilityTreePresentation(text: full, focus: focus, nodeCount: nextID - 1)
+        let presentation = AccessibilityTreePresentation(
+            text: full,
+            focus: focus,
+            nodeCount: nextID - 1,
+            elementsByID: elementsByID
+        )
         if pictureMapping == nil {
             cache.store(presentation, for: cacheKey)
         }
         return presentation
     }
+
+    /// Non-actionable macOS chrome roles that bloat Accessibility trees without aiding clicking.
+    private static let ignoredChromeRoles: Set<String> = [
+        "AXScrollBar", "AXValueIndicator", "AXIncrementor", "AXSplitter", "AXGrowArea", "AXMatte"
+    ]
 
     private func buildNode(
         element: AXUIElement,
@@ -480,6 +500,9 @@ public final class UIElementTreeInspector {
         guard depth <= limits.maxDepth, nextID <= limits.maxNodes else { return nil }
 
         let role = FocusTracker.axString(element, attribute: kAXRoleAttribute as CFString) ?? "AXUnknown"
+        if Self.ignoredChromeRoles.contains(role) {
+            return nil
+        }
         let subrole = FocusTracker.axString(element, attribute: kAXSubroleAttribute as CFString)
         let title = FocusTracker.axString(element, attribute: kAXTitleAttribute as CFString)
             ?? FocusTracker.axString(element, attribute: kAXDescriptionAttribute as CFString)
@@ -556,7 +579,8 @@ public final class UIElementTreeInspector {
         node: UIElementRenderNode,
         indent: Int,
         pictureMapping: AXPictureMapping?,
-        into lines: inout [String]
+        into lines: inout [String],
+        elementsByID: inout [Int: CGRect]
     ) {
         let pad = String(repeating: "  ", count: min(indent, 6))
         var parts: [String] = ["[\(node.id)] \(node.role.replacingOccurrences(of: "AX", with: ""))"]
@@ -568,6 +592,7 @@ public final class UIElementTreeInspector {
         }
         if let rawFrame = node.frame, rawFrame.width > 1, rawFrame.height > 1 {
             let f = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
+            elementsByID[node.id] = f
             parts.append("center=(\(Int(f.midX.rounded())),\(Int(f.midY.rounded()))) size=\(Int(f.width.rounded()))x\(Int(f.height.rounded()))")
         }
         if node.isFocused { parts.append("[FOCUSED]") }
@@ -575,7 +600,7 @@ public final class UIElementTreeInspector {
 
         lines.append(pad + parts.joined(separator: " "))
         for child in node.children {
-            renderLines(node: child, indent: indent + 1, pictureMapping: pictureMapping, into: &lines)
+            renderLines(node: child, indent: indent + 1, pictureMapping: pictureMapping, into: &lines, elementsByID: &elementsByID)
         }
     }
 }

@@ -281,6 +281,16 @@ extension DesktopSession {
             return
         }
 
+        if LocalVoiceCommitPolicy.isMeaninglessVoiceFiller(trimmed) {
+            log.append(
+                channel: .system,
+                title: "Ignored short voice filler",
+                detail: "Filtered non-command filler: “\(trimmed)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
         let wakeWord = preferences.localVoiceASR.wakeWord
         guard let filtered = LocalVoiceCommitPolicy.applyWakeWordFilter(
             transcript: trimmed,
@@ -322,11 +332,16 @@ extension DesktopSession {
         }
 
         do {
+            let asrContextPrompt = LocalVoiceCommitPolicy.buildASRContextPrompt(
+                runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary(),
+                activeWindowTitle: FocusTracker.captureCurrentFocus()?.windowTitle,
+                activeModelName: preferences.activeProfile.model
+            )
             let transcript = try await localASRClient.transcribe(
                 pcm16Data: pcm16Data,
                 sampleRate: sampleRate,
                 settings: preferences.localVoiceASR,
-                contextPrompt: ""
+                contextPrompt: asrContextPrompt
             )
             let teardownValid = manualFlushTeardownGeneration.map {
                 teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)

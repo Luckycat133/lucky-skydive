@@ -468,24 +468,55 @@ private struct LocalMacSettingsTab: View {
                     }
 
                     LabeledContent("Near-Field Voice Threshold") {
-                        HStack {
-                            Slider(
-                                value: Binding(
-                                    get: { Double(session.preferences.localVoiceASR.vadSpeechThreshold) },
-                                    set: {
-                                        session.preferences.localVoiceASR.vadSpeechThreshold = LocalVoiceASRSettings.clampVadSpeechThreshold(Float($0))
-                                        session.applyPreferencesToSubsystems()
-                                    }
-                                ),
-                                in: 0.02...0.35,
-                                step: 0.005
-                            )
-                            .frame(width: 190)
-                            Text(String(format: "%.3f", session.preferences.localVoiceASR.vadSpeechThreshold))
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 48, alignment: .trailing)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            HStack {
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(session.preferences.localVoiceASR.vadSpeechThreshold) },
+                                        set: {
+                                            session.preferences.localVoiceASR.vadSpeechThreshold = LocalVoiceASRSettings.clampVadSpeechThreshold(Float($0))
+                                            session.applyPreferencesToSubsystems()
+                                        }
+                                    ),
+                                    in: 0.02...0.35,
+                                    step: 0.005
+                                )
+                                .frame(width: 190)
+                                Text(String(format: "%.3f", session.preferences.localVoiceASR.vadSpeechThreshold))
+                                    .font(.caption.monospacedDigit())
+                                    .frame(width: 48, alignment: .trailing)
+                            }
+                            // Live mic level bar with threshold marker so users can calibrate desk/room mics visually
+                            GeometryReader { geo in
+                                let width = geo.size.width
+                                let levelFrac = CGFloat(min(1.0, max(0.0, session.speechLevel)))
+                                let thresholdFrac = CGFloat(min(1.0, max(0.0, session.preferences.localVoiceASR.vadSpeechThreshold)))
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.10))
+                                    Capsule()
+                                        .fill(session.isUserSpeaking ? Color.green : Color.accentColor.opacity(0.55))
+                                        .frame(width: max(2, width * levelFrac))
+                                    Rectangle()
+                                        .fill(Color.orange)
+                                        .frame(width: 2, height: 10)
+                                        .offset(x: max(0, min(width - 2, width * thresholdFrac)))
+                                }
+                            }
+                            .frame(width: 244, height: 8)
                         }
                     }
+
+                    Toggle(
+                        "Push-to-Talk (Hold Right Option ⌥ to Speak)",
+                        isOn: Binding(
+                            get: { session.preferences.localVoiceASR.pushToTalkEnabled },
+                            set: {
+                                session.preferences.localVoiceASR.pushToTalkEnabled = $0
+                                session.applyPreferencesToSubsystems()
+                            }
+                        )
+                    )
 
                     LabeledContent("Pause Before Sending") {
                         HStack {

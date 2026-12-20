@@ -369,3 +369,90 @@ public struct VoiceToolQueueState: Sendable {
         completedOutputsInBatch = 0
     }
 }
+
+// MARK: - 6. ActionStallDetector
+
+/// Lightweight post-action visual/AX change detector inspired by OSWorld & Anthropic Computer Use.
+/// Tracks consecutive mutating actions against screen + Accessibility fingerprints and emits a
+/// corrective hint whenever an action leaves the UI visibly unchanged, preventing blind retry loops.
+public struct ActionStallDetector: Sendable {
+    public struct StateFingerprint: Equatable, Sendable {
+        public let appBundleOrName: String
+        public let windowTitle: String
+        public let focusedElement: String
+        public let jpegSampleHash: Int
+
+        public init(
+            appBundleOrName: String,
+            windowTitle: String,
+            focusedElement: String,
+            jpegData: Data
+        ) {
+            self.appBundleOrName = appBundleOrName
+            self.windowTitle = windowTitle
+            self.focusedElement = focusedElement
+            self.jpegSampleHash = Self.sampleHash(jpegData)
+        }
+
+        private static func sampleHash(_ data: Data) -> Int {
+            var hasher = Hasher()
+            hasher.combine(data.count / 128) // coarse bucket tolerates minor JPEG jitter
+            let count = data.count
+            if count > 0 {
+                let stride = max(1, count / 64)
+                var idx = 0
+                while idx < count {
+                    hasher.combine(data[idx])
+                    idx += stride
+                }
+            }
+            return hasher.finalize()
+        }
+    }
+
+    private var previousFingerprint: StateFingerprint?
+    private var previousMutatingSummary: String?
+    private var consecutiveUnchangedCount: Int = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        previousFingerprint = nil
+        previousMutatingSummary = nil
+        consecutiveUnchangedCount = 0
+    }
+
+    /// Records the pre-action visual/AX state and the executed mutating action summary.
+    public mutating func recordAction(summary: String, preState: StateFingerprint) {
+        previousMutatingSummary = summary
+        previousFingerprint = preState
+    }
+
+    /// Compares the newly captured step state against the pre-action state and returns a corrective
+    /// observation string if the UI did not visibly change (or repeats unchanged).
+    public mutating func evaluateNewObservation(_ current: StateFingerprint) -> String? {
+        guard let prev = previousFingerprint, let lastAction = previousMutatingSummary else {
+            return nil
+        }
+        defer {
+            previousFingerprint = nil
+            previousMutatingSummary = nil
+        }
+
+        let axUnchanged = prev.appBundleOrName == current.appBundleOrName
+            && prev.windowTitle == current.windowTitle
+            && prev.focusedElement == current.focusedElement
+        let frameUnchanged = prev.jpegSampleHash == current.jpegSampleHash
+
+        if axUnchanged && frameUnchanged {
+            consecutiveUnchangedCount += 1
+            if consecutiveUnchangedCount >= 2 {
+                return "Stall warning: The screen and focused control did not change for \(consecutiveUnchangedCount) consecutive steps (last: \(lastAction)). Stop repeating this approach — use a different element_id, keyboard shortcut, scroll, or `focus_app`."
+            }
+            return "Observation: The UI did not visibly change after `\(lastAction)`. Do not blindly repeat the same coordinates — verify the target `element_id`, try a keyboard shortcut, or inspect the area."
+        } else {
+            consecutiveUnchangedCount = 0
+            return nil
+        }
+    }
+}

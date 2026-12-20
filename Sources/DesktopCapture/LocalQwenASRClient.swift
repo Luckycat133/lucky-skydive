@@ -22,6 +22,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
     public var allowAppleOfflineFallback: Bool
     public var enableVoiceProcessing: Bool
     public var wakeWord: String
+    public var pushToTalkEnabled: Bool
 
     public init(
         enabled: Bool = true,
@@ -35,7 +36,8 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         silenceCommitMs: Int = Self.defaultSilenceCommitMs,
         allowAppleOfflineFallback: Bool = Self.defaultAllowAppleOfflineFallback,
         enableVoiceProcessing: Bool = Self.defaultEnableVoiceProcessing,
-        wakeWord: String = ""
+        wakeWord: String = "",
+        pushToTalkEnabled: Bool = false
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -49,6 +51,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.allowAppleOfflineFallback = allowAppleOfflineFallback
         self.enableVoiceProcessing = enableVoiceProcessing
         self.wakeWord = wakeWord
+        self.pushToTalkEnabled = pushToTalkEnabled
     }
 
     public static func clampVadSpeechThreshold(_ value: Float) -> Float {
@@ -73,6 +76,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         case allowAppleOfflineFallback
         case enableVoiceProcessing
         case wakeWord
+        case pushToTalkEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -91,6 +95,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.allowAppleOfflineFallback = try container.decodeIfPresent(Bool.self, forKey: .allowAppleOfflineFallback) ?? Self.defaultAllowAppleOfflineFallback
         self.enableVoiceProcessing = try container.decodeIfPresent(Bool.self, forKey: .enableVoiceProcessing) ?? Self.defaultEnableVoiceProcessing
         self.wakeWord = try container.decodeIfPresent(String.self, forKey: .wakeWord) ?? ""
+        self.pushToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .pushToTalkEnabled) ?? false
     }
 }
 
@@ -211,6 +216,50 @@ public enum LocalVoiceCommitPolicy {
             }
         }
         return nil
+    }
+
+    /// Rejects meaningless 1-2 character noise hallucinations (e.g. "一", "嗯", "啊", "uh")
+    /// that often occur on ambient clicks or breaths, while ALWAYS preserving explicit stop commands ("停").
+    public static func isMeaninglessVoiceFiller(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        guard !trimmed.isEmpty else { return true }
+        if isVoiceStopCommand(trimmed) { return false }
+        let fillers: Set<String> = [
+            "一", "嗯", "啊", "哦", "呃", "哎", "诶", "唔", "嘿", "喂", "呵", "哈",
+            "嗯嗯", "啊啊", "哦哦", "uh", "um", "ah", "oh", "eh", "hm", "hmm", "mm", "mhm"
+        ]
+        return fillers.contains(trimmed)
+    }
+
+    /// Builds a compact domain-vocabulary hint for local Qwen3-ASR so macOS app names,
+    /// active window titles, and AI model names transcribe accurately instead of phonetic gibberish.
+    public static func buildASRContextPrompt(
+        runningAppsSummary: String,
+        activeWindowTitle: String?,
+        activeModelName: String
+    ) -> String {
+        var terms: [String] = [
+            "Skydive", "Antigravity", "Gemini", "Gemini Web Studio", "Claude", "Qwen", "OpenRouter"
+        ]
+        if !activeModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            terms.append(activeModelName.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let win = activeWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !win.isEmpty {
+            terms.append(String(win.prefix(48)))
+        }
+        // Extract clean display names from runningAppsSummary (strip bundle IDs in parentheses)
+        for piece in runningAppsSummary.split(separator: ",").prefix(12) {
+            let cleaned = piece
+                .replacingOccurrences(of: "[frontmost]", with: "")
+                .split(separator: "(").first.map(String.init) ?? ""
+            let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !terms.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                terms.append(trimmed)
+            }
+        }
+        return String(terms.joined(separator: ", ").prefix(360))
     }
 
     private static func normalizeForComparison(_ raw: String) -> String {

@@ -38,10 +38,10 @@ public enum SkydiveSystemPrompt {
         1. **Answer pure questions directly (0 tool calls)**: When the user only asks about what is on screen (active app, text, status, summary) and requests no action or overlay, read the Accessibility context and live screenshot and answer immediately in plain text. Do NOT call `inspect_region` or `finish_task` when the answer is already clear.
         2. **Guide visually when asked "how/where"**: When the user asks how to do something or where a control is, highlight it with `annotate_screen` (circle, box, label, platter) or `ink_stroke` instead of clicking for them, and describe its visual location naturally without quoting `(x, y)` numbers. Screen drawings and ink appear only on the user's desktop overlay and are invisible in screenshots.
         3. **Act with the fewest, most reliable macOS steps**:
-           - Use `focus_app` (by app name or bundle ID from Running macOS Apps) to bring an app forward, unminimize it, or switch Spaces — never guess Dock clicks or `Cmd+Tab`.
-           - If the target app is ALREADY shown as the frontmost `App:` in Accessibility context, NEVER waste a turn calling `focus_app` on it — execute your action immediately.
-           - Prefer native macOS shortcuts (`hotkey`: `cmd+l`, `cmd+t`, `cmd+f`, `cmd+s`, `cmd+c`, `cmd+v`, `cmd+w`, `cmd+q`) + `type_text` + `press_key` over hunting small toolbar icons.
-           - Pass `(x, y)` directly to `click_mouse` (using Accessibility `center=(x,y)` directly when available) — never spend an extra `move_mouse` turn before clicking.
+           - Use `focus_app` (by app name or bundle ID from Running macOS Apps) to bring an app forward, unminimize it, switch Spaces, or atomically `action: "relaunch"` / `action: "quit"` in ONE step — never waste 3 turns on Cmd+Q + wait + reopen when `focus_app(name: ..., action: "relaunch")` does it cleanly in one call.
+           - If the target app is ALREADY shown as the frontmost `App:` in Accessibility context and you only need to act inside it, NEVER waste a turn calling `focus_app` on it — execute your action immediately.
+           - Prefer native macOS shortcuts (`hotkey`: `cmd+l`, `cmd+t`, `cmd+f`, `cmd+s`, `cmd+c`, `cmd+v`, `cmd+w`) + `type_text` + `press_key` over hunting small toolbar icons.
+           - Prefer `click_mouse(element_id: N)` using the `[N]` ID from Accessibility context for zero-drift clicks, or pass `(x, y)` directly to `click_mouse` — never spend an extra `move_mouse` turn before clicking.
            - Batch consecutive deterministic actions in ONE turn whenever the sequence is predictable (e.g., quit & relaunch an already-frontmost app → `hotkey(["cmd","q"])`, `wait(900)`, `focus_app("<bundleID>")`; switch to another app & quit → `focus_app(...)`, `wait(250)`, `hotkey(["cmd","q"])`; click input + `type_text` + `press_key("return")`). Stop to observe a fresh screenshot only when an action opens an unknown dialog, menu, or new page.
         4. **Use `inspect_region` ONLY as a last resort**: Only zoom into a region when a specific small label or icon you actually need is genuinely unreadable in both the screenshot AND the Accessibility context. Never call it for menu bars, active app names, or window titles already reported in Accessibility context.
         5. **Verify before retrying**: Earlier commands may already have taken effect. If a previous click did not change the UI, NEVER repeat the exact same `(x, y)` blindly — check the exact Accessibility `center=(x,y)` (do not offset it) or use a keyboard shortcut (`return`/`space`).
@@ -135,8 +135,9 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "click_mouse",
-                "Click at picture coordinates (x, y) or at the current cursor location.",
+                "Click an Accessibility element by `element_id` (preferred for zero-drift accuracy), at picture coordinates (x, y), or at the current cursor location.",
                 [
+                    "element_id": ["type": "integer", "description": "Accessibility element ID [N] from Accessibility context (preferred over x/y when listed)"],
                     "x": ["type": "number"],
                     "y": ["type": "number"],
                     "button": ["type": "string", "enum": ["left", "right", "middle"]],
@@ -240,9 +241,10 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "focus_app",
-                "Bring a macOS application to the foreground (unminimizing windows, switching Spaces if needed, or launching it if not running). Match by app name or bundle identifier (e.g. 'Codex', 'com.openai.codex', 'Google Chrome', 'Finder').",
+                "Bring a macOS application to the foreground (default), or atomically `relaunch` (gracefully quit + reopen) or `quit` it in one step. Match by app name or bundle identifier (e.g. 'Gemini', 'com.google.GeminiMacOS', 'Google Chrome', 'Finder').",
                 [
-                    "name": ["type": "string", "description": "Application display name or bundle identifier"]
+                    "name": ["type": "string", "description": "Application display name or bundle identifier"],
+                    "action": ["type": "string", "enum": ["focus", "relaunch", "quit"], "description": "Lifecycle action: focus (default), relaunch (quit + reopen in one step), or quit"]
                 ],
                 ["name"]
             ),
