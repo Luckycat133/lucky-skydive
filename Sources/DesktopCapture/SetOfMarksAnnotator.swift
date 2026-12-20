@@ -27,6 +27,8 @@ public enum SetOfMarksAnnotator {
         marks: [Mark],
         secureMasks: [CGRect] = [],
         drawCoordinateGrid: Bool = false,
+        gridAxisMaxX: Int? = nil,
+        gridAxisMaxY: Int? = nil,
         jpegQuality: Double = 0.72,
         maxMarks: Int = 48
     ) -> Data {
@@ -104,20 +106,24 @@ public enum SetOfMarksAnnotator {
             }
         }
 
-        // 2. Subtle 100px coordinate ruler grid (top X + left/right Y ticks) so VLMs never drift vertically
-        // when clicking buttons in Electron/Canvas windows that lack Accessibility coordinates.
+        // 2. Subtle 100-unit coordinate ruler grid (top X + left/right Y ticks) in either picture pixels
+        // or normalized 0..1000 space (matching Gemini / Qwen-VL native grounding coordinates).
         if drawCoordinateGrid && width >= 400 && height >= 300 {
+            let maxX = gridAxisMaxX ?? width
+            let maxY = gridAxisMaxY ?? height
             let gridStroke = NSColor(calibratedRed: 0.92, green: 0.22, blue: 0.16, alpha: 0.15)
             gridStroke.setStroke()
             let gridPath = NSBezierPath()
             gridPath.lineWidth = 0.75
-            for x in stride(from: 100, to: width, by: 100) {
-                gridPath.move(to: CGPoint(x: CGFloat(x) + 0.5, y: 0))
-                gridPath.line(to: CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(height)))
+            for gx in stride(from: 100, to: maxX, by: 100) {
+                let px = (CGFloat(gx) / CGFloat(maxX)) * CGFloat(width)
+                gridPath.move(to: CGPoint(x: px.rounded() + 0.5, y: 0))
+                gridPath.line(to: CGPoint(x: px.rounded() + 0.5, y: CGFloat(height)))
             }
-            for y in stride(from: 100, to: height, by: 100) {
-                gridPath.move(to: CGPoint(x: 0, y: CGFloat(y) + 0.5))
-                gridPath.line(to: CGPoint(x: CGFloat(width), y: CGFloat(y) + 0.5))
+            for gy in stride(from: 100, to: maxY, by: 100) {
+                let py = (CGFloat(gy) / CGFloat(maxY)) * CGFloat(height)
+                gridPath.move(to: CGPoint(x: 0, y: py.rounded() + 0.5))
+                gridPath.line(to: CGPoint(x: CGFloat(width), y: py.rounded() + 0.5))
             }
             gridPath.stroke()
 
@@ -139,12 +145,14 @@ public enum SetOfMarksAnnotator {
                 NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
                 ns.draw(at: CGPoint(x: r.minX + 2, y: r.minY + 0.5), withAttributes: rulerAttrs)
             }
-            for x in stride(from: 100, to: width, by: 100) {
-                drawRulerTag("\(x)", x: CGFloat(x) - 10, y: 1)
+            for gx in stride(from: 100, to: maxX, by: 100) {
+                let px = (CGFloat(gx) / CGFloat(maxX)) * CGFloat(width)
+                drawRulerTag("\(gx)", x: px - 10, y: 1)
             }
-            for y in stride(from: 100, to: height, by: 100) {
-                drawRulerTag("\(y)", x: 1, y: CGFloat(y) - 6)
-                drawRulerTag("\(y)", x: CGFloat(width) - 24, y: CGFloat(y) - 6)
+            for gy in stride(from: 100, to: maxY, by: 100) {
+                let py = (CGFloat(gy) / CGFloat(maxY)) * CGFloat(height)
+                drawRulerTag("\(gy)", x: 1, y: py - 6)
+                drawRulerTag("\(gy)", x: CGFloat(width) - 24, y: py - 6)
             }
         }
 

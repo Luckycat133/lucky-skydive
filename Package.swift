@@ -57,7 +57,8 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
-                .linkedFramework("Speech")
+                .linkedFramework("Speech"),
+                .linkedFramework("Vision")
             ]
         ),
         .target(

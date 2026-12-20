@@ -911,4 +911,95 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             "https://api.groq.com/openai/v1/audio/transcriptions"
         )
     }
+
+    func testNorm1000CoordinateMappingAndVisualTextSnapperZeroDriftGrounding() throws {
+        // 1. Model family native coordinate space selection
+        XCTAssertEqual(ModelCapabilityEmulator.preferredCoordinateSpace(forModel: "gemini-4-helium"), .norm1000)
+        XCTAssertEqual(ModelCapabilityEmulator.preferredCoordinateSpace(forModel: "qwen4-35b-a3b"), .norm1000)
+        XCTAssertEqual(ModelCapabilityEmulator.preferredCoordinateSpace(forModel: "anthropic/claude-3.5-sonnet"), .pixels)
+        XCTAssertEqual(ModelCapabilityEmulator.preferredCoordinateSpace(forModel: "gpt-4o"), .pixels)
+
+        // 2. Norm1000 -> 1280x720 picture pixels
+        let rawLine = FastLineCommandParser.parse(line: #"click 25 101 "新聊天""#)
+        XCTAssertEqual(rawLine, .action(.clickLabel(text: "新聊天", nearPoint: CGPoint(x: 25, y: 101), button: .left, count: .single)))
+        if case .action(let act) = rawLine {
+            let mapped = ModelCapabilityEmulator.convertFromNorm1000(action: act, pictureSize: CGSize(width: 1280, height: 720))
+            XCTAssertEqual(mapped, .clickLabel(text: "新聊天", nearPoint: CGPoint(x: 32, y: 73), button: .left, count: .single))
+        }
+
+        // Standard JSON tool click_mouse with target_text
+        let parsedTool = DesktopCommandParser.parseToolCall(
+            name: "click_mouse",
+            arguments: ["x": 25, "y": 125, "target_text": "新聊天"]
+        )
+        XCTAssertEqual(parsedTool, .clickLabel(text: "新聊天", nearPoint: CGPoint(x: 25, y: 125), button: .left, count: .single))
+
+        // Pure label click without coords
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: #"click "New Chat""#),
+            .action(.clickLabel(text: "New Chat", nearPoint: nil, button: .left, count: .single))
+        )
+
+        // 3. Fuzzy text matching tolerates leading icon glyph & minor CJK OCR typo
+        XCTAssertGreaterThanOrEqual(VisualTextSnapper.matchScore(target: "新聊天", candidate: "C 新聊天"), 0.90)
+        XCTAssertGreaterThanOrEqual(VisualTextSnapper.matchScore(target: "新聊天", candidate: "C 新鞍天"), 0.62)
+        XCTAssertEqual(VisualTextSnapper.matchScore(target: "新聊天", candidate: "资料空间"), 0.0)
+
+        // 4. Stage 1: 0ms AX label snap chooses exact rect center closest to coarse guess
+        let axItems = [
+            AXLabeledRect(id: 5, label: "新聊天", rect: CGRect(x: 12, y: 65, width: 52, height: 18)),
+            AXLabeledRect(id: 9, label: "资料空间", rect: CGRect(x: 12, y: 95, width: 64, height: 18))
+        ]
+        let axHit = VisualTextSnapper.snap(
+            targetText: "新聊天",
+            nearPicturePoint: CGPoint(x: 32, y: 90),
+            inJPEGData: Data(),
+            axElements: axItems
+        )
+        XCTAssertEqual(axHit?.source, .accessibility)
+        XCTAssertEqual(axHit?.picturePoint, CGPoint(x: 38, y: 74))
+
+        // 5. Stage 2: Local Crop-OCR snap on a real rendered image with ZERO AX elements
+        let width = 400, height = 240
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate CGContext")
+            return
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 22, weight: .semibold),
+            .foregroundColor: NSColor.black
+        ]
+        // Draw "New Chat" around top-left (x: 40..145, y: 40..66 -> center approx (92, 53))
+        ("New Chat" as NSString).draw(at: CGPoint(x: 40, y: 40), withAttributes: attrs)
+        ("Settings" as NSString).draw(at: CGPoint(x: 40, y: 140), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+        let jpeg = try XCTUnwrap(NSBitmapImageRep(cgImage: cgImg).representation(using: .jpeg, properties: [.compressionFactor: 0.92]))
+
+        // Model guessed 60px too low (95, 110) — local Crop-OCR must snap back up onto "New Chat" (~90, ~53)!
+        let ocrHit = VisualTextSnapper.snap(
+            targetText: "New Chat",
+            nearPicturePoint: CGPoint(x: 95, y: 110),
+            inJPEGData: jpeg,
+            axElements: []
+        )
+        XCTAssertEqual(ocrHit?.source, .localCropOCR)
+        XCTAssertNotNil(ocrHit)
+        if let pt = ocrHit?.picturePoint {
+            XCTAssertLessThan(abs(pt.x - 92), 25, "Expected X near 92, got \(pt.x)")
+            XCTAssertLessThan(abs(pt.y - 53), 18, "Expected Y near 53 (snapped from 110!), got \(pt.y)")
+        }
+    }
 }

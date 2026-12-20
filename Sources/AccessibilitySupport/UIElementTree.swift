@@ -40,6 +40,8 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
     /// Map of rendered Accessibility node `[id]` to its bounding rect (in picture pixels when
     /// `pictureMapping` is supplied, or desktop points otherwise) for direct `element_id` clicking.
     public let elementsByID: [Int: CGRect]
+    /// Human-readable label/title per `[id]` (used for 0 ms exact `clickLabel` grounding).
+    public let elementLabelsByID: [Int: String]
     /// Priority score per `[id]` (2 = labeled interactive button/input, 1 = interactive control, 0 = container)
     /// so Set-of-Marks badges always label key action buttons before unlabeled chrome.
     public let elementPrioritiesByID: [Int: Int]
@@ -52,6 +54,7 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
         focus: FocusedAppSnapshot?,
         nodeCount: Int,
         elementsByID: [Int: CGRect] = [:],
+        elementLabelsByID: [Int: String] = [:],
         elementPrioritiesByID: [Int: Int] = [:],
         secureFieldRects: [CGRect] = []
     ) {
@@ -59,6 +62,7 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
         self.focus = focus
         self.nodeCount = nodeCount
         self.elementsByID = elementsByID
+        self.elementLabelsByID = elementLabelsByID
         self.elementPrioritiesByID = elementPrioritiesByID
         self.secureFieldRects = secureFieldRects
     }
@@ -476,6 +480,7 @@ public final class UIElementTreeInspector {
         }
 
         var elementsByID: [Int: CGRect] = [:]
+        var elementLabelsByID: [Int: String] = [:]
         var elementPrioritiesByID: [Int: Int] = [:]
         var secureFieldRects: [CGRect] = []
         if let root = pruned {
@@ -486,6 +491,7 @@ public final class UIElementTreeInspector {
                 pictureMapping: pictureMapping,
                 into: &lines,
                 elementsByID: &elementsByID,
+                labelsByID: &elementLabelsByID,
                 prioritiesByID: &elementPrioritiesByID,
                 secureFieldRects: &secureFieldRects
             )
@@ -527,6 +533,7 @@ public final class UIElementTreeInspector {
                         pictureMapping: pictureMapping,
                         into: &lines,
                         elementsByID: &elementsByID,
+                        labelsByID: &elementLabelsByID,
                         prioritiesByID: &elementPrioritiesByID,
                         secureFieldRects: &secureFieldRects
                     )
@@ -544,6 +551,7 @@ public final class UIElementTreeInspector {
             focus: focus,
             nodeCount: nextID - 1,
             elementsByID: elementsByID,
+            elementLabelsByID: elementLabelsByID,
             elementPrioritiesByID: elementPrioritiesByID,
             secureFieldRects: secureFieldRects
         )
@@ -657,6 +665,7 @@ public final class UIElementTreeInspector {
         pictureMapping: AXPictureMapping?,
         into lines: inout [String],
         elementsByID: inout [Int: CGRect],
+        labelsByID: inout [Int: String],
         prioritiesByID: inout [Int: Int],
         secureFieldRects: inout [CGRect]
     ) {
@@ -671,6 +680,12 @@ public final class UIElementTreeInspector {
         if let rawFrame = node.frame, rawFrame.width > 1, rawFrame.height > 1 {
             let f = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
             elementsByID[node.id] = f
+            let bestLabel = !node.title.isEmpty
+                ? node.title
+                : ((node.value != nil && !node.role.contains("SecureTextField")) ? (node.value ?? "") : "")
+            if !bestLabel.isEmpty {
+                labelsByID[node.id] = bestLabel.replacingOccurrences(of: "\n", with: " ")
+            }
             if node.role.contains("SecureTextField") {
                 secureFieldRects.append(f)
             }
@@ -698,6 +713,7 @@ public final class UIElementTreeInspector {
                 pictureMapping: pictureMapping,
                 into: &lines,
                 elementsByID: &elementsByID,
+                labelsByID: &labelsByID,
                 prioritiesByID: &prioritiesByID,
                 secureFieldRects: &secureFieldRects
             )

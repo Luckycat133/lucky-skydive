@@ -226,6 +226,8 @@ public enum ModelCapabilityEmulator {
             return .move(point: scale(pt), speed: speed)
         case .click(let btn, let count, let maybePt):
             return .click(button: btn, count: count, point: maybePt.map(scale))
+        case .clickLabel(let text, let maybePt, let btn, let count):
+            return .clickLabel(text: text, nearPoint: maybePt.map(scale), button: btn, count: count)
         case .drag(let from, let to, let waypoints, let btn, let speed):
             let allPts = [from, to] + waypoints
             guard allUnitNormalized(allPts) else { return action }
@@ -260,6 +262,73 @@ public enum ModelCapabilityEmulator {
                 )
             }
             return action
+        default:
+            return action
+        }
+    }
+
+    /// Coordinate space spoken by the vision model:
+    /// - `.norm1000` (`0..1000` normalized grid, Freefall / Gemini / Qwen-VL native post-training space)
+    /// - `.pixels` (raw picture pixels, default for Claude / GPT)
+    public enum ModelCoordinateSpace: String, Equatable, Sendable {
+        case pixels
+        case norm1000
+    }
+
+    /// Auto-selects the model's native grounding coordinate space so Gemini & Qwen-VL models
+    /// never suffer 16:9 vertical stretch drift when estimating coordinates.
+    public static func preferredCoordinateSpace(forModel model: String) -> ModelCoordinateSpace {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("gemini") || lower.contains("qwen") {
+            return .norm1000
+        }
+        return .pixels
+    }
+
+    /// Converts coordinates emitted in the `0..1000` normalized grid (`[0, 999]` → `[0, size-1]`)
+    /// into exact picture pixels before passing to `DesktopInput` or `VisualTextSnapper`.
+    public static func convertFromNorm1000(
+        action: DesktopAction,
+        pictureSize: CGSize
+    ) -> DesktopAction {
+        guard pictureSize.width >= 100, pictureSize.height >= 100 else { return action }
+        func mapPt(_ pt: CGPoint) -> CGPoint {
+            // If model emitted 0..1 fractional coords, adapt those too
+            if pt.x >= 0 && pt.x <= 1.0 && pt.y >= 0 && pt.y <= 1.0 && ((pt.x > 0 && pt.x < 1.0) || (pt.y > 0 && pt.y < 1.0)) {
+                return CGPoint(x: (pt.x * pictureSize.width).rounded(), y: (pt.y * pictureSize.height).rounded())
+            }
+            let cx = min(999.0, max(0.0, pt.x)) / 1000.0 * pictureSize.width
+            let cy = min(999.0, max(0.0, pt.y)) / 1000.0 * pictureSize.height
+            return CGPoint(x: min(pictureSize.width - 1, max(0, cx)).rounded(),
+                           y: min(pictureSize.height - 1, max(0, cy)).rounded())
+        }
+        switch action {
+        case .move(let pt, let speed):
+            return .move(point: mapPt(pt), speed: speed)
+        case .click(let btn, let count, let maybePt):
+            return .click(button: btn, count: count, point: maybePt.map(mapPt))
+        case .clickLabel(let text, let maybePt, let btn, let count):
+            return .clickLabel(text: text, nearPoint: maybePt.map(mapPt), button: btn, count: count)
+        case .drag(let from, let to, let waypoints, let btn, let speed):
+            return .drag(from: mapPt(from), to: mapPt(to), waypoints: waypoints.map(mapPt), button: btn, speed: speed)
+        case .scroll(let dy, let dx, let maybeAt):
+            return .scroll(deltaY: dy, deltaX: dx, at: maybeAt.map(mapPt))
+        case .confirm(let ms, let pt, let desc):
+            return .confirm(milliseconds: ms, point: mapPt(pt), description: desc)
+        case .draw(var drawing):
+            drawing.points = drawing.points.map(mapPt)
+            if let r = drawing.radius, r > 0 {
+                drawing.radius = (min(1000.0, r) / 1000.0 * min(pictureSize.width, pictureSize.height)).rounded()
+            }
+            return .draw(drawing)
+        case .ink(var stroke):
+            stroke.points = stroke.points.map(mapPt)
+            return .ink(stroke)
+        case .inspectRegion(let x, let y, let w, let h):
+            let p = mapPt(CGPoint(x: x, y: y))
+            let pw = max(24, (min(1000.0, max(0, w)) / 1000.0 * pictureSize.width).rounded())
+            let ph = max(24, (min(1000.0, max(0, h)) / 1000.0 * pictureSize.height).rounded())
+            return .inspectRegion(x: p.x, y: p.y, width: pw, height: ph)
         default:
             return action
         }

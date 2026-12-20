@@ -246,6 +246,7 @@ public enum DesktopAction: Equatable, Sendable {
     case move(point: CGPoint, speed: Double?)
     case click(button: MouseButtonKind, count: ClickCountKind, point: CGPoint?)
     case clickElement(id: Int, button: MouseButtonKind, count: ClickCountKind)
+    case clickLabel(text: String, nearPoint: CGPoint?, button: MouseButtonKind, count: ClickCountKind)
     case drag(from: CGPoint, to: CGPoint, waypoints: [CGPoint], button: MouseButtonKind, speed: Double?)
     case scroll(deltaY: Int32, deltaX: Int32, at: CGPoint?)
     case press(key: String)
@@ -280,6 +281,9 @@ public enum DesktopAction: Equatable, Sendable {
             return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click \(pos)"
         case .clickElement(let id, let btn, let cnt):
             return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click element [\(id)]"
+        case .clickLabel(let text, let pt, let btn, let cnt):
+            let loc = pt.map { " near (\(Int($0.x)), \(Int($0.y)))" } ?? ""
+            return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click \"\(text)\"\(loc)"
         case .drag(let from, let to, _, _, _):
             return "drag (\(Int(from.x)),\(Int(from.y))) → (\(Int(to.x)),\(Int(to.y)))"
         case .scroll(let dy, let dx, _):
@@ -487,6 +491,12 @@ public enum DesktopCommandParser {
                 pt = CGPoint(x: x, y: y)
             } else {
                 pt = nil
+            }
+            if let rawLabel = (arguments["target_text"] as? String) ?? (arguments["label"] as? String) {
+                let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return .clickLabel(text: trimmed, nearPoint: pt, button: btn, count: cnt)
+                }
             }
             return .click(button: btn, count: cnt, point: pt)
 

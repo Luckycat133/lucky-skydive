@@ -156,6 +156,7 @@ public final class DesktopSession {
     var lastAssistantAskedQuestionAt: Date = .distantPast
     private var latestAXContext: String = ""
     private var latestAXElementsByID: [Int: CGRect] = [:]
+    private var latestAXLabelsByID: [Int: String] = [:]
     private var latestAXAppContext: String = ""
     private var lastTaskCompletedAt: Date?
     private var lastTaskEndedCleanly: Bool = true
@@ -1347,6 +1348,7 @@ public final class DesktopSession {
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
                 latestAXElementsByID = axPresentation.elementsByID
+                latestAXLabelsByID = axPresentation.elementLabelsByID
                 if let appName = axPresentation.focus?.applicationName, !appName.isEmpty {
                     latestAXAppContext = appName
                 }
@@ -1394,6 +1396,7 @@ public final class DesktopSession {
                 // Keep `systemPrompt` byte-identical across steps so local MLX (Songe) and cloud
                 // KV-cache prefix caching stay hot; place volatile apps/tasks/timing in `dynamicContext`.
                 let effectiveFastLineMode = (preferences.harnessMode == .fastLineStream && profile.provider != .anthropic)
+                let coordSpace = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: profile.model)
                 let systemPrompt: String = effectiveFastLineMode
                     ? SkydiveSystemPrompt.buildFastLinePrompt(
                         pictureSize: frame.primaryViewportSize,
@@ -1401,7 +1404,8 @@ public final class DesktopSession {
                         cursorSpeed: preferences.inputSettings.cursorSpeed,
                         symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
                         customInstructions: profile.customInstructions,
-                        memorySummary: memoryText
+                        memorySummary: memoryText,
+                        coordinateSpace: coordSpace
                     )
                     : SkydiveSystemPrompt.build(
                         pictureSize: frame.primaryViewportSize,
@@ -1413,7 +1417,8 @@ public final class DesktopSession {
                         activeTasksSummary: "",
                         multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
                         runningAppsSummary: "",
-                        turnMetadata: nil
+                        turnMetadata: nil,
+                        coordinateSpace: coordSpace
                     )
                 let learnedHint = await adaptiveMemory.matchingPromptContext(for: currentGoalPrompt)
                 let baseDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
@@ -1450,6 +1455,8 @@ public final class DesktopSession {
                         marks: marks,
                         secureMasks: secureMasks,
                         drawCoordinateGrid: preferences.captureSettings.enableSetOfMarks,
+                        gridAxisMaxX: coordSpace == .norm1000 ? 1000 : nil,
+                        gridAxisMaxY: coordSpace == .norm1000 ? 1000 : nil,
                         jpegQuality: captureConfig.jpegQuality
                     )
                     modelFrame = frame.replacingJPEG(annotatedJPEG)
@@ -1530,10 +1537,9 @@ public final class DesktopSession {
                                     self.activeTurnTask?.cancel()
                                     break lineLoop
                                 }
-                                let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(
-                                    action: rawAction,
-                                    pictureSize: frame.primaryViewportSize
-                                )
+                                let action: DesktopAction = (coordSpace == .norm1000)
+                                    ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: frame.primaryViewportSize)
+                                    : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: frame.primaryViewportSize)
                                 if !outcome.didLogTTFA {
                                     outcome.didLogTTFA = true
                                     let ttfaMs = Int(captureTs.elapsedMilliseconds(to: SessionTimestamp()))
@@ -1653,10 +1659,9 @@ public final class DesktopSession {
                                     dispatch.shouldStop = true
                                 case .action(let rawAction):
                                     if interruptedForLiveSteering { break }
-                                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(
-                                        action: rawAction,
-                                        pictureSize: frame.primaryViewportSize
-                                    )
+                                    let action: DesktopAction = (coordSpace == .norm1000)
+                                        ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: frame.primaryViewportSize)
+                                        : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: frame.primaryViewportSize)
                                     let actionResult = await executeGuardedAction(
                                         action,
                                         callID: "fast_\(step)_\(dispatch.executedActions.count + 1)",
@@ -2334,6 +2339,31 @@ public final class DesktopSession {
             }
             let center = CGPoint(x: rect.midX.rounded(), y: rect.midY.rounded())
             effectiveAction = .click(button: button, count: count, point: center)
+        } else if case .clickLabel(let targetText, let nearPoint, let button, let count) = action {
+            let axLabeled: [AXLabeledRect] = latestAXElementsByID.compactMap { id, rect in
+                guard let label = latestAXLabelsByID[id], !label.isEmpty else { return nil }
+                return AXLabeledRect(id: id, label: label, rect: rect)
+            }
+            if let frameData = latestFrame?.jpegData,
+               let snapped = VisualTextSnapper.snap(
+                   targetText: targetText,
+                   nearPicturePoint: nearPoint,
+                   inJPEGData: frameData,
+                   axElements: axLabeled
+               ) {
+                log.append(
+                    channel: .system,
+                    title: "🎯 Snapped \"\(targetText)\" → (\(Int(snapped.picturePoint.x)), \(Int(snapped.picturePoint.y)))",
+                    detail: "Matched \"\(snapped.matchedText)\" via \(snapped.source.rawValue) (\(Int(snapped.latencyMs))ms)"
+                )
+                effectiveAction = .click(button: button, count: count, point: snapped.picturePoint)
+            } else if let fallbackPt = nearPoint {
+                effectiveAction = .click(button: button, count: count, point: fallbackPt)
+            } else {
+                let msg = "Could not find visible target labeled \"\(targetText)\" on screen. Provide approximate coordinates with the label."
+                log.append(channel: .error, title: action.humanSummary, detail: msg)
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+            }
         }
 
         if case .inspectRegion(let rx, let ry, let rw, let rh) = effectiveAction {

@@ -327,7 +327,8 @@ public actor VisionTurnClient {
         ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
 
         let postTrimRollback = openAIMessages.count
-        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: effectiveInput)
+        let activeCoordSpace = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: activeModel)
+        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: effectiveInput, coordinateSpace: activeCoordSpace)
         openAIMessages.append(["role": "user", "content": contentBlocks])
         if usesTextOnlyFallback {
             ModelCapabilityEmulator.stripOpenAIImagesForTextOnlyModel(&openAIMessages)
@@ -519,7 +520,8 @@ public actor VisionTurnClient {
             data: data,
             pictureSize: viewportSize,
             latencyMs: elapsed,
-            effectiveModel: activeModel
+            effectiveModel: activeModel,
+            coordinateSpace: ModelCapabilityEmulator.preferredCoordinateSpace(forModel: activeModel)
         )
         openAIMessages.append(parsed.rawMessage)
         committed = true
@@ -694,7 +696,10 @@ public actor VisionTurnClient {
         return CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
     }
 
-    public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+    public static func buildOpenAIUserContentBlocks(
+        for input: ConversationStepInput,
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels
+    ) -> [[String: Any]] {
         let viewportSize = input.frame.primaryViewportSize
         let cursorPic = pictureCursorPoint(for: input.frame)
         var contentBlocks: [[String: Any]] = []
@@ -708,11 +713,21 @@ public actor VisionTurnClient {
         if !imageAttachmentNames.isEmpty {
             textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
         }
-        textHeader += """
-        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))
-        Accessibility context (all center=(x,y) coordinates are already in picture pixels 0..\(Int(viewportSize.width)), 0..\(Int(viewportSize.height))):
-        \(input.accessibilityText)
-        """
+        if coordinateSpace == .norm1000 {
+            let cx = viewportSize.width > 0 ? Int((cursorPic.x / viewportSize.width * 1000.0).rounded()) : 500
+            let cy = viewportSize.height > 0 ? Int((cursorPic.y / viewportSize.height * 1000.0).rounded()) : 500
+            textHeader += """
+            Display: 0..1000 normalized grid | Cursor: (\(cx), \(cy))
+            Accessibility context (use element_id #N or pass target_text when clicking):
+            \(input.accessibilityText)
+            """
+        } else {
+            textHeader += """
+            Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))
+            Accessibility context (all center=(x,y) coordinates are already in picture pixels 0..\(Int(viewportSize.width)), 0..\(Int(viewportSize.height))):
+            \(input.accessibilityText)
+            """
+        }
         if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             textHeader += "\n\n\(input.dynamicContext)"
         }
@@ -988,7 +1003,8 @@ public actor VisionTurnClient {
         data: Data,
         pictureSize: CGSize,
         latencyMs: Double = 0,
-        effectiveModel: String = ""
+        effectiveModel: String = "",
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels
     ) throws -> (response: ModelTurnResponse, rawMessage: [String: Any]) {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
@@ -1023,7 +1039,9 @@ public actor VisionTurnClient {
                 }
                 let (argDict, rawArgStr) = decodeToolArguments(fn["arguments"])
                 if let rawAction = parseToolCallCompatible(name: name, arguments: argDict, pictureSize: pictureSize) {
-                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: pictureSize)
+                    let action: DesktopAction = (coordinateSpace == .norm1000)
+                        ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: pictureSize)
+                        : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: pictureSize)
                     proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawArgStr))
                 } else {
                     unparsedCalls.append(UnparsedToolCall(
@@ -1037,7 +1055,9 @@ public actor VisionTurnClient {
 
         let inlineActions: [DesktopAction] = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
             ? extractInlineActions(from: assistantText, pictureSize: pictureSize).map {
-                ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: pictureSize)
+                (coordinateSpace == .norm1000)
+                    ? ModelCapabilityEmulator.convertFromNorm1000(action: $0, pictureSize: pictureSize)
+                    : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: pictureSize)
             }
             : []
         let usage = json["usage"] as? [String: Any]

@@ -269,14 +269,19 @@ public enum FastLineCommandParser {
 
         var elementId: Int? = nil
         var point: CGPoint? = nil
+        var label: String? = nil
         var idx = 0
 
-        if first.hasPrefix("#") {
-            elementId = Int(first.dropFirst())
+        if first.hasPrefix("#"), let parsedID = Int(first.dropFirst()) {
+            elementId = parsedID
             idx = 1
         } else if let px = Double(first), tokens.count >= 2, let py = Double(tokens[1]) {
             point = CGPoint(x: px, y: py)
             idx = 2
+        } else if !first.isEmpty {
+            // Pure label click: `click "新聊天"`
+            label = first
+            idx = 1
         } else {
             return .plainText("click \(rest)")
         }
@@ -285,7 +290,8 @@ public enum FastLineCommandParser {
         var count: ClickCountKind = forcedClickCount ?? .single
 
         while idx < tokens.count {
-            let t = tokens[idx].lowercased()
+            let raw = tokens[idx]
+            let t = raw.lowercased()
             switch t {
             case "left": button = .left
             case "right": button = .right; if forcedClickCount == nil { count = .single }
@@ -293,13 +299,20 @@ public enum FastLineCommandParser {
             case "x1", "single": count = .single
             case "x2", "double": count = .double
             case "x3", "triple": count = .triple
-            default: break
+            default:
+                // Optional visible target label after coordinates: `click 25 125 "新聊天"`
+                if label == nil && !raw.isEmpty {
+                    label = raw
+                }
             }
             idx += 1
         }
 
         if let elementId {
             return .action(.clickElement(id: elementId, button: button, count: count))
+        }
+        if let label, !label.isEmpty {
+            return .action(.clickLabel(text: label, nearPoint: point, button: button, count: count))
         }
         return .action(.click(button: button, count: count, point: point))
     }
