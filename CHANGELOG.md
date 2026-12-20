@@ -7,8 +7,6 @@ All notable changes to this project will be documented in this file.
 ### Security & Hardening
 - Added bounded TTL/capacity eviction to `GuardianDecisionClient.allowCache` and isolated ephemeral `URLSession` usage in `RealtimeVoiceTransport`.
 - Fixed `README.md` macOS 15+ badge label and added `plutil -lint` / `shellcheck` checks to `.github/workflows/ci.yml`.
-
-### Security & Hardening
 - Scrubbed `Bearer` tokens, `api_key`, `x-api-key`, and credential values in `SessionDiagnosticsExporter` and `WebSocketLogModel`, and enforced `0o600` permissions on exported diagnostic files.
 - Enforced explicit `URLRequest` timeouts in `LocalQwenASRClient` and cached `DateFormatter` / `ISO8601DateFormatter` instances in `SessionDiagnosticsExporter`, `WebSocketLogModel`, and `DesktopRecording`.
 - Added `permissions: contents: read` and `'refactor/*'` push branch trigger to `.github/workflows/ci.yml`.
