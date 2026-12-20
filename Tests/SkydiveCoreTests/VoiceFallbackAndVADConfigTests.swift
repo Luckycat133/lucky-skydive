@@ -1002,4 +1002,14 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             XCTAssertLessThan(abs(pt.y - 53), 18, "Expected Y near 53 (snapped from 110!), got \(pt.y)")
         }
     }
+
+    func testDesktopInputUTF16SafeChunkingForLongCJKAndEmojiText() {
+        let sample = "Lucky Skydive 实机演示 🚀：2026 × 365 = 739,490（零漂移点击测试）"
+        let chunks = DesktopInput.splitUTF16SafeChunks(sample, maxUTF16Units: 16)
+        XCTAssertGreaterThan(chunks.count, 2)
+        XCTAssertEqual(chunks.joined(), sample)
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.utf16.count, 16, "Chunk exceeded macOS 20 UTF-16 CGEvent limit: \(chunk)")
+        }
+    }
 }

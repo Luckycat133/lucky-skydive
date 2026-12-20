@@ -513,26 +513,55 @@ public final class DesktopInput: @unchecked Sendable {
                     try await Task.sleep(for: .milliseconds(ms))
                 }
             case .text(let chunk):
-                var utf16 = Array(chunk.utf16)
-                guard !utf16.isEmpty else { continue }
-                if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    onSyntheticEventMarker?(true)
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                    onSyntheticEventMarker?(false)
-                }
-                let textDelay = settings.textEventMilliseconds
-                if textDelay > 0 {
-                    try await Task.sleep(for: .milliseconds(textDelay))
+                // macOS `CGEvent.keyboardSetUnicodeString` silently drops or truncates buffers
+                // exceeding 20 UTF-16 code units; emit Character-aligned chunks of ≤ 16 UTF-16 units.
+                for subchunk in Self.splitUTF16SafeChunks(chunk, maxUTF16Units: 16) {
+                    if checkCancelled() { throw SkydiveError.cancelled }
+                    var utf16 = Array(subchunk.utf16)
+                    guard !utf16.isEmpty else { continue }
+                    if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        onSyntheticEventMarker?(true)
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                        onSyntheticEventMarker?(false)
+                    }
+                    let textDelay = settings.textEventMilliseconds
+                    if textDelay > 0 {
+                        try await Task.sleep(for: .milliseconds(textDelay))
+                    }
                 }
             }
         }
         periodGuard.noteEmitted()
+    }
+
+    /// Splits arbitrary Unicode/CJK/emoji strings on `Character` boundaries so each slice stays
+    /// within macOS `CGEvent.keyboardSetUnicodeString`'s 20 UTF-16 code-unit HID limit.
+    public static func splitUTF16SafeChunks(_ text: String, maxUTF16Units: Int = 16) -> [String] {
+        let limit = max(2, maxUTF16Units)
+        var chunks: [String] = []
+        var current = ""
+        var currentUnits = 0
+        for ch in text {
+            let units = ch.utf16.count
+            if currentUnits > 0 && currentUnits + units > limit {
+                chunks.append(current)
+                current = String(ch)
+                currentUnits = units
+            } else {
+                current.append(ch)
+                currentUnits += units
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
     }
 
     private func postKeyEvent(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {
