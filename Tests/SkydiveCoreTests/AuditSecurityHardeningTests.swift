@@ -170,15 +170,39 @@ final class AuditSecurityHardeningTests: XCTestCase {
     }
 
     func testOverlayBoundingAndHitTestRegionInvariants() {
-        let region = CGRect(x: 100, y: 200, width: 300, height: 150)
-        XCTAssertTrue(region.contains(CGPoint(x: 100, y: 200)))
-        XCTAssertTrue(region.contains(CGPoint(x: 250, y: 275)))
-        XCTAssertFalse(region.contains(CGPoint(x: 99.9, y: 200)))
-        XCTAssertFalse(region.contains(CGPoint(x: 401, y: 275)))
+        // DesktopDrawingOverlay is defined in the executable Skydive target (not imported
+        // into SkydiveCoreTests), so verify DesktopCommandParser region & boundary validation
+        // directly alongside finite/clamping invariants.
+        let unitRegion = DesktopCommandParser.parseToolCall(
+            name: "inspect_region",
+            arguments: ["x": 0.1, "y": 0.2, "width": 0.5, "height": 0.4]
+        )
+        XCTAssertEqual(unitRegion, .inspectRegion(x: 0.1, y: 0.2, width: 0.5, height: 0.4))
 
-        let rect = CGRect(x: 50, y: 50, width: 100, height: 80)
-        let padded = rect.insetBy(dx: -10, dy: -10)
-        XCTAssertTrue(padded.contains(CGPoint(x: 42, y: 42)))
-        XCTAssertFalse(rect.contains(CGPoint(x: 42, y: 42)))
+        let clampedRegion = DesktopCommandParser.parseToolCall(
+            name: "inspect_region",
+            arguments: ["x": -25.0, "y": -10.0, "width": 4.0, "height": 8.0]
+        )
+        XCTAssertEqual(clampedRegion, .inspectRegion(x: 0.0, y: 0.0, width: 16.0, height: 16.0))
+
+        for badRegion in [
+            ["x": 0.0, "y": 0.0, "width": 0.0, "height": 100.0],
+            ["x": 0.0, "y": 0.0, "width": 100.0, "height": -5.0],
+            ["x": Double.nan, "y": 0.0, "width": 100.0, "height": 100.0],
+            ["x": 0.0, "y": 0.0, "width": Double.infinity, "height": 100.0]
+        ] {
+            XCTAssertNil(DesktopCommandParser.parseToolCall(name: "inspect_region", arguments: badRegion))
+        }
+
+        XCTAssertNil(DesktopCommandParser.parseSingleLine("move nan,100"))
+        XCTAssertNil(DesktopCommandParser.parseSingleLine("box 0,0,inf,10"))
+        XCTAssertEqual(
+            DesktopCommandParser.parseSingleLine("sleep 1"),
+            .sleep(milliseconds: 10)
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseSingleLine("sleep 999999"),
+            .sleep(milliseconds: 30_000)
+        )
     }
 }

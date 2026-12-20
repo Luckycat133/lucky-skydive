@@ -124,6 +124,12 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
             reply()
             return
         }
+        let currentID = currentConnectionLeaseID()
+        lock.withLock {
+            guard var lease = activeLease, lease.id == currentID else { return }
+            lease.registeredAppPath = nil
+            activeLease = lease
+        }
         DispatchQueue.main.async { [weak self] in
             self?.hotKey.unregister()
             reply()

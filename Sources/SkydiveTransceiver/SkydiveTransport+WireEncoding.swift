@@ -549,7 +549,23 @@ public static func extractProviderErrorMessage(from data: Data, statusCode: Int,
     return "HTTP \(statusCode) (\(model)): \(String(fallback.prefix(240)))"
 }
 
-public static func buildAnthropicMessagesRequest(
+    private static func makeJSONHTTPRequest(
+        url: URL,
+        body: [String: Any],
+        headers: [String: String]
+    ) throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 120
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    public static func buildAnthropicMessagesRequest(
     profile: EngineProfile,
     apiKey: String,
     systemPrompt: String,
@@ -576,16 +592,12 @@ public static func buildAnthropicMessagesRequest(
         }
     }
 
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+    var headers: [String: String] = ["anthropic-version": "2023-06-01"]
     let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmedKey.isEmpty {
-        request.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
+        headers["x-api-key"] = trimmedKey
     }
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-    return request
+    return try makeJSONHTTPRequest(url: url, body: body, headers: headers)
 }
 
 public static func buildOpenAIChatRequest(
@@ -618,19 +630,16 @@ public static func buildOpenAIChatRequest(
         }
     }
 
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var headers: [String: String] = [:]
     let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmedKey.isEmpty {
-        request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        headers["Authorization"] = "Bearer \(trimmedKey)"
     }
     if base.lowercased().contains("openrouter.ai") {
-        request.setValue("https://skydive.local", forHTTPHeaderField: "HTTP-Referer")
-        request.setValue("Skydive", forHTTPHeaderField: "X-Title")
+        headers["HTTP-Referer"] = "https://skydive.local"
+        headers["X-Title"] = "Skydive"
     }
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-    return request
+    return try makeJSONHTTPRequest(url: url, body: body, headers: headers)
 }
 
 public static func parseOpenAIChatCompletionResponse(
