@@ -34,6 +34,9 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     public var pinnedWindowID: CGWindowID?
     /// Optional display title metadata for the currently pinned target window.
     public var pinnedWindowTitle: String?
+    /// Composites Set-of-Marks `[N]` badges onto the screenshot sent to the vision model
+    /// (never drawn onto the user's real screen) to boost click accuracy on dense UIs.
+    public var enableSetOfMarks: Bool
 
     public static let defaultExceptingWindowTitles = ["Skydive Practice Lab", "Welcome to Skydive"]
 
@@ -48,7 +51,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         codec: DesktopCodec = .jpeg,
         exceptingWindowTitles: [String] = ScreenCaptureSettings.defaultExceptingWindowTitles,
         pinnedWindowID: CGWindowID? = nil,
-        pinnedWindowTitle: String? = nil
+        pinnedWindowTitle: String? = nil,
+        enableSetOfMarks: Bool = true
     ) {
         self.preferredDisplayUUID = preferredDisplayUUID
         self.fps = fps
@@ -61,6 +65,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         self.exceptingWindowTitles = exceptingWindowTitles
         self.pinnedWindowID = pinnedWindowID
         self.pinnedWindowTitle = pinnedWindowTitle
+        self.enableSetOfMarks = enableSetOfMarks
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -75,6 +80,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         case exceptingWindowTitles
         case pinnedWindowID
         case pinnedWindowTitle
+        case enableSetOfMarks
     }
 
     /// Tolerant decoding so previously persisted settings (missing newer keys) keep loading.
@@ -92,6 +98,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         exceptingWindowTitles = try c.decodeIfPresent([String].self, forKey: .exceptingWindowTitles) ?? defaults.exceptingWindowTitles
         pinnedWindowID = try c.decodeIfPresent(CGWindowID.self, forKey: .pinnedWindowID)
         pinnedWindowTitle = try c.decodeIfPresent(String.self, forKey: .pinnedWindowTitle)
+        enableSetOfMarks = try c.decodeIfPresent(Bool.self, forKey: .enableSetOfMarks) ?? defaults.enableSetOfMarks
     }
 }
 
@@ -139,6 +146,22 @@ public struct CapturedFrame: Sendable {
 
     public var base64JPEG: String {
         jpegData.base64EncodedString()
+    }
+
+    /// Returns a copy of this frame with updated JPEG bytes (e.g. after Set-of-Marks visual annotation).
+    public func replacingJPEG(_ newJPEG: Data) -> CapturedFrame {
+        CapturedFrame(
+            jpegData: newJPEG,
+            pictureSize: pictureSize,
+            displayBounds: displayBounds,
+            displayID: displayID,
+            displayUUID: displayUUID,
+            cursorLocation: cursorLocation,
+            timestamp: timestamp,
+            multiDisplayLayout: multiDisplayLayout,
+            pinnedWindowID: pinnedWindowID,
+            pinnedWindowTitle: pinnedWindowTitle
+        )
     }
 
     /// The primary viewport size (excluding any bottom multi-display thumbnail strip).

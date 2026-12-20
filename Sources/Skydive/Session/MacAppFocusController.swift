@@ -191,6 +191,101 @@ public enum MacAppFocusController {
         return await focusApplication(named: displayName)
     }
 
+    /// Opens a validated `http://` or `https://` URL in the default browser or specified app.
+    public static func openWebURL(_ rawURL: String, appName: String? = nil) async -> String {
+        guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return "Blocked: only valid http:// or https:// URLs can be opened."
+        }
+        if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let needle = appName.lowercased()
+            let candidate = NSWorkspace.shared.runningApplications.first {
+                matchScore(queryLower: needle, name: $0.localizedName, bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL) > 0
+            }?.bundleURL
+            if let appURL = candidate {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                do {
+                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
+                    return "OK: opened \(url.absoluteString) in \(appName)."
+                } catch {
+                    return "Error opening URL in \(appName): \(error.localizedDescription)"
+                }
+            }
+        }
+        let ok = NSWorkspace.shared.open(url)
+        return ok ? "OK: opened \(url.absoluteString)." : "Error: failed to open \(url.absoluteString)."
+    }
+
+    /// Tiles, maximizes, centers, or minimizes the frontmost application's focused window via macOS Accessibility.
+    public static func manageFrontmostWindow(_ opName: String) -> String {
+        guard AXIsProcessTrusted() else {
+            return "Error: Accessibility permission is required to resize or move windows."
+        }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return "Error: no frontmost application."
+        }
+        let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winObj = winRef,
+              CFGetTypeID(winObj) == AXUIElementGetTypeID() else {
+            return "Error: \(frontApp.localizedName ?? "App") has no focused window to arrange."
+        }
+        let window = winObj as! AXUIElement
+
+        if opName == "minimize" {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            return "OK: minimized \(frontApp.localizedName ?? "window")."
+        }
+
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        guard let screen else { return "Error: no active screen found." }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let vis = screen.visibleFrame
+        let topY = primaryHeight - (vis.origin.y + vis.height)
+        let visRect = CGRect(x: vis.origin.x, y: topY, width: vis.width, height: vis.height)
+
+        let targetRect: CGRect
+        switch opName {
+        case "left_half":
+            targetRect = CGRect(x: visRect.minX, y: visRect.minY, width: floor(visRect.width / 2), height: visRect.height)
+        case "right_half":
+            let halfW = floor(visRect.width / 2)
+            targetRect = CGRect(x: visRect.minX + halfW, y: visRect.minY, width: visRect.width - halfW, height: visRect.height)
+        case "maximize":
+            targetRect = visRect
+        case "center":
+            var curSizeRef: CFTypeRef?
+            var curSize = CGSize(width: floor(visRect.width * 0.72), height: floor(visRect.height * 0.78))
+            if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &curSizeRef) == .success,
+               let axVal = curSizeRef,
+               CFGetTypeID(axVal) == AXValueGetTypeID() {
+                AXValueGetValue(axVal as! AXValue, .cgSize, &curSize)
+            }
+            let cx = visRect.minX + floor((visRect.width - curSize.width) / 2)
+            let cy = visRect.minY + floor((visRect.height - curSize.height) / 2)
+            targetRect = CGRect(x: cx, y: cy, width: curSize.width, height: curSize.height)
+        default:
+            return "Error: unknown window layout '\(opName)'."
+        }
+
+        var origin = targetRect.origin
+        var size = targetRect.size
+        if let posVal = AXValueCreate(.cgPoint, &origin) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &size) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+        }
+        if let posVal = AXValueCreate(.cgPoint, &origin) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
+        }
+        return "OK: arranged \(frontApp.localizedName ?? "window") → \(opName) (\(Int(targetRect.width))×\(Int(targetRect.height)))."
+    }
+
     public static func matchScore(
         queryLower needle: String,
         name rawName: String?,

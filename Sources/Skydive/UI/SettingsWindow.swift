@@ -551,7 +551,41 @@ private struct LocalMacSettingsTab: View {
                     Toggle("Fallback to Apple On-Device Speech if Qwen3-ASR is unavailable", isOn: $session.preferences.localVoiceASR.allowAppleOfflineFallback)
 
                     Toggle("Auto-start local qwen-asr server when microphone is clicked", isOn: $session.preferences.localVoiceASR.autoStartLocalServer)
-                    Toggle("Speak replies locally (AVSpeechSynthesizer)", isOn: $session.preferences.localVoiceASR.speakReplies)
+                    Toggle("Speak replies locally (Sentence-Streaming TTS)", isOn: $session.preferences.localVoiceASR.speakReplies)
+                    if session.preferences.localVoiceASR.speakReplies {
+                        TextField(
+                            "Optional Neural TTS Endpoint (OpenAI /v1/audio/speech)",
+                            text: Binding(
+                                get: { session.preferences.localVoiceASR.ttsBaseURL },
+                                set: {
+                                    session.preferences.localVoiceASR.ttsBaseURL = $0
+                                    session.applyPreferencesToSubsystems()
+                                }
+                            ),
+                            prompt: Text("Blank = macOS voice · e.g. http://127.0.0.1:8880 (Kokoro / Qwen3-TTS)")
+                        )
+                        .font(.system(.body, design: .monospaced))
+                        if !session.preferences.localVoiceASR.ttsBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            HStack {
+                                TextField("TTS Model", text: Binding(
+                                    get: { session.preferences.localVoiceASR.ttsModel },
+                                    set: {
+                                        session.preferences.localVoiceASR.ttsModel = $0
+                                        session.applyPreferencesToSubsystems()
+                                    }
+                                ))
+                                TextField("Voice", text: Binding(
+                                    get: { session.preferences.localVoiceASR.ttsVoice },
+                                    set: {
+                                        session.preferences.localVoiceASR.ttsVoice = $0
+                                        session.applyPreferencesToSubsystems()
+                                    }
+                                ))
+                            }
+                        }
+                    }
+
+                    Toggle("Visual Set-of-Marks Badges on Model Screenshots", isOn: $session.preferences.captureSettings.enableSetOfMarks)
 
                     HStack {
                         Button(checkingASR ? "Checking…" : "Check Qwen3-ASR Status") {

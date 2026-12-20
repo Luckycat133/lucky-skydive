@@ -41,7 +41,8 @@ public enum SkydiveSystemPrompt {
            - Use `focus_app` (by app name or bundle ID from Running macOS Apps) to bring an app forward, unminimize it, switch Spaces, or atomically `action: "relaunch"` / `action: "quit"` in ONE step — never waste 3 turns on Cmd+Q + wait + reopen when `focus_app(name: ..., action: "relaunch")` does it cleanly in one call.
            - If the target app is ALREADY shown as the frontmost `App:` in Accessibility context and you only need to act inside it, NEVER waste a turn calling `focus_app` on it — execute your action immediately.
            - Prefer native macOS shortcuts (`hotkey`: `cmd+l`, `cmd+t`, `cmd+f`, `cmd+s`, `cmd+c`, `cmd+v`, `cmd+w`) + `type_text` + `press_key` over hunting small toolbar icons.
-           - Prefer `click_mouse(element_id: N)` using the `[N]` ID from Accessibility context for zero-drift clicks, or pass `(x, y)` directly to `click_mouse` — never spend an extra `move_mouse` turn before clicking.
+           - Prefer `click_mouse(element_id: N)` using the `[N]` ID (shown both in Accessibility context and as numbered red corner badges on the screenshot when enabled) for zero-drift clicks, or pass `(x, y)` directly to `click_mouse` — never spend an extra `move_mouse` turn before clicking.
+           - Use native fast tools when they replace multi-step GUI clicking: `open_url` to open web pages directly, `clipboard` to read copied text or write long text before `cmd+v`, and `manage_window` to tile/maximize/center/minimize windows in one call.
            - Batch consecutive deterministic actions in ONE turn whenever the sequence is predictable (e.g., quit & relaunch an already-frontmost app → `hotkey(["cmd","q"])`, `wait(900)`, `focus_app("<bundleID>")`; switch to another app & quit → `focus_app(...)`, `wait(250)`, `hotkey(["cmd","q"])`; click input + `type_text` + `press_key("return")`). Stop to observe a fresh screenshot only when an action opens an unknown dialog, menu, or new page.
         4. **Use `inspect_region` ONLY as a last resort**: Only zoom into a region when a specific small label or icon you actually need is genuinely unreadable in both the screenshot AND the Accessibility context. Never call it for menu bars, active app names, or window titles already reported in Accessibility context.
         5. **Verify before retrying**: Earlier commands may already have taken effect. If a previous click did not change the UI, NEVER repeat the exact same `(x, y)` blindly — check the exact Accessibility `center=(x,y)` (do not offset it) or use a keyboard shortcut (`return`/`space`).
@@ -247,6 +248,32 @@ public enum SkydiveToolSchemas {
                     "action": ["type": "string", "enum": ["focus", "relaunch", "quit"], "description": "Lifecycle action: focus (default), relaunch (quit + reopen in one step), or quit"]
                 ],
                 ["name"]
+            ),
+            (
+                "open_url",
+                "Open an http:// or https:// URL directly in the default browser (or a specified browser app) in one step instead of clicking the address bar.",
+                [
+                    "url": ["type": "string", "description": "Full http:// or https:// URL"],
+                    "app": ["type": "string", "description": "Optional browser app name (e.g. 'Safari', 'Google Chrome')"]
+                ],
+                ["url"]
+            ),
+            (
+                "clipboard",
+                "Read the current macOS clipboard text (returned as untrusted data) or write text to the clipboard before pasting with hotkey(['cmd','v']).",
+                [
+                    "operation": ["type": "string", "enum": ["read", "write"]],
+                    "text": ["type": "string", "description": "Text to copy into the clipboard when operation is 'write'"]
+                ],
+                ["operation"]
+            ),
+            (
+                "manage_window",
+                "Arrange the frontmost application's focused window in one step (left_half, right_half, maximize, center, minimize) instead of dragging window borders.",
+                [
+                    "action": ["type": "string", "enum": ["left_half", "right_half", "maximize", "center", "minimize"]]
+                ],
+                ["action"]
             ),
             (
                 "inspect_region",

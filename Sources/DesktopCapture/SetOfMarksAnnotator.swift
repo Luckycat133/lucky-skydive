@@ -1,0 +1,161 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Renders crisp, collision-avoided Set-of-Marks `[N]` badges onto an in-memory screenshot JPEG
+/// for the vision model (never drawn onto the user's real desktop).
+/// Pairs with `click_mouse(element_id: N)` so local and cloud VLMs can ground dense UI controls visually.
+public enum SetOfMarksAnnotator {
+    public struct Mark: Equatable, Sendable {
+        public let id: Int
+        public let rect: CGRect
+
+        public init(id: Int, rect: CGRect) {
+            self.id = id
+            self.rect = rect
+        }
+    }
+
+    /// Annotates `jpegData` with up to `maxMarks` numbered `[id]` pill badges positioned at the
+    /// top-left corner of each control without overlapping existing badges.
+    /// Returns the original `jpegData` unchanged if decoding fails or `marks` is empty.
+    public static func annotate(
+        jpegData: Data,
+        marks: [Mark],
+        jpegQuality: Double = 0.72,
+        maxMarks: Int = 36
+    ) -> Data {
+        guard !marks.isEmpty, maxMarks > 0 else { return jpegData }
+        guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return jpegData
+        }
+
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return jpegData }
+
+        // Prioritize smaller, clickable-sized controls over giant full-window containers
+        let eligible = marks
+            .filter { m in
+                m.id > 0
+                    && m.rect.width >= 10 && m.rect.height >= 10
+                    && m.rect.width < CGFloat(width) * 0.75
+                    && m.rect.height < CGFloat(height) * 0.65
+                    && m.rect.maxX > 0 && m.rect.maxY > 0
+                    && m.rect.minX < CGFloat(width) && m.rect.minY < CGFloat(height)
+            }
+            .sorted { lhs, rhs in
+                let areaL = lhs.rect.width * lhs.rect.height
+                let areaR = rhs.rect.width * rhs.rect.height
+                if abs(areaL - areaR) > 120 {
+                    return areaL < areaR
+                }
+                return lhs.id < rhs.id
+            }
+        guard !eligible.isEmpty else { return jpegData }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return jpegData
+        }
+
+        // Draw original screenshot in standard top-left flipped coordinates so badge coords match picture pixels
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+
+        let fontSize: CGFloat = width >= 1200 ? 11.0 : 10.0
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white
+        ]
+        let badgeBg = NSColor(calibratedRed: 0.92, green: 0.24, blue: 0.18, alpha: 0.90)
+        let boxStroke = NSColor(calibratedRed: 0.95, green: 0.30, blue: 0.22, alpha: 0.55)
+
+        var placedBadges: [CGRect] = []
+        var drawnCount = 0
+
+        for mark in eligible {
+            if drawnCount >= maxMarks { break }
+            let label = "\(mark.id)" as NSString
+            let textSize = label.size(withAttributes: textAttrs)
+            let badgeW = ceil(textSize.width) + 6
+            let badgeH = ceil(textSize.height) + 2
+
+            // Clamp badge inside image bounds at the element's top-left corner
+            let bx = min(max(1, mark.rect.minX), CGFloat(width) - badgeW - 1)
+            let by = min(max(1, mark.rect.minY), CGFloat(height) - badgeH - 1)
+            let badgeRect = CGRect(x: bx, y: by, width: badgeW, height: badgeH)
+
+            // Collision avoidance so dense rows never turn into unreadable overlapping smears
+            if placedBadges.contains(where: { $0.insetBy(dx: -2, dy: -2).intersects(badgeRect) }) {
+                continue
+            }
+            placedBadges.append(badgeRect)
+            drawnCount += 1
+
+            // Subtle outline around target control
+            let clampedBox = mark.rect.intersection(CGRect(x: 0.5, y: 0.5, width: CGFloat(width) - 1, height: CGFloat(height) - 1))
+            if !clampedBox.isNull && clampedBox.width >= 10 && clampedBox.height >= 10 {
+                let boxPath = NSBezierPath(roundedRect: clampedBox, xRadius: 3, yRadius: 3)
+                boxPath.lineWidth = 1.0
+                boxStroke.setStroke()
+                boxPath.stroke()
+            }
+
+            // High-contrast numbered pill badge
+            let pillPath = NSBezierPath(roundedRect: badgeRect, xRadius: 3, yRadius: 3)
+            badgeBg.setFill()
+            pillPath.fill()
+            NSColor.white.withAlphaComponent(0.85).setStroke()
+            pillPath.lineWidth = 0.75
+            pillPath.stroke()
+
+            let textPoint = CGPoint(
+                x: badgeRect.minX + (badgeW - textSize.width) * 0.5,
+                y: badgeRect.minY + (badgeH - textSize.height) * 0.5
+            )
+            label.draw(at: textPoint, withAttributes: textAttrs)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard drawnCount > 0, let outImage = ctx.makeImage() else {
+            return jpegData
+        }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return jpegData
+        }
+        let opts: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: max(0.35, min(0.92, jpegQuality))
+        ]
+        CGImageDestinationAddImage(dest, outImage, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return jpegData
+        }
+        return mutableData as Data
+    }
+}

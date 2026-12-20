@@ -225,6 +225,19 @@ public enum AppLifecycleOperation: String, Codable, Hashable, Sendable {
     case quit
 }
 
+public enum ClipboardOperation: Equatable, Hashable, Sendable {
+    case read
+    case write(text: String)
+}
+
+public enum WindowTileOperation: String, Codable, Hashable, Sendable {
+    case leftHalf = "left_half"
+    case rightHalf = "right_half"
+    case maximize
+    case center
+    case minimize
+}
+
 public enum DesktopAction: Equatable, Sendable {
     case move(point: CGPoint, speed: Double?)
     case click(button: MouseButtonKind, count: ClickCountKind, point: CGPoint?)
@@ -247,6 +260,9 @@ public enum DesktopAction: Equatable, Sendable {
     case switchDisplay(identifier: String)
     case focusApp(name: String)
     case manageApp(name: String, operation: AppLifecycleOperation)
+    case openURL(url: String, app: String?)
+    case clipboard(ClipboardOperation)
+    case manageWindow(WindowTileOperation)
     case inspectRegion(x: Double, y: Double, width: Double, height: Double)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
@@ -280,6 +296,14 @@ public enum DesktopAction: Equatable, Sendable {
         case .switchDisplay(let id): return "switchDisplay(\(id))"
         case .focusApp(let name): return "focusApp(\"\(name)\")"
         case .manageApp(let name, let op): return "\(op.rawValue)App(\"\(name)\")"
+        case .openURL(let url, let app):
+            return app.map { "openURL(\"\(url.prefix(48))\" in \($0))" } ?? "openURL(\"\(url.prefix(48))\")"
+        case .clipboard(let op):
+            switch op {
+            case .read: return "clipboard.read"
+            case .write(let text): return "clipboard.write(\"\(text.prefix(28))\")"
+            }
+        case .manageWindow(let op): return "window.\(op.rawValue)"
         case .inspectRegion(let x, let y, let w, let h):
             return "inspectRegion(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
         case .task(let t): return "task(\(t))"
@@ -602,6 +626,36 @@ public enum DesktopCommandParser {
                 return .manageApp(name: trimmed, operation: .quit)
             }
             return .focusApp(name: trimmed)
+
+        case "open_url":
+            guard let rawURL = (arguments["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty else {
+                return nil
+            }
+            let app = (arguments["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .openURL(url: rawURL, app: (app?.isEmpty == false) ? app : nil)
+
+        case "clipboard":
+            let op = (arguments["operation"] as? String)?.lowercased() ?? "read"
+            if op == "write" || op == "set" || op == "copy" {
+                guard let text = arguments["text"] as? String else { return nil }
+                return .clipboard(.write(text: text))
+            }
+            return .clipboard(.read)
+
+        case "manage_window", "tile_window":
+            let rawAction = ((arguments["action"] as? String) ?? (arguments["layout"] as? String) ?? "").lowercased()
+            let op: WindowTileOperation?
+            switch rawAction {
+            case "left_half", "left": op = .leftHalf
+            case "right_half", "right": op = .rightHalf
+            case "maximize", "full", "fill": op = .maximize
+            case "center": op = .center
+            case "minimize": op = .minimize
+            default: op = nil
+            }
+            guard let op else { return nil }
+            return .manageWindow(op)
 
         case "inspect_region", "zoom_region", "crop_region":
             guard let x = doubleVal(arguments["x"] ?? arguments["x1"]),

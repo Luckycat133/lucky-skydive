@@ -208,10 +208,10 @@ final class SkydiveCoreTests: XCTestCase {
         let anthropic = SkydiveToolSchemas.anthropicTools()
         let gemini = SkydiveToolSchemas.geminiFunctionDeclarations()
 
-        XCTAssertEqual(openAI.count, 16)
-        XCTAssertEqual(realtime.count, 16)
-        XCTAssertEqual(anthropic.count, 16)
-        XCTAssertEqual(gemini.count, 16)
+        XCTAssertEqual(openAI.count, 19)
+        XCTAssertEqual(realtime.count, 19)
+        XCTAssertEqual(anthropic.count, 19)
+        XCTAssertEqual(gemini.count, 19)
 
         let prompt = SkydiveSystemPrompt.build(
             pictureSize: CGSize(width: 1440, height: 900),
@@ -1632,7 +1632,7 @@ final class SkydiveAuditIteration2Tests: XCTestCase {
         XCTAssertEqual(session["tool_choice"] as? String, "auto")
 
         let tools = try XCTUnwrap(session["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 16)
+        XCTAssertEqual(tools.count, 19)
 
         let audio = try XCTUnwrap(session["audio"] as? [String: Any])
         let input = try XCTUnwrap(audio["input"] as? [String: Any])

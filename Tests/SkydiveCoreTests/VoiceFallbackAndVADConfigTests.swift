@@ -274,6 +274,103 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertNil(detector.evaluateNewObservation(fpB))
     }
 
+    func testSetOfMarksAnnotatorRendersValidJPEGWithBadges() throws {
+        // Generate a clean synthetic 640x360 JPEG screenshot
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 640,
+            height: 360,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 360))
+        ctx.setFillColor(red: 0.2, green: 0.45, blue: 0.85, alpha: 1.0)
+        ctx.fill(CGRect(x: 80, y: 100, width: 120, height: 34))
+        let baseImg = try XCTUnwrap(ctx.makeImage())
+        let baseData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(baseData, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, baseImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let rawJPEG = baseData as Data
+
+        let marks = [
+            SetOfMarksAnnotator.Mark(id: 1, rect: CGRect(x: 0, y: 0, width: 640, height: 360)), // giant root skipped
+            SetOfMarksAnnotator.Mark(id: 12, rect: CGRect(x: 80, y: 226, width: 120, height: 34)),
+            SetOfMarksAnnotator.Mark(id: 13, rect: CGRect(x: 240, y: 226, width: 100, height: 34))
+        ]
+        let annotated = SetOfMarksAnnotator.annotate(jpegData: rawJPEG, marks: marks, jpegQuality: 0.78)
+        XCTAssertNotEqual(annotated, rawJPEG, "Set-of-Marks badges must visually modify the model JPEG")
+        let decodedSrc = try XCTUnwrap(CGImageSourceCreateWithData(annotated as CFData, nil))
+        let decodedImg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(decodedSrc, 0, nil))
+        XCTAssertEqual(decodedImg.width, 640)
+        XCTAssertEqual(decodedImg.height, 360)
+    }
+
+    func testNativeSystemToolsParsingSafetyAndStreamingTTS() throws {
+        // 1. open_url / clipboard / manage_window parsing
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "open_url", arguments: ["url": "https://github.com/Luckycat133/lucky-skydive", "app": "Safari"]),
+            .openURL(url: "https://github.com/Luckycat133/lucky-skydive", app: "Safari")
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "clipboard", arguments: ["operation": "read"]),
+            .clipboard(.read)
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "clipboard", arguments: ["operation": "write", "text": "hello"]),
+            .clipboard(.write(text: "hello"))
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "manage_window", arguments: ["action": "left_half"]),
+            .manageWindow(.leftHalf)
+        )
+
+        // 2. SafetyGuardian rules on open_url & clipboard
+        XCTAssertEqual(
+            SafetyGuardian.evaluate(action: .openURL(url: "https://example.com", app: nil), focus: nil, strictness: .balanced).verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            SafetyGuardian.evaluate(action: .openURL(url: "file:///etc/passwd", app: nil), focus: nil, strictness: .balanced).verdict,
+            .blocked
+        )
+        XCTAssertEqual(
+            SafetyGuardian.evaluate(action: .openURL(url: "javascript:alert(1)", app: nil), focus: nil, strictness: .balanced).verdict,
+            .blocked
+        )
+        XCTAssertEqual(
+            SafetyGuardian.evaluate(action: .clipboard(.write(text: "rm -rf ~/Documents")), focus: nil, strictness: .balanced).verdict,
+            .requiresApproval
+        )
+        XCTAssertEqual(
+            SafetyGuardian.evaluate(action: .clipboard(.read), focus: nil, strictness: .strict).verdict,
+            .requiresApproval
+        )
+
+        // 3. Sentence-streaming TTS splitting & OpenAI /v1/audio/speech payload
+        let clauses = LocalVoiceSpeaker.splitIntoSpeakableSentences("已打开系统设置。接下来我帮你切到网络页面！需要我点保存吗？")
+        XCTAssertEqual(clauses, ["已打开系统设置。", "接下来我帮你切到网络页面！", "需要我点保存吗？"])
+
+        let enClauses = LocalVoiceSpeaker.splitIntoSpeakableSentences("Done! Switched to Safari. Ready for your next step.")
+        XCTAssertEqual(enClauses, ["Done!", "Switched to Safari.", "Ready for your next step."])
+
+        let body = try LocalVoiceSpeaker.buildNeuralSpeechRequestBody(text: "你好", model: "kokoro", voice: "zf_xiaoxiao")
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "kokoro")
+        XCTAssertEqual(json["input"] as? String, "你好")
+        XCTAssertEqual(json["voice"] as? String, "zf_xiaoxiao")
+        XCTAssertEqual(json["response_format"] as? String, "wav")
+
+        // 4. ScreenCaptureSettings backwards-compatible decoding for enableSetOfMarks
+        let legacyCaptureJSON = Data(#"{"fps":2.0,"maxDimension":1280}"#.utf8)
+        let decodedCap = try JSONDecoder().decode(ScreenCaptureSettings.self, from: legacyCaptureJSON)
+        XCTAssertTrue(decodedCap.enableSetOfMarks)
+    }
+
     func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {
         let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 450)
         let bytesPerMs = 32

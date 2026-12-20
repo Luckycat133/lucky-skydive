@@ -23,6 +23,11 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
     public var enableVoiceProcessing: Bool
     public var wakeWord: String
     public var pushToTalkEnabled: Bool
+    /// Optional OpenAI-compatible TTS endpoint (`POST <ttsBaseURL>/v1/audio/speech`, e.g. Kokoro / Qwen3-TTS).
+    /// Leave blank to use built-in macOS sentence-streaming `AVSpeechSynthesizer`.
+    public var ttsBaseURL: String
+    public var ttsModel: String
+    public var ttsVoice: String
 
     public init(
         enabled: Bool = true,
@@ -37,7 +42,10 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         allowAppleOfflineFallback: Bool = Self.defaultAllowAppleOfflineFallback,
         enableVoiceProcessing: Bool = Self.defaultEnableVoiceProcessing,
         wakeWord: String = "",
-        pushToTalkEnabled: Bool = false
+        pushToTalkEnabled: Bool = false,
+        ttsBaseURL: String = "",
+        ttsModel: String = "kokoro",
+        ttsVoice: String = "alloy"
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -52,6 +60,9 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.enableVoiceProcessing = enableVoiceProcessing
         self.wakeWord = wakeWord
         self.pushToTalkEnabled = pushToTalkEnabled
+        self.ttsBaseURL = ttsBaseURL
+        self.ttsModel = ttsModel
+        self.ttsVoice = ttsVoice
     }
 
     public static func clampVadSpeechThreshold(_ value: Float) -> Float {
@@ -77,6 +88,9 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         case enableVoiceProcessing
         case wakeWord
         case pushToTalkEnabled
+        case ttsBaseURL
+        case ttsModel
+        case ttsVoice
     }
 
     public init(from decoder: Decoder) throws {
@@ -96,6 +110,9 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.enableVoiceProcessing = try container.decodeIfPresent(Bool.self, forKey: .enableVoiceProcessing) ?? Self.defaultEnableVoiceProcessing
         self.wakeWord = try container.decodeIfPresent(String.self, forKey: .wakeWord) ?? ""
         self.pushToTalkEnabled = try container.decodeIfPresent(Bool.self, forKey: .pushToTalkEnabled) ?? false
+        self.ttsBaseURL = try container.decodeIfPresent(String.self, forKey: .ttsBaseURL) ?? ""
+        self.ttsModel = try container.decodeIfPresent(String.self, forKey: .ttsModel) ?? "kokoro"
+        self.ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "alloy"
     }
 }
 
@@ -623,18 +640,82 @@ public actor LocalQwenASRClient {
     }
 }
 
-/// Language-aware local spoken reply engine using macOS `AVSpeechSynthesizer` with instant barge-in
-/// interrupt and explicit utterance-identity tracking for race-free simulated full-duplex voice mode.
+/// Language-aware local spoken reply engine supporting:
+/// 1. Sentence-level streaming via macOS `AVSpeechSynthesizer` (instant first-clause start + barge-in)
+/// 2. Optional OpenAI-compatible neural TTS endpoint (`POST /v1/audio/speech`, e.g. Kokoro / Qwen3-TTS)
+///    with seamless automatic fallback to `AVSpeechSynthesizer` when offline.
 @MainActor
-public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
+public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var activeUtteranceIDs: Set<ObjectIdentifier> = []
+    private var audioPlayer: AVAudioPlayer?
+    private var audioPlayerContinuation: CheckedContinuation<Void, Never>?
+    private var neuralQueueTask: Task<Void, Never>?
+    private var pendingNeuralSentences: [String] = []
+    private var neuralGeneration: UInt64 = 0
+    private var ttsBaseURL: String = ""
+    private var ttsModel: String = "kokoro"
+    private var ttsVoice: String = "alloy"
+    private let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        return URLSession(configuration: cfg)
+    }()
+
     public private(set) var isSpeaking: Bool = false
     public var onSpeakingStateChanged: ((Bool) -> Void)?
 
     public override init() {
         super.init()
         synthesizer.delegate = self
+    }
+
+    public func configureNeuralTTS(baseURL: String, model: String, voice: String) {
+        self.ttsBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ttsModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "kokoro" : model
+        self.ttsVoice = voice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "alloy" : voice
+    }
+
+    /// Splits a reply into short speakable clauses/sentences for low-latency sentence-streaming playback.
+    nonisolated public static func splitIntoSpeakableSentences(_ text: String, maxChars: Int = 420) -> [String] {
+        let clipped = String(text.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clipped.isEmpty else { return [] }
+        let delimiters: Set<Character> = ["。", "！", "？", "；", "!", "?", "\n"]
+        var sentences: [String] = []
+        var current = ""
+        let chars = Array(clipped)
+        for (i, ch) in chars.enumerated() {
+            current.append(ch)
+            let isPeriodEnd = ch == "." && (i + 1 >= chars.count || chars[i + 1] == " " || chars[i + 1] == "\n")
+            if delimiters.contains(ch) || isPeriodEnd {
+                let s = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty {
+                    sentences.append(s)
+                }
+                current = ""
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            sentences.append(tail)
+        }
+        return sentences
+    }
+
+    /// Builds the OpenAI-compatible `/v1/audio/speech` JSON payload for local/cloud neural TTS servers.
+    nonisolated public static func buildNeuralSpeechRequestBody(
+        text: String,
+        model: String,
+        voice: String
+    ) throws -> Data {
+        let payload: [String: Any] = [
+            "model": model.isEmpty ? "kokoro" : model,
+            "input": text,
+            "voice": voice.isEmpty ? "alloy" : voice,
+            "response_format": "wav"
+        ]
+        return try JSONSerialization.data(withJSONObject: payload)
     }
 
     /// Pure utterance-ID tracker helper (testable without invoking system audio playback).
@@ -695,36 +776,137 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     public private(set) var lastSpokenText: String = ""
     public private(set) var lastSpokeAt: Date = .distantPast
 
-    /// Speaks immediately (cancelling any prior utterance).
+    /// Speaks immediately (cancelling any prior utterance) with sentence-level streaming.
     public func speak(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
         stop()
-        lastSpokenText = trimmed
-        lastSpokeAt = Date()
-        let utterance = makeUtterance(for: trimmed)
-        activeUtteranceIDs.insert(ObjectIdentifier(utterance))
-        setSpeakingState(true)
-        synthesizer.speak(utterance)
+        enqueue(trimmed)
     }
 
-    /// Queues a short status/reply utterance without cutting off an in-progress phrase.
+    /// Queues sentence-split reply clauses without cutting off an in-progress phrase.
     public func enqueue(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
+        let clauses = Self.splitIntoSpeakableSentences(trimmed)
+        guard !clauses.isEmpty else { return }
         lastSpokenText = trimmed
         lastSpokeAt = Date()
-        let utterance = makeUtterance(for: trimmed)
-        activeUtteranceIDs.insert(ObjectIdentifier(utterance))
-        setSpeakingState(true)
-        synthesizer.speak(utterance)
+
+        if !ttsBaseURL.isEmpty {
+            pendingNeuralSentences.append(contentsOf: clauses)
+            startNeuralQueueIfNeeded()
+            return
+        }
+
+        for clause in clauses {
+            let utterance = makeUtterance(for: clause)
+            activeUtteranceIDs.insert(ObjectIdentifier(utterance))
+            setSpeakingState(true)
+            synthesizer.speak(utterance)
+        }
     }
 
     public func stop() {
+        neuralGeneration &+= 1
+        neuralQueueTask?.cancel()
+        neuralQueueTask = nil
+        pendingNeuralSentences.removeAll()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        if let cont = audioPlayerContinuation {
+            audioPlayerContinuation = nil
+            cont.resume()
+        }
         activeUtteranceIDs.removeAll()
         if synthesizer.isSpeaking || isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
             setSpeakingState(false)
+        }
+    }
+
+    private func startNeuralQueueIfNeeded() {
+        guard neuralQueueTask == nil else { return }
+        let gen = neuralGeneration
+        neuralQueueTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.neuralGeneration == gen {
+                    self.neuralQueueTask = nil
+                    if self.activeUtteranceIDs.isEmpty && self.audioPlayer == nil {
+                        self.setSpeakingState(false)
+                    }
+                }
+            }
+            while !self.pendingNeuralSentences.isEmpty, self.neuralGeneration == gen, !Task.isCancelled {
+                let sentence = self.pendingNeuralSentences.removeFirst()
+                let played = await self.speakSentenceViaNeuralEndpoint(sentence, generation: gen)
+                guard self.neuralGeneration == gen, !Task.isCancelled else { return }
+                if !played {
+                    // Seamless automatic fallback to macOS system voice when neural TTS is offline
+                    let utterance = self.makeUtterance(for: sentence)
+                    self.activeUtteranceIDs.insert(ObjectIdentifier(utterance))
+                    self.setSpeakingState(true)
+                    self.synthesizer.speak(utterance)
+                }
+            }
+        }
+    }
+
+    private func speakSentenceViaNeuralEndpoint(_ sentence: String, generation: UInt64) async -> Bool {
+        let base = ttsBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpointString = base.hasSuffix("/v1/audio/speech")
+            ? base
+            : (base.hasSuffix("/v1") ? "\(base)/audio/speech" : "\(base)/v1/audio/speech")
+        guard let url = URL(string: endpointString),
+              let body = try? Self.buildNeuralSpeechRequestBody(text: sentence, model: ttsModel, voice: ttsVoice) else {
+            return false
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        guard let (data, resp) = try? await urlSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty,
+              neuralGeneration == generation,
+              !Task.isCancelled else {
+            return false
+        }
+
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.prepareToPlay()
+            self.audioPlayer = player
+            self.setSpeakingState(true)
+            self.lastSpokeAt = Date()
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                self.audioPlayerContinuation = cont
+                if !player.play() {
+                    self.audioPlayerContinuation = nil
+                    cont.resume()
+                }
+            }
+            if self.audioPlayer === player {
+                self.audioPlayer = nil
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.lastSpokeAt = Date()
+            if let cont = self.audioPlayerContinuation {
+                self.audioPlayerContinuation = nil
+                cont.resume()
+            }
         }
     }
 
