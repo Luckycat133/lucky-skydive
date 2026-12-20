@@ -435,6 +435,8 @@ public final class SystemSettingsAccessCoordinator {
     private weak var manager: PermissionManager?
     private var monitorTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
+    private var activationTask: Task<Void, Never>?
+    private var tccResetTask: Task<Void, Never>?
     private var accessoryWindow: SystemSettingsAccessoryWindow?
     private var arrowWindow: PermissionGuideArrowWindow?
     private var suspendedWindows: [NSWindow] = []
@@ -445,6 +447,8 @@ public final class SystemSettingsAccessCoordinator {
     @ObservationIgnored private var workspaceObserver: NSObjectProtocol?
 
     public static let pendingResumeDefaultsKey = "skydive.pendingPermissionGuideAfterRestart"
+    private static let activationSettleDelays: [Duration] = [.milliseconds(220), .milliseconds(320)]
+    private static let autoAdvanceDelay: Duration = .milliseconds(1100)
 
     public init() {}
 
@@ -473,22 +477,32 @@ public final class SystemSettingsAccessCoordinator {
         case .microphone: service = "Microphone"
         }
         let targetKind = guide.permission
-        Task.detached(priority: .userInitiated) {
+        tccResetTask?.cancel()
+        tccResetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let exitCode = await Self.runTCCReset(service: service, bundleID: bundleID)
+            guard !Task.isCancelled else { return }
+            _ = exitCode
+            self.manager?.refresh()
+            self.manager?.openSystemSettings(for: targetKind)
+            self.activateSystemSettings()
+        }
+    }
+
+    private nonisolated static func runTCCReset(service: String, bundleID: String) async -> Int32 {
+        await withTaskCancellationHandler {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             process.arguments = ["reset", service, bundleID]
             do {
                 try process.run()
                 process.waitUntilExit()
+                return process.terminationStatus
             } catch {
-                // Best-effort reset; ignore non-fatal launch failures.
+                return -1
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.manager?.refresh()
-                self.manager?.openSystemSettings(for: targetKind)
-                self.activateSystemSettings()
-            }
+        } onCancel: {
+            // Best-effort cancellation hook for pending reset tasks.
         }
     }
 
@@ -567,24 +581,7 @@ public final class SystemSettingsAccessCoordinator {
 
         startMonitoring()
         activateSystemSettings()
-
-        // Yield activation and bring System Settings cleanly to the front beside the companion panel.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(220))
-            guard let self, self.isPresentingGuide else { return }
-            self.activateSystemSettings()
-            self.updateLayoutAndWindows(
-                settingsWin: SystemSettingsApp.frontmostSettingsWindowFrame(),
-                hasAuthWindow: SystemSettingsApp.hasAuthenticationWindow()
-            )
-            try? await Task.sleep(for: .milliseconds(320))
-            guard self.isPresentingGuide else { return }
-            self.activateSystemSettings()
-            self.updateLayoutAndWindows(
-                settingsWin: SystemSettingsApp.frontmostSettingsWindowFrame(),
-                hasAuthWindow: SystemSettingsApp.hasAuthenticationWindow()
-            )
-        }
+        scheduleActivationSettleSequence()
     }
 
     public func switchPermission(to kind: SkydivePermissionKind) {
@@ -666,6 +663,10 @@ public final class SystemSettingsAccessCoordinator {
         monitorTask = nil
         autoAdvanceTask?.cancel()
         autoAdvanceTask = nil
+        activationTask?.cancel()
+        activationTask = nil
+        tccResetTask?.cancel()
+        tccResetTask = nil
         transitionController.cancel()
         isTransitioningIn = false
         launchGraceDeadline = nil
@@ -702,6 +703,21 @@ public final class SystemSettingsAccessCoordinator {
         if let app = SystemSettingsApp.runningApplication() {
             NSApplication.shared.yieldActivation(to: app)
             app.activate()
+        }
+    }
+
+    private func scheduleActivationSettleSequence() {
+        activationTask?.cancel()
+        activationTask = Task { @MainActor [weak self] in
+            for delay in Self.activationSettleDelays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, self.isPresentingGuide else { return }
+                self.activateSystemSettings()
+                self.updateLayoutAndWindows(
+                    settingsWin: SystemSettingsApp.frontmostSettingsWindowFrame(),
+                    hasAuthWindow: SystemSettingsApp.hasAuthenticationWindow()
+                )
+            }
         }
     }
 

@@ -289,7 +289,13 @@ extension DesktopSession {
 
             if let active = activeTask {
                 Task {
-                    try? await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: "Paused: \(reason)")
+                    do {
+                        try await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: "Paused: \(reason)")
+                    } catch {
+                        let detail = "Task #\(active.id) pause failed: \(error.localizedDescription)"
+                        pendingStateSyncNotes.append("Task store state-sync drift: \(detail)")
+                        log.append(channel: .system, title: "Task state sync drift", detail: detail)
+                    }
                     await reloadTasksAndNotes()
                 }
             }
@@ -335,7 +341,13 @@ extension DesktopSession {
                     _ = await self.recorder.finish()
                 }
                 if let active = taskToPause {
-                    try? await self.taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
+                    do {
+                        try await self.taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
+                    } catch {
+                        let detail = "Task #\(active.id) stop-pause failed: \(error.localizedDescription)"
+                        self.pendingStateSyncNotes.append("Task store state-sync drift: \(detail)")
+                        self.log.append(channel: .system, title: "Task state sync drift", detail: detail)
+                    }
                     await self.reloadTasksAndNotes()
                 }
             }

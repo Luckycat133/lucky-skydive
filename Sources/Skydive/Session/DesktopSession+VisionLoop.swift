@@ -109,7 +109,13 @@ extension DesktopSession {
             var taskRec: SessionTaskRecord?
             do {
                 if let existingTask {
-                    try? await taskStore?.updateTask(id: existingTask.id, state: .active)
+                    do {
+                        try await taskStore?.updateTask(id: existingTask.id, state: .active)
+                    } catch {
+                        let message = "Failed to mark task #\(existingTask.id) active: \(error.localizedDescription)"
+                        pendingStateSyncNotes.append("Task store state-sync drift: \(message)")
+                        log.append(channel: .system, title: "Task state sync warning", detail: message)
+                    }
                     taskRec = existingTask
                 } else {
                     taskRec = try await taskStore?.createTask(
@@ -124,10 +130,27 @@ extension DesktopSession {
 
                 // Start recording if enabled
                 if preferences.recordingConfig.enabled {
-                    if let firstFrame = try? await screenCapture.captureSingleFrame(settings: preferences.captureSettings) {
-                        _ = try? recorder.start(configuration: preferences.recordingConfig, videoSize: firstFrame.pictureSize)
+                    do {
+                        let firstFrame = try await screenCapture.captureSingleFrame(settings: preferences.captureSettings)
+                        do {
+                            _ = try recorder.start(configuration: preferences.recordingConfig, videoSize: firstFrame.pictureSize)
+                        } catch {
+                            let detail = error.localizedDescription
+                            pendingStateSyncNotes.append("Recording start failed: \(detail)")
+                            log.append(channel: .system, title: "Recording start failed", detail: detail)
+                        }
+                    } catch {
+                        let detail = error.localizedDescription
+                        pendingStateSyncNotes.append("Initial capture frame failed: \(detail)")
+                        log.append(channel: .system, title: "Initial capture frame failed", detail: detail)
                     }
-                    try? await screenCapture.start(settings: preferences.captureSettings)
+                    do {
+                        try await screenCapture.start(settings: preferences.captureSettings)
+                    } catch {
+                        let detail = error.localizedDescription
+                        pendingStateSyncNotes.append("Screen capture start failed: \(detail)")
+                        log.append(channel: .system, title: "Screen capture start failed", detail: detail)
+                    }
                 }
 
                 var pendingToolFeedback: [(callID: String, name: String, result: String)] = []
