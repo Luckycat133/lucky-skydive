@@ -401,7 +401,8 @@ public enum WAVAudioEncoder {
 }
 
 /// Voice Activity Detection utterance accumulator with 250ms pre-roll, real voiced-speech gating,
-/// and trailing-silence trimming so Qwen3-ASR receives crisp audio immediately after speech ends.
+/// anti-blip trailing-silence protection, Freefall-style noise-escape endpointing, and
+/// trailing-silence trimming so Qwen3-ASR receives crisp audio immediately after speech ends.
 public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private let sampleRate: Int
@@ -409,6 +410,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private var silenceCommitMs: Int
     private let preRollLimitBytes: Int
     private let minVoicedDurationMs: Double
+    private let manualFlushMinSpeechMs: Double
+    private let resumeSpeechConfirmMs: Double
     private let minPeakSpeechRMS: Float
     private let trailingKeepBytes: Int
     private let maxUtteranceBytes: Int
@@ -419,6 +422,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private var silenceAccumulatedMs: Double = 0
     private var voicedDurationMs: Double = 0
     private var lastVoicedEndByteOffset: Int = 0
+    private var resumedSpeechMs: Double = 0
+    private var pendingResumedPeakRMS: Float = 0
     /// Peak chunk RMS observed during the current utterance (for Freefall-style noise-escape endpointing).
     private var peakSpeechRMS: Float = 0
     /// Consecutive ms where audio stayed well below `peakSpeechRMS` (e.g. fan/AC hum keeping raw VAD true).
@@ -430,6 +435,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
         self.silenceCommitMs = LocalVoiceASRSettings.clampSilenceCommitMs(silenceCommitMs)
         self.preRollLimitBytes = self.bytesPerMillisecond * 250
         self.minVoicedDurationMs = 200
+        self.manualFlushMinSpeechMs = 160
+        self.resumeSpeechConfirmMs = 80
         self.minPeakSpeechRMS = 0.018
         self.trailingKeepBytes = self.bytesPerMillisecond * 150
         self.maxUtteranceBytes = self.bytesPerMillisecond * 30_000
@@ -453,6 +460,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
             silenceAccumulatedMs = 0
             voicedDurationMs = 0
             lastVoicedEndByteOffset = 0
+            resumedSpeechMs = 0
+            pendingResumedPeakRMS = 0
             peakSpeechRMS = 0
             noiseEscapeAccumulatedMs = 0
         }
@@ -487,75 +496,75 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                     inSpeech = true
                     silenceAccumulatedMs = 0
                     voicedDurationMs = 0
+                    lastVoicedEndByteOffset = 0
+                    resumedSpeechMs = 0
+                    pendingResumedPeakRMS = 0
                     peakSpeechRMS = chunkRMS
                     noiseEscapeAccumulatedMs = 0
                     activeBuffer.removeAll(keepingCapacity: true)
                     activeBuffer.append(preRoll)
                     preRoll.removeAll(keepingCapacity: true)
+                    activeBuffer.append(pcm16Chunk)
+                    voicedDurationMs += chunkMs
+                    lastVoicedEndByteOffset = activeBuffer.count
+                } else if silenceAccumulatedMs >= 150 {
+                    // During an active trailing-silence countdown, require >= 80ms of continuous
+                    // speech before resetting the timer so a single stray keyclick/breath never
+                    // stalls utterance commit.
+                    activeBuffer.append(pcm16Chunk)
+                    resumedSpeechMs += chunkMs
+                    pendingResumedPeakRMS = max(pendingResumedPeakRMS, chunkRMS)
+                    if resumedSpeechMs >= resumeSpeechConfirmMs {
+                        voicedDurationMs += resumedSpeechMs
+                        peakSpeechRMS = max(peakSpeechRMS, pendingResumedPeakRMS)
+                        lastVoicedEndByteOffset = activeBuffer.count
+                        silenceAccumulatedMs = 0
+                        resumedSpeechMs = 0
+                        pendingResumedPeakRMS = 0
+                        noiseEscapeAccumulatedMs = 0
+                    }
                 } else {
                     silenceAccumulatedMs = 0
+                    resumedSpeechMs = 0
+                    pendingResumedPeakRMS = 0
                     if chunkRMS > peakSpeechRMS {
                         peakSpeechRMS = chunkRMS
                     }
-                }
-                activeBuffer.append(pcm16Chunk)
+                    activeBuffer.append(pcm16Chunk)
 
-                // Freefall-style noise-escape endpointing: if real speech occurred and energy then drops
-                // well below the utterance's speech peak (e.g. constant fan/AC hum keeping static VAD pinned),
-                // finalize cleanly instead of hanging until the 30s hard cap.
-                let isRelativeNoiseFloor = voicedDurationMs >= minVoicedDurationMs
-                    && peakSpeechRMS > 0.015
-                    && chunkRMS < peakSpeechRMS * 0.28
-                if isRelativeNoiseFloor {
-                    noiseEscapeAccumulatedMs += chunkMs
-                    let escapeThresholdMs = max(Double(silenceCommitMs) + 300.0, 750.0)
-                    if noiseEscapeAccumulatedMs >= escapeThresholdMs {
-                        let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
-                        let completed = Data(activeBuffer.prefix(keepEnd))
-                        activeBuffer.removeAll(keepingCapacity: true)
-                        inSpeech = false
-                        silenceAccumulatedMs = 0
-                        voicedDurationMs = 0
-                        lastVoicedEndByteOffset = 0
-                        peakSpeechRMS = 0
+                    // Freefall-style noise-escape endpointing: if real speech occurred and energy then drops
+                    // well below the utterance's speech peak (e.g. constant fan/AC hum keeping static VAD pinned),
+                    // finalize cleanly instead of hanging until the 30s hard cap.
+                    let isRelativeNoiseFloor = voicedDurationMs >= minVoicedDurationMs
+                        && peakSpeechRMS > 0.015
+                        && chunkRMS < peakSpeechRMS * 0.28
+                    if isRelativeNoiseFloor {
+                        noiseEscapeAccumulatedMs += chunkMs
+                        let escapeThresholdMs = max(Double(silenceCommitMs) + 300.0, 750.0)
+                        if noiseEscapeAccumulatedMs >= escapeThresholdMs {
+                            return finishLocked(trimExcessSilence: true, minRequiredSpeechMs: minVoicedDurationMs)
+                        }
+                    } else {
                         noiseEscapeAccumulatedMs = 0
-                        return completed
+                        voicedDurationMs += chunkMs
+                        lastVoicedEndByteOffset = activeBuffer.count
                     }
-                } else {
-                    noiseEscapeAccumulatedMs = 0
-                    voicedDurationMs += chunkMs
-                    lastVoicedEndByteOffset = activeBuffer.count
                 }
 
                 if activeBuffer.count >= maxUtteranceBytes {
-                    let completed = activeBuffer
-                    activeBuffer.removeAll(keepingCapacity: true)
-                    inSpeech = false
-                    silenceAccumulatedMs = 0
-                    voicedDurationMs = 0
-                    lastVoicedEndByteOffset = 0
-                    peakSpeechRMS = 0
-                    noiseEscapeAccumulatedMs = 0
-                    return completed
+                    return finishLocked(trimExcessSilence: false, minRequiredSpeechMs: minVoicedDurationMs)
                 }
                 return nil
             }
 
             if inSpeech {
                 activeBuffer.append(pcm16Chunk)
+                resumedSpeechMs = 0
+                pendingResumedPeakRMS = 0
+                noiseEscapeAccumulatedMs = 0
                 silenceAccumulatedMs += chunkMs
                 if silenceAccumulatedMs >= Double(silenceCommitMs) {
-                    let hadEnoughSpeech = voicedDurationMs >= minVoicedDurationMs && peakSpeechRMS >= minPeakSpeechRMS
-                    let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
-                    let completed = hadEnoughSpeech ? Data(activeBuffer.prefix(keepEnd)) : nil
-                    activeBuffer.removeAll(keepingCapacity: true)
-                    inSpeech = false
-                    silenceAccumulatedMs = 0
-                    voicedDurationMs = 0
-                    lastVoicedEndByteOffset = 0
-                    peakSpeechRMS = 0
-                    noiseEscapeAccumulatedMs = 0
-                    return completed
+                    return finishLocked(trimExcessSilence: true, minRequiredSpeechMs: minVoicedDurationMs)
                 }
                 return nil
             } else {
@@ -571,20 +580,37 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     /// Immediately commits any buffered speech (e.g., when user taps the mic button to stop speaking).
     public func flushIfSpeech() -> Data? {
         lock.withLock {
-            defer {
-                activeBuffer.removeAll(keepingCapacity: true)
+            guard inSpeech else {
                 preRoll.removeAll(keepingCapacity: true)
-                inSpeech = false
-                silenceAccumulatedMs = 0
-                voicedDurationMs = 0
-                lastVoicedEndByteOffset = 0
-                peakSpeechRMS = 0
-                noiseEscapeAccumulatedMs = 0
+                return nil
             }
-            guard inSpeech, voicedDurationMs >= 160, peakSpeechRMS >= minPeakSpeechRMS else { return nil }
-            let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
-            return Data(activeBuffer.prefix(keepEnd))
+            return finishLocked(trimExcessSilence: true, minRequiredSpeechMs: manualFlushMinSpeechMs)
         }
+    }
+
+    private func finishLocked(trimExcessSilence: Bool, minRequiredSpeechMs: Double) -> Data? {
+        let hadEnoughSpeech = voicedDurationMs >= minRequiredSpeechMs && peakSpeechRMS >= minPeakSpeechRMS
+        let keepEnd: Int
+        if trimExcessSilence {
+            let rawEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
+            // Keep 2-byte PCM16 sample alignment
+            keepEnd = rawEnd - (rawEnd % 2)
+        } else {
+            keepEnd = activeBuffer.count
+        }
+        let completed: Data? = (hadEnoughSpeech && keepEnd > 0) ? Data(activeBuffer.prefix(keepEnd)) : nil
+
+        activeBuffer.removeAll(keepingCapacity: true)
+        preRoll.removeAll(keepingCapacity: true)
+        inSpeech = false
+        silenceAccumulatedMs = 0
+        voicedDurationMs = 0
+        lastVoicedEndByteOffset = 0
+        resumedSpeechMs = 0
+        pendingResumedPeakRMS = 0
+        peakSpeechRMS = 0
+        noiseEscapeAccumulatedMs = 0
+        return completed
     }
 }
 

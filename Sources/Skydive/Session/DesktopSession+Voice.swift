@@ -3,9 +3,12 @@ import AVFoundation
 import DesktopCapture
 import DesktopControl
 import Foundation
+import os
 import SkyPermissions
 import SkydiveSupport
 import SkydiveTransceiver
+
+private let voiceAudioLogger = Logger(subsystem: "com.skydive.clone", category: "VoiceAudio")
 
 /// Voice lifecycle, local Qwen3-ASR live transcription with generation-guarded stop cancellation,
 /// and serialized Realtime WebSocket tool execution extracted from `DesktopSession`.
@@ -53,6 +56,7 @@ extension DesktopSession {
 
     public func startVoiceMode() {
         applyPreferencesToSubsystems()
+        permissions.refresh()
         let profile = preferences.activeProfile
 
         guard permissions.snapshot.microphone else {
@@ -102,6 +106,8 @@ extension DesktopSession {
         }
 
         let startGeneration = teardownGuard.advance()
+        localVoiceGeneration &+= 1
+        audioEngine.stopAsync()
         log.configureConnectionThresholds(isRealtime: true)
         sounds.play(.voiceStart)
         isVoiceActive = true
@@ -122,7 +128,8 @@ extension DesktopSession {
             guard let self else { return }
             await self.pendingTeardownTask?.value
             guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
-                  self.isVoiceActive else { return }
+                  self.isVoiceActive,
+                  !self.isLocalVoiceMode else { return }
             do {
                 try await self.screenCapture.start(settings: self.preferences.captureSettings)
                 let frame = try await self.screenCapture.captureSingleFrame(settings: self.preferences.captureSettings)
@@ -142,20 +149,59 @@ extension DesktopSession {
                     runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary()
                 )
 
-                try self.audioEngine.start(
+                guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                      self.isVoiceActive,
+                      !self.isLocalVoiceMode else { return }
+                try await self.audioEngine.startAsync(
                     targetSampleRate: profile.provider.audioSampleRate,
                     enableVoiceProcessing: self.preferences.localVoiceASR.enableVoiceProcessing
                 )
+                switch VoiceStartLifecyclePolicy.completionDisposition(
+                    isGenerationCurrent: self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                    isVoiceActive: self.isVoiceActive,
+                    matchesExpectedMode: !self.isLocalVoiceMode
+                ) {
+                case .proceed:
+                    break
+                case .stopAudioAndIgnore:
+                    self.audioEngine.stopAsync()
+                    return
+                case .ignoreWithoutStoppingAudio:
+                    return
+                }
                 try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
                     Task { @MainActor in
                         self?.handleRealtimeEvent(event)
                     }
                 }
+            } catch is CancellationError {
+                if VoiceStartLifecyclePolicy.cancellationDisposition(
+                    isGenerationCurrent: self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                    isVoiceActive: self.isVoiceActive,
+                    matchesExpectedMode: !self.isLocalVoiceMode
+                ) == .resetCurrentVoiceSession {
+                    self.stopVoiceMode(playSound: false)
+                }
+                return
             } catch {
+                guard self.teardownGuard.shouldExecuteTeardown(forCapturedGeneration: startGeneration),
+                      !self.isLocalVoiceMode else { return }
                 self.stopVoiceMode(playSound: false)
-                self.noticeMessage = "Couldn’t start voice: \(error.localizedDescription)"
+                self.permissions.refresh()
+                let detail = Self.detailedAudioErrorDescription(error)
+                let hwSummary = DesktopAudioEngine.audioInputDiagnosticsSummary()
+                voiceAudioLogger.error("Realtime voice startup failed: \(detail, privacy: .public) | \(hwSummary, privacy: .public)")
+                if let skydiveError = error as? SkydiveError, case .permissionDenied(let msg) = skydiveError {
+                    self.noticeMessage = msg
+                } else if let skydiveError = error as? SkydiveError,
+                          case .apple(let msg, _) = skydiveError,
+                          msg.localizedCaseInsensitiveContains("no active microphone") {
+                    self.noticeMessage = msg
+                } else {
+                    self.noticeMessage = "Couldn’t start voice: \(detail)"
+                }
                 self.runState = .error
-                self.log.append(channel: .error, title: "Voice startup failed", detail: error.localizedDescription)
+                self.log.append(channel: .error, title: "Voice startup failed", detail: "\(detail) (\(hwSummary))")
             }
         }
     }
@@ -163,47 +209,90 @@ extension DesktopSession {
     func startLocalQwenVoiceMode() {
         localVoiceGeneration &+= 1
         let generation = localVoiceGeneration
+        audioEngine.stopAsync()
         let wasWorking = (runState == .working)
-        sounds.play(.voiceStart)
         utteranceAccumulator.reset()
         utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
         isVoiceActive = true
         isLocalVoiceMode = true
         isTranscribingLocalVoice = false
         if !wasWorking {
-            runState = .listening
-            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
+            runState = .connecting
+            statusHeadline = "Starting microphone…"
             glassForm = .collapsed
             desktopInput.resetCancellation()
         }
         noticeMessage = nil
 
-        do {
-            try audioEngine.start(
-                targetSampleRate: 16_000,
-                enablePlayback: false,
-                enableVoiceProcessing: preferences.localVoiceASR.enableVoiceProcessing
-            )
-            let vpioLabel = audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
-            log.append(
-                channel: .system,
-                title: "Local Qwen3-ASR voice listening",
-                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)\(vpioLabel)"
-            )
-        } catch {
-            stopVoiceMode(playSound: false)
-            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
-            if !wasWorking {
-                runState = .error
-            }
-            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
-            return
-        }
-
-        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
         let asrSettings = preferences.localVoiceASR
+        let activeModelName = preferences.activeProfile.model
+
         Task { @MainActor [weak self] in
             guard let self else { return }
+            guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+            do {
+                try await self.audioEngine.startAsync(
+                    targetSampleRate: 16_000,
+                    enablePlayback: false,
+                    enableVoiceProcessing: asrSettings.enableVoiceProcessing
+                )
+                switch VoiceStartLifecyclePolicy.completionDisposition(
+                    isGenerationCurrent: self.localVoiceGeneration == generation,
+                    isVoiceActive: self.isVoiceActive,
+                    matchesExpectedMode: self.isLocalVoiceMode
+                ) {
+                case .proceed:
+                    break
+                case .stopAudioAndIgnore:
+                    self.audioEngine.stopAsync()
+                    return
+                case .ignoreWithoutStoppingAudio:
+                    return
+                }
+                if self.runState != .working {
+                    self.runState = .listening
+                    self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
+                }
+                self.sounds.play(.voiceStart)
+                let vpioLabel = self.audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
+                self.log.append(
+                    channel: .system,
+                    title: "Local Qwen3-ASR voice listening",
+                    detail: "Endpoint: \(asrSettings.baseURL) (\(asrSettings.model)) → \(activeModelName)\(vpioLabel)"
+                )
+            } catch is CancellationError {
+                if VoiceStartLifecyclePolicy.cancellationDisposition(
+                    isGenerationCurrent: self.localVoiceGeneration == generation,
+                    isVoiceActive: self.isVoiceActive,
+                    matchesExpectedMode: self.isLocalVoiceMode
+                ) == .resetCurrentVoiceSession {
+                    self.stopVoiceMode(playSound: false)
+                }
+                return
+            } catch {
+                guard self.localVoiceGeneration == generation, self.isLocalVoiceMode else { return }
+                self.stopVoiceMode(playSound: false)
+                self.permissions.refresh()
+                let detail = Self.detailedAudioErrorDescription(error)
+                let hwSummary = DesktopAudioEngine.audioInputDiagnosticsSummary()
+                voiceAudioLogger.error("Local voice startup failed: \(detail, privacy: .public) | \(hwSummary, privacy: .public)")
+                if let skydiveError = error as? SkydiveError, case .permissionDenied(let msg) = skydiveError {
+                    self.noticeMessage = msg
+                } else if let skydiveError = error as? SkydiveError,
+                          case .apple(let msg, _) = skydiveError,
+                          msg.localizedCaseInsensitiveContains("no active microphone") {
+                    self.noticeMessage = msg
+                } else {
+                    self.noticeMessage = "Couldn’t start microphone: \(detail)"
+                }
+                if !wasWorking {
+                    self.runState = .error
+                }
+                self.log.append(channel: .error, title: "Local voice startup failed", detail: "\(detail) (\(hwSummary))")
+                return
+            }
+
+            // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
             let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
             guard !quickHealth.isReachable else { return }
             guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
@@ -494,7 +583,6 @@ extension DesktopSession {
         localVoiceGeneration &+= 1
         let isTaskRunning = (runState == .working)
         let teardownGeneration: UInt64? = (isTaskRunning || preserveTeardownGeneration) ? nil : teardownGuard.advance()
-        if playSound { sounds.play(.voiceEnd) }
         localSpeaker.stop()
         isAssistantSpeaking = false
         audioEngine.meter.setAssistantSpeaking(false)
@@ -504,8 +592,8 @@ extension DesktopSession {
         speechLevel = 0
         isUserSpeaking = false
         utteranceAccumulator.reset()
-        localSpeaker.stop()
-        audioEngine.stop()
+        audioEngine.stopAsync()
+        if playSound { sounds.play(.voiceEnd) }
         if !isTaskRunning {
             cursorOverlay.hide()
             cursorOverlay.restoreSystemCursorIfNeeded()
@@ -683,6 +771,18 @@ extension DesktopSession {
         voiceToolWorkerID = nil
         isExecutingVoiceTool = false
         refreshAgentActing()
+    }
+
+    static func detailedAudioErrorDescription(_ error: Error) -> String {
+        if let skydiveError = error as? SkydiveError {
+            return skydiveError.localizedDescription
+        }
+        let nsError = error as NSError
+        let base = nsError.localizedDescription
+        if base.contains("\(nsError.code)") {
+            return base
+        }
+        return "\(base) [\(nsError.domain) \(nsError.code)]"
     }
 
     func resumeVoiceToolsAfterUserTurn() {

@@ -383,9 +383,20 @@ public final class DesktopSession {
                 }
             }
         }
-        audioEngine.onAudioError = { [weak self] err in
+        audioEngine.onAudioErrorWithGeneration = { [weak self] err, errorGeneration in
             Task { @MainActor in
-                self?.log.append(channel: .error, title: "Audio engine error", detail: err.localizedDescription)
+                guard let self else { return }
+                guard self.audioEngine.isLifecycleGenerationCurrent(errorGeneration) else { return }
+                let detail = Self.detailedAudioErrorDescription(err)
+                let hwSummary = DesktopAudioEngine.audioInputDiagnosticsSummary()
+                self.log.append(channel: .error, title: "Audio engine error", detail: "\(detail) (\(hwSummary))")
+                if self.isVoiceActive && !self.audioEngine.isCapturingActive {
+                    self.stopVoiceMode(playSound: false)
+                    self.noticeMessage = detail
+                    if self.runState != .working {
+                        self.runState = .error
+                    }
+                }
             }
         }
 
@@ -413,6 +424,9 @@ public final class DesktopSession {
         }
         physicalMonitor.onPacingTab = { [weak self] in
             self?.continuePendingClick()
+        }
+        physicalMonitor.onPhysicalKeyDown = { [weak self] in
+            self?.audioEngine.meter.notifyPhysicalKeystroke()
         }
 
         agentLink.onStopShortcut = { [weak self] in

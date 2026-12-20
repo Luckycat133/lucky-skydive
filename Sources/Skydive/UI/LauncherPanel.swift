@@ -78,9 +78,13 @@ public final class LauncherPanelController {
         if isVisible && session.glassForm == .expanded {
             hide()
         } else {
-            show(expand: true)
-            if session.preferences.opensWithVoice && !session.isVoiceActive {
+            let willStartVoice = session.preferences.opensWithVoice && !session.isVoiceActive
+            if willStartVoice {
+                session.glassForm = .collapsed
+                show(expand: false)
                 session.startVoiceMode()
+            } else {
+                show(expand: true)
             }
         }
     }

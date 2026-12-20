@@ -99,9 +99,11 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
     // MARK: - Composer Dock Flight Presentation
 
-    func showComposer(expand: Bool = true) {
+    func showComposer(expand: Bool = true, immediate: Bool = false) {
         guard let launcherController else { return }
-        if launcherController.isVisible {
+        if immediate || launcherController.isVisible {
+            DockFlightCarrierPanel.shared.cancelFlight()
+            isAnimatingFlight = false
             launcherController.show(expand: expand)
             DockFlightCoordinator.shared.setState(.away)
             hasShownComposerAtLeastOnce = true
@@ -117,7 +119,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         DockFlightCoordinator.shared.setState(.away)
         DockFlightCarrierPanel.shared.flyTakeoff(from: dockAnchor.tileRect, to: targetRect) { [weak self] in
             guard let self else { return }
-            self.launcherController?.show(expand: expand)
+            self.launcherController?.show(expand: expand && !self.session.isVoiceActive)
             self.isAnimatingFlight = false
         }
     }
@@ -142,9 +144,15 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         if isVisible && session.glassForm == .expanded {
             hideComposer()
         } else {
-            showComposer(expand: true)
-            if session.preferences.opensWithVoice && !session.isVoiceActive {
+            let willStartVoice = session.preferences.opensWithVoice && !session.isVoiceActive
+            if willStartVoice {
+                session.glassForm = .collapsed
+                // Present the top capsule panel immediately (zero Dock-flight deferral and zero
+                // main-thread audio stall) before starting microphone capture asynchronously.
+                showComposer(expand: false, immediate: true)
                 session.startVoiceMode()
+            } else {
+                showComposer(expand: true)
             }
         }
     }

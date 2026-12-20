@@ -597,36 +597,52 @@ final class OnboardingMicrophoneProbe {
     private(set) var errorMessage: String?
 
     @ObservationIgnored private var engine: DesktopAudioEngine?
+    @ObservationIgnored private var startGeneration: UInt64 = 0
 
     func start() {
         guard !isRunning else { return }
+        startGeneration &+= 1
+        let gen = startGeneration
         let engine = DesktopAudioEngine()
         let speakingThreshold = BlossomTimingPreset.standard.speakingThreshold
         engine.onMeterReading = { [weak self] reading in
             Task { @MainActor in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning, self.startGeneration == gen else { return }
                 self.level = reading.level
                 if reading.isSpeaking || reading.level >= speakingThreshold {
                     self.heardSpeech = true
                 }
             }
         }
-        do {
-            try engine.start(targetSampleRate: 16_000)
-            self.engine = engine
-            isRunning = true
-            heardSpeech = false
-            errorMessage = nil
-        } catch {
-            engine.onMeterReading = nil
-            errorMessage = error.localizedDescription
+        self.engine = engine
+        isRunning = true
+        heardSpeech = false
+        errorMessage = nil
+
+        Task { @MainActor [weak self] in
+            do {
+                try await engine.startAsync(targetSampleRate: 16_000, enablePlayback: false)
+                guard let self, self.isRunning, self.startGeneration == gen else {
+                    engine.stopAsync()
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.startGeneration == gen else { return }
+                engine.onMeterReading = nil
+                self.engine = nil
+                self.isRunning = false
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
     func stop() {
+        startGeneration &+= 1
         isRunning = false
         engine?.onMeterReading = nil
-        engine?.stop()
+        engine?.stopAsync()
         engine = nil
         level = 0
     }

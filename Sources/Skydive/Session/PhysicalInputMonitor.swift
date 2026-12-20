@@ -16,6 +16,9 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var onDoubleEscape: (() -> Void)?
     public var onPhysicalInterruption: ((String) -> Void)?
     public var onPacingTab: (() -> Void)?
+    /// Fired synchronously on the event-tap thread for every real (non-synthetic) physical keyDown,
+    /// allowing `MicrophoneMeter` to suppress keyboard click acoustics without MainActor latency.
+    public var onPhysicalKeyDown: (() -> Void)?
 
     public var isAgentOperating: Bool {
         get { lock.withLock { _isAgentOperating } }
@@ -239,6 +242,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
         switch type {
         case .keyDown:
+            onPhysicalKeyDown?()
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             if keyCode == kVK_Escape {
                 let now = ProcessInfo.processInfo.systemUptime

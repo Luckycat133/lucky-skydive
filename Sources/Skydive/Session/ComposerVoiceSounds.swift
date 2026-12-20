@@ -1,68 +1,86 @@
 import AVFoundation
+import DesktopCapture
 import Foundation
 
 /// Procedural audio feedback chimes mirroring `Skydive.ComposerVoiceSounds` (`start.caf` / `end.caf`).
-@MainActor
-public final class ComposerVoiceSounds {
-    public enum Chime {
+///
+/// Plays pre-synthesized 48kHz mono WAV chimes via `AVAudioPlayer` on a dedicated serial background
+/// queue so UI feedback sounds **never** block `@MainActor` and never trigger `AVAudioEngine`
+/// `-10874` (`kAudioUnitErr_TooManyFramesToProcess`) 5-second Bluetooth HFP stalls when AirPods switch
+/// between 48kHz A2DP and 24kHz HFP.
+public final class ComposerVoiceSounds: @unchecked Sendable {
+    public enum Chime: Sendable {
         case voiceStart
         case voiceEnd
         case stop
         case confirm
     }
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
-    private var format: AVAudioFormat?
+    private let playbackQueue = DispatchQueue(label: "com.skydive.composer.sounds", qos: .userInitiated)
+    private let chimeWAVs: [Chime: Data]
+    private var activePlayer: AVAudioPlayer?
+    private var cleanupWorkItem: DispatchWorkItem?
 
     public init() {
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)
-        self.format = fmt
-        if let fmt {
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: fmt)
+        self.chimeWAVs = [
+            .voiceStart: Self.synthesizeWAV(notes: [(523.25, 0.08), (659.25, 0.11)]), // C5 -> E5 gentle lift
+            .voiceEnd: Self.synthesizeWAV(notes: [(587.33, 0.08), (440.0, 0.12)]),    // D5 -> A4 soft settle
+            .stop: Self.synthesizeWAV(notes: [(392.0, 0.07), (329.63, 0.11)]),        // G4 -> E4 stop tone
+            .confirm: Self.synthesizeWAV(notes: [(659.25, 0.07), (783.99, 0.09)]),    // E5 -> G5 crisp confirm
+        ]
+    }
+
+    deinit {
+        cleanupWorkItem?.cancel()
+        activePlayer?.stop()
+    }
+
+    /// Plays `chime` asynchronously on the dedicated audio feedback queue without ever blocking the caller.
+    public func play(_ chime: Chime) {
+        guard let wavData = chimeWAVs[chime] else { return }
+        playbackQueue.async { [weak self] in
+            guard let self else { return }
+            self.cleanupWorkItem?.cancel()
+            self.cleanupWorkItem = nil
+            self.activePlayer?.stop()
+            self.activePlayer = nil
+
+            do {
+                let player = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+                player.volume = 0.85
+                player.prepareToPlay()
+                if player.play() {
+                    self.activePlayer = player
+                    let releaseDelay = max(0.35, player.duration + 0.18)
+                    let work = DispatchWorkItem { [weak self, weak player] in
+                        guard let self, let player, self.activePlayer === player else { return }
+                        player.stop()
+                        self.activePlayer = nil
+                        self.cleanupWorkItem = nil
+                    }
+                    self.cleanupWorkItem = work
+                    self.playbackQueue.asyncAfter(deadline: .now() + releaseDelay, execute: work)
+                }
+            } catch {
+                self.activePlayer = nil
+            }
         }
     }
 
-    public func play(_ chime: Chime) {
-        guard let fmt = format else { return }
-        let notes: [(freq: Double, duration: Double)]
-        switch chime {
-        case .voiceStart:
-            notes = [(523.25, 0.08), (659.25, 0.11)] // C5 -> E5 gentle lift
-        case .voiceEnd:
-            notes = [(587.33, 0.08), (440.0, 0.12)] // D5 -> A4 soft settle
-        case .stop:
-            notes = [(392.0, 0.07), (329.63, 0.11)] // G4 -> E4 stop tone
-        case .confirm:
-            notes = [(659.25, 0.07), (783.99, 0.09)] // E5 -> G5 crisp confirm
-        }
-
-        let sampleRate = fmt.sampleRate
-        let totalSamples = notes.reduce(0) { $0 + Int($1.duration * sampleRate) }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalSamples)),
-              let samples = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(totalSamples)
-
-        var offset = 0
+    private static func synthesizeWAV(notes: [(freq: Double, duration: Double)], sampleRate: Int = 48_000) -> Data {
+        let totalSamples = notes.reduce(0) { $0 + Int($1.duration * Double(sampleRate)) }
+        var pcm = Data(capacity: totalSamples * MemoryLayout<Int16>.size)
         for note in notes {
-            let count = Int(note.duration * sampleRate)
+            let count = max(1, Int(note.duration * Double(sampleRate)))
             for i in 0..<count {
-                let t = Double(i) / sampleRate
-                let progress = Double(i) / Double(max(1, count))
+                let t = Double(i) / Double(sampleRate)
+                let progress = Double(i) / Double(count)
                 let env = sin(progress * .pi)
                 let val = sin(2.0 * .pi * note.freq * t) * env * 0.16
-                samples[offset + i] = Float(val)
+                var sample = Int16(max(-1.0, min(1.0, val)) * Double(Int16.max)).littleEndian
+                withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
             }
-            offset += count
         }
-
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        if !player.isPlaying {
-            player.play()
-        }
-        player.scheduleBuffer(buffer)
+        return WAVAudioEncoder.encodePCM16Mono(pcm, sampleRate: sampleRate)
     }
 }

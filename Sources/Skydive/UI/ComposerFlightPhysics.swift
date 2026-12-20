@@ -1781,6 +1781,19 @@ public final class DockFlightCarrierPanel {
         panel.alphaValue = 1
         panel.orderFrontRegardless()
         metalView.isPaused = false
+
+        // Safety watchdog: if Metal display-link draw ticks are ever deferred (e.g. occluded display
+        // or display sleep wake), guarantee `onArrival` still fires promptly so LauncherPanel never hangs hidden.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.22) { [weak self] in
+            guard let self, self.flightGeneration == gen, self.trajectory != nil else { return }
+            let finalState = self.arrivalDockState
+            let arrival = self.completion
+            self.cancelFlight()
+            if let finalState {
+                DockFlightCoordinator.shared.setState(finalState)
+            }
+            arrival?()
+        }
     }
 
     private func stepFlight(expectedGeneration: Int) {

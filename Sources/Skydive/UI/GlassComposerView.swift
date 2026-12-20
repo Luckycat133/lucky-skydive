@@ -63,6 +63,7 @@ struct GlassComposerView: View {
         if session.isTranscribingLocalVoice { return "Transcribing…" }
         if session.runState == .working { return session.statusHeadline }
         if session.isVoiceActive {
+            if session.runState == .connecting { return "Starting mic…" }
             if session.isMicrophoneMuted { return "Muted" }
             if session.isAssistantSpeaking { return "Speaking…" }
             if session.isUserSpeaking { return "Hearing you…" }
@@ -168,7 +169,8 @@ struct GlassComposerView: View {
                     isError: session.runState == .error,
                     action: GlassNoticeAction.infer(
                         from: notice,
-                        microphoneStatus: AVCaptureDevice.authorizationStatus(for: .audio)
+                        microphoneStatus: AVCaptureDevice.authorizationStatus(for: .audio),
+                        permissions: session.permissions.snapshot
                     ),
                     recovery: session.pendingIssueRecovery,
                     onAction: performNoticeAction,
@@ -241,6 +243,10 @@ struct GlassComposerView: View {
             session.permissions.request(kind)
         case .appSettings:
             onOpenSettings()
+        case .retryVoice:
+            session.noticeMessage = nil
+            session.startVoiceMode()
+            return
         }
         session.noticeMessage = nil
     }
@@ -1262,8 +1268,9 @@ struct GlassNoticePillView: View {
                     .foregroundStyle(isError ? .orange : Color(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0))
                 Text(message)
                     .font(.system(size: 12.5))
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(message)
                 Spacer(minLength: 4)
                 if let action {
                     Button {
@@ -1693,59 +1700,4 @@ struct ActivityPlatterModel: Equatable, Sendable {
     }
 
     var visibleCount: Int { primaryRows.count + (showsNotice ? 1 : 0) }
-}
-
-// MARK: - Typed Notice Actions (`GlassNoticeAction`)
-
-/// One-click remedy inferred from a notice's wording (e.g. a missing permission or API key).
-enum GlassNoticeAction: Equatable, Sendable {
-    /// Request (or open System Settings for) a macOS privacy permission.
-    case permission(SkydivePermissionKind, title: String)
-    /// Open Skydive's Settings window; `section` names the page the notice refers to.
-    case appSettings(section: String)
-
-    var title: String {
-        switch self {
-        case .permission(_, let title): return title
-        case .appSettings: return "Settings"
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .permission(let kind, _): return kind.symbolName
-        case .appSettings(let section): return section == "Providers" ? "key.fill" : "gearshape.fill"
-        }
-    }
-
-    var helpText: String {
-        switch self {
-        case .permission(let kind, _): return "Grant \(kind.title) access in System Settings"
-        case .appSettings(let section): return "Open Skydive Settings → \(section)"
-        }
-    }
-
-    /// Infers the most useful action for `message`, or `nil` when the notice is purely informational.
-    static func infer(from message: String, microphoneStatus: AVAuthorizationStatus) -> GlassNoticeAction? {
-        let text = message.lowercased()
-        if text.contains("screen recording") || text.contains("screen & system audio") {
-            return .permission(.screenRecording, title: "Open Settings")
-        }
-        if text.contains("accessibility") {
-            return .permission(.accessibility, title: "Open Settings")
-        }
-        if text.contains("microphone") {
-            return .permission(.microphone, title: microphoneStatus == .notDetermined ? "Allow" : "Open Settings")
-        }
-        if text.contains("api key") {
-            return .appSettings(section: "Providers")
-        }
-        if let range = message.range(of: "Settings → ") {
-            let tail = message[range.upperBound...]
-            let section = tail.prefix { $0 != "," && $0 != "." && $0 != ";" && $0 != "\n" }
-                .trimmingCharacters(in: .whitespaces)
-            if !section.isEmpty { return .appSettings(section: section) }
-        }
-        return nil
-    }
 }
