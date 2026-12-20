@@ -228,6 +228,8 @@ public enum ModelCapabilityEmulator {
             return .click(button: btn, count: count, point: maybePt.map(scale))
         case .clickLabel(let text, let maybePt, let btn, let count):
             return .clickLabel(text: text, nearPoint: maybePt.map(scale), button: btn, count: count)
+        case .typeInto(let target, let maybePt, let text, let submit):
+            return .typeInto(targetText: target, nearPoint: maybePt.map(scale), text: text, submit: submit)
         case .drag(let from, let to, let waypoints, let btn, let speed):
             let allPts = [from, to] + waypoints
             guard allUnitNormalized(allPts) else { return action }
@@ -309,6 +311,8 @@ public enum ModelCapabilityEmulator {
             return .click(button: btn, count: count, point: maybePt.map(mapPt))
         case .clickLabel(let text, let maybePt, let btn, let count):
             return .clickLabel(text: text, nearPoint: maybePt.map(mapPt), button: btn, count: count)
+        case .typeInto(let target, let maybePt, let text, let submit):
+            return .typeInto(targetText: target, nearPoint: maybePt.map(mapPt), text: text, submit: submit)
         case .drag(let from, let to, let waypoints, let btn, let speed):
             return .drag(from: mapPt(from), to: mapPt(to), waypoints: waypoints.map(mapPt), button: btn, speed: speed)
         case .scroll(let dy, let dx, let maybeAt):

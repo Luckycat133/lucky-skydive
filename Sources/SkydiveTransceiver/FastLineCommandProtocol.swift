@@ -175,6 +175,15 @@ public enum FastLineCommandParser {
             let text = unquoteOrTrim(rest)
             return .action(.text(text))
 
+        case "type_into":
+            return parseTypeInto(rest: rest, originalLine: trimmed)
+
+        case "menu":
+            let pathStr = unquoteOrTrim(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = splitMenuPath(pathStr)
+            guard !parts.isEmpty else { return .plainText(trimmed) }
+            return .action(.invokeMenu(path: parts))
+
         case "press":
             let key = unquoteOrTrim(rest).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { return .plainText(trimmed) }
@@ -315,6 +324,70 @@ public enum FastLineCommandParser {
             return .action(.clickLabel(text: label, nearPoint: point, button: button, count: count))
         }
         return .action(.click(button: button, count: count, point: point))
+    }
+
+    private static func parseTypeInto(rest: String, originalLine: String) -> ParsedFastLine {
+        let tokens = tokenize(rest)
+        guard !tokens.isEmpty else { return .plainText(originalLine) }
+
+        var point: CGPoint? = nil
+        var idx = 0
+        if tokens.count >= 4, let x = Double(tokens[0]), let y = Double(tokens[1]) {
+            point = CGPoint(x: x, y: y)
+            idx = 2
+        }
+
+        guard idx < tokens.count else { return .plainText(originalLine) }
+        let label: String
+        let text: String
+        if tokens.count - idx >= 2 {
+            label = tokens[idx]
+            text = tokens[idx + 1]
+            idx += 2
+        } else {
+            label = ""
+            text = tokens[idx]
+            idx += 1
+        }
+
+        var submit = false
+        while idx < tokens.count {
+            let flag = tokens[idx].lowercased()
+            if flag == "submit" || flag == "enter" || flag == "return" {
+                submit = true
+            }
+            idx += 1
+        }
+
+        return .action(.typeInto(targetText: label, nearPoint: point, text: text, submit: submit))
+    }
+
+    private static func splitMenuPath(_ raw: String) -> [String] {
+        guard !raw.isEmpty else { return [] }
+        var parts: [String] = []
+        var current = ""
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            if raw[i...].hasPrefix("->") {
+                let part = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !part.isEmpty { parts.append(part) }
+                current = ""
+                i = raw.index(i, offsetBy: 2)
+                continue
+            }
+            if raw[i] == ">" || raw[i] == "/" {
+                let part = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !part.isEmpty { parts.append(part) }
+                current = ""
+                i = raw.index(after: i)
+                continue
+            }
+            current.append(raw[i])
+            i = raw.index(after: i)
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { parts.append(tail) }
+        return parts
     }
 
     private static func parseHotkeyKeys(_ rest: String) -> [String] {

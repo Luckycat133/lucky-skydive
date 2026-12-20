@@ -255,6 +255,8 @@ public enum DesktopAction: Equatable, Sendable {
     case hotkey(keys: [String])
     case symbolicHotKey(SymbolicHotKey)
     case text(String)
+    case typeInto(targetText: String, nearPoint: CGPoint?, text: String, submit: Bool)
+    case invokeMenu(path: [String])
     case sleep(milliseconds: Int)
     case confirm(milliseconds: Int, point: CGPoint, description: String?)
     case cancelConfirmation
@@ -294,6 +296,12 @@ public enum DesktopAction: Equatable, Sendable {
         case .hotkey(let keys): return "hotkey(\(keys.joined(separator: "+")))"
         case .symbolicHotKey(let sym): return "symbolicHotKey(\(sym.rawValue))"
         case .text(let s): return "text(\"\(s.prefix(32))\")"
+        case .typeInto(let target, let pt, let text, let submit):
+            let loc = pt.map { " near (\(Int($0.x)), \(Int($0.y)))" } ?? ""
+            let suffix = submit ? " + return" : ""
+            return "typeInto(\"\(target.prefix(24))\"\(loc), \"\(text.prefix(24))\"\(suffix))"
+        case .invokeMenu(let path):
+            return "menu(\(path.joined(separator: " → ")))"
         case .sleep(let ms): return "sleep(\(ms)ms)"
         case .confirm(let ms, let pt, _): return "confirm(\(ms)ms @ \(Int(pt.x)),\(Int(pt.y)))"
         case .cancelConfirmation: return "confirm.cancel"

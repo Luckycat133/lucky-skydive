@@ -70,6 +70,7 @@ public final class DesktopSession {
     public var savedNotes: [NoteFileRecord] = []
     public var learnedKnowledge = LearnedKnowledgeSnapshot()
     public let adaptiveMemory = AdaptiveMemoryStore()
+    private let workflowSkills = WorkflowSkillStore()
     public var statusHeadline: String = "Ready"
     public var lastAssistantReply: String = ""
     public var noticeMessage: String?
@@ -160,6 +161,9 @@ public final class DesktopSession {
     private var latestAXAppContext: String = ""
     private var lastTaskCompletedAt: Date?
     private var lastTaskEndedCleanly: Bool = true
+    private var lastExecutedActionsForSkill: [DesktopAction] = []
+    private var lastClickPicturePoint: CGPoint?
+    private var consecutiveUnchangedClicks: Int = 0
     private var queuedTaskAttachments: [Int: [ComposerAttachment]] = [:]
     private var accumulatedCachedTokens: Int = 0
     private var accumulatedActiveSeconds: TimeInterval = 0
@@ -828,6 +832,20 @@ public final class DesktopSession {
             }
         }
 
+        if attachmentsSnapshot.isEmpty {
+            let promptCopy = text
+            activeRunTask?.cancel()
+            activeRunTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let matched = await self.workflowSkills.match(prompt: promptCopy) {
+                    self.executeCompiledWorkflowMatch(matched, rawPrompt: promptCopy)
+                    return
+                }
+                self.startTextVisionTask(prompt: promptCopy, existingTask: nil, attachments: attachmentsSnapshot)
+            }
+            return
+        }
+
         startTextVisionTask(prompt: text, existingTask: nil, attachments: attachmentsSnapshot)
     }
 
@@ -871,6 +889,44 @@ public final class DesktopSession {
                 self.runState = .idle
                 self.statusHeadline = match.spokenReply
             }
+            self.sounds.play(.confirm)
+        }
+    }
+
+    private func executeCompiledWorkflowMatch(
+        _ match: (skill: CompiledWorkflowSkill, resolvedActions: [DesktopAction]),
+        rawPrompt: String
+    ) {
+        log.append(
+            channel: .user,
+            title: rawPrompt,
+            detail: "⚡ Compiled skill matched: \(match.skill.triggerPattern) (\(match.resolvedActions.count) steps, 0 LLM turns)"
+        )
+        statusHeadline = "Compiled skill: \(match.skill.triggerPattern)"
+        desktopInput.resetCancellation()
+        let ts = SessionTimestamp()
+        let focus = FocusTracker.captureCurrentFocus()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var summaries: [String] = []
+            for action in match.resolvedActions {
+                if Task.isCancelled { return }
+                let outcome = await self.executeGuardedAction(
+                    action,
+                    callID: UUID().uuidString,
+                    captureTs: ts,
+                    readyTs: ts,
+                    focus: focus,
+                    latestFrame: self.screenCapture.currentLatestFrame,
+                    taskID: nil
+                )
+                summaries.append(action.humanSummary)
+                if outcome.didStop { break }
+            }
+            let summary = "Completed compiled skill: \(match.skill.triggerPattern)"
+            self.lastAssistantReply = summary
+            self.runState = (self.isLocalVoiceMode && self.isVoiceActive) ? .listening : .idle
+            self.statusHeadline = summaries.isEmpty ? summary : summaries.joined(separator: ", ")
             self.sounds.play(.confirm)
         }
     }
@@ -1273,6 +1329,7 @@ public final class DesktopSession {
             var stepPrompt: String? = prompt
             var stepAttachments: [ComposerAttachment] = attachments
             var executedActionSummaries: [String] = []
+            var executedActionsAll: [DesktopAction] = []
             if let resumeContext, !resumeContext.isEmpty {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
@@ -1280,6 +1337,10 @@ public final class DesktopSession {
             var stallDetector = ActionStallDetector()
             var previousFrameFingerprint: FrameChangeFingerprint?
             var previousAXSignature: String = ""
+            var previousAXApp: String = ""
+            var previousAXWindow: String = ""
+            var previousAXLines: [String] = []
+            var previousClickROIFingerprint: LocalROIFingerprint?
             var lastTurnHadMutatingAction = false
             var consecutiveDoneDeferrals = 0
 
@@ -1372,18 +1433,69 @@ public final class DesktopSession {
                     queuedLines.isEmpty ? nil : queuedLines
                 ].compactMap { $0 }.joined(separator: "\n")
 
+                let currentApp = axPresentation.focus?.applicationName ?? latestAXAppContext
+                let currentWindow = axPresentation.focus?.windowTitle ?? ""
+                let currentLines = axPresentation.text.components(separatedBy: .newlines)
+                var axDeltaNote = ""
+                if step >= 2 && !previousAXLines.isEmpty {
+                    let delta = AXStateDelta.summarize(
+                        previousApp: previousAXApp,
+                        previousWindowTitle: previousAXWindow,
+                        previousLines: previousAXLines,
+                        currentApp: currentApp,
+                        currentWindowTitle: currentWindow,
+                        currentLines: currentLines
+                    )
+                    if delta != "No visible Accessibility state change." {
+                        axDeltaNote = "State delta since last step:\n\(delta)"
+                    }
+                }
+                previousAXApp = currentApp
+                previousAXWindow = currentWindow
+                previousAXLines = currentLines
+
                 let visualFrameFingerprint = FrameChangeFingerprint(imageData: frame.jpegData)
                 var visualNoChangeNote = ""
-                if lastTurnHadMutatingAction,
-                   let prevFP = previousFrameFingerprint,
-                   let currFP = visualFrameFingerprint,
-                   !currFP.hasMeaningfulChange(comparedTo: prevFP),
-                   axPresentation.text == previousAXSignature {
-                    visualNoChangeNote = "[Observation: Screen did not visibly change after the last action — try a different target, shortcut, or scroll.]"
-                    log.append(channel: .system, title: "Visual change check", detail: "No meaningful pixel or AX change detected after last mutating action.")
+                if lastTurnHadMutatingAction {
+                    let roiChanged: Bool? = { [self] in
+                        guard let clickPt = self.lastClickPicturePoint,
+                              let prevROI = previousClickROIFingerprint,
+                              let currROI = LocalROIFingerprint(imageData: frame.jpegData, center: clickPt) else {
+                            return nil
+                        }
+                        return currROI.hasMeaningfulChange(comparedTo: prevROI)
+                    }()
+                    let frameChanged: Bool = {
+                        guard let prevFP = previousFrameFingerprint, let currFP = visualFrameFingerprint else {
+                            return true
+                        }
+                        return currFP.hasMeaningfulChange(comparedTo: prevFP)
+                    }()
+                    let pixelUnchanged = (roiChanged != nil) ? !(roiChanged!) : !frameChanged
+                    if pixelUnchanged && axPresentation.text == previousAXSignature {
+                        visualNoChangeNote = "[Observation: Screen did not visibly change after the last action — try a different target, shortcut, or scroll.]"
+                        log.append(channel: .system, title: "Visual change check", detail: "No meaningful pixel or AX change detected after last mutating action.")
+                        if let clickPt = lastClickPicturePoint {
+                            consecutiveUnchangedClicks += 1
+                            if consecutiveUnchangedClicks >= 2 {
+                                let half: CGFloat = 80
+                                let cropRect = CGRect(
+                                    x: max(0, clickPt.x - half),
+                                    y: max(0, clickPt.y - half),
+                                    width: half * 2,
+                                    height: half * 2
+                                )
+                                _ = handleInspectRegion(pictureRect: cropRect, latestFrame: frame)
+                                visualNoChangeNote += "\nPivot strategy: 2 consecutive unchanged clicks — zoomed 2× ROI attached. Prefer menu \"File > ...\", hotkey, or type_into / click X Y \"label\"."
+                            }
+                        }
+                    } else {
+                        consecutiveUnchangedClicks = 0
+                    }
                 }
                 previousFrameFingerprint = visualFrameFingerprint
                 previousAXSignature = axPresentation.text
+                previousClickROIFingerprint = lastClickPicturePoint.flatMap { LocalROIFingerprint(imageData: frame.jpegData, center: $0) }
                 lastTurnHadMutatingAction = false
 
                 // Keep `systemPrompt` byte-identical across steps so local MLX (Songe) and cloud
@@ -1419,9 +1531,27 @@ public final class DesktopSession {
                     activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
-                let perTurnDynamicContext = [baseDynamicContext, learnedHint, visualNoChangeNote]
+                let perTurnDynamicContext = [axDeltaNote, baseDynamicContext, learnedHint, visualNoChangeNote]
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
+
+                let isRecoveryOrStall = !visualNoChangeNote.isEmpty || consecutiveUnchangedClicks > 0
+                let route = FastSidecarRouter.decideTurnRoute(
+                    prompt: currentGoalPrompt,
+                    step: step,
+                    isRecoveryOrStall: isRecoveryOrStall,
+                    baseEffort: profile.effectiveReasoningEffort,
+                    availableEfforts: profile.availableEffortLevels,
+                    fastSidecarConfig: preferences.guardianModel,
+                    primaryBaseURL: profile.baseURL
+                )
+                if route.tier == .fastDirect || route.recommendedEffort != profile.effectiveReasoningEffort {
+                    log.append(
+                        channel: .system,
+                        title: "🚀 Route: \(route.tier.rawValue) (effort: \(route.recommendedEffort.rawValue))",
+                        detail: route.reason
+                    )
+                }
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
@@ -1483,7 +1613,9 @@ public final class DesktopSession {
                                 if let parsed = FastLineCommandParser.parse(line: rawLine) {
                                     lineContinuation.yield(parsed)
                                 }
-                            }
+                            },
+                            effortOverride: route.recommendedEffort,
+                            modelOverride: route.modelOverride
                         )
                     }
                     activeTurnTask = turnTask
@@ -1698,6 +1830,8 @@ public final class DesktopSession {
                     }
 
                     executedActionSummaries.append(contentsOf: dispatch.executedActions.map(\.humanSummary))
+                    executedActionsAll.append(contentsOf: dispatch.executedActions)
+                    lastExecutedActionsForSkill = executedActionsAll
                     pendingToolFeedback = dispatch.feedback
 
                     if interruptedForLiveSteering {
@@ -1776,6 +1910,40 @@ public final class DesktopSession {
                             lastTurnHadMutatingAction = true
                         }
                         await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
+                        if step >= 1,
+                           route.tier == .fastDirect,
+                           dispatch.executedActions.contains(where: { SafetyGuardian.isMutatingAction($0) }),
+                           preferences.guardianModel.enabled,
+                           !preferences.guardianModel.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let postAX = preferences.includeAccessibilityTree
+                                ? axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
+                                : nil
+                            let postLines = postAX?.text.components(separatedBy: .newlines) ?? []
+                            let delta = AXStateDelta.summarize(
+                                previousApp: currentApp,
+                                previousWindowTitle: currentWindow,
+                                previousLines: currentLines,
+                                currentApp: postAX?.focus?.applicationName ?? currentApp,
+                                currentWindowTitle: postAX?.focus?.windowTitle ?? currentWindow,
+                                currentLines: postLines
+                            )
+                            if delta != "No visible Accessibility state change." {
+                                if let verified = await FastSidecarRouter.verifyGoalCompletion(
+                                    goal: currentGoalPrompt,
+                                    executedSummaries: executedActionSummaries,
+                                    axDelta: delta,
+                                    sidecar: preferences.guardianModel,
+                                    apiKey: preferences.guardianAPIKey()
+                                ), verified.satisfied && !verified.summary.isEmpty {
+                                    await finishTaskSuccessfully(
+                                        taskRec: taskRec,
+                                        summary: verified.summary,
+                                        executedSteps: executedActionSummaries
+                                    )
+                                    return
+                                }
+                            }
+                        }
                     }
                     continue
                 }
@@ -1808,7 +1976,9 @@ public final class DesktopSession {
                                     }
                                 }
                             }
-                        }
+                        },
+                        effortOverride: route.recommendedEffort,
+                        modelOverride: route.modelOverride
                     )
                 }
                 activeTurnTask = turnTask
@@ -1984,6 +2154,8 @@ public final class DesktopSession {
                         pendingToolFeedback.append((call.id, call.name, result.message))
                         if !result.didStop {
                             executedActionSummaries.append(call.action.humanSummary)
+                            executedActionsAll.append(call.action)
+                            lastExecutedActionsForSkill = executedActionsAll
                         }
                         if result.didStop {
                             shouldStop = true
@@ -2189,6 +2361,10 @@ public final class DesktopSession {
                 appContext: latestAXAppContext,
                 steps: executedSteps
             )
+            if !lastExecutedActionsForSkill.isEmpty {
+                await workflowSkills.recordCandidate(prompt: currentGoalPrompt, actions: lastExecutedActionsForSkill)
+                lastExecutedActionsForSkill.removeAll()
+            }
         }
         if !summary.isEmpty {
             await adaptiveMemory.harvestHotwords(from: summary)
@@ -2342,6 +2518,51 @@ public final class DesktopSession {
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
+        if case .invokeMenu(let path) = action {
+            let result = MenuBarNavigator.invokeMenu(path: path)
+            log.append(channel: .command, title: action.humanSummary, detail: result.message)
+            return ActionOutcome(message: result.message, didStop: false, stopSummary: nil, wasGrounded: true)
+        }
+
+        if case .typeInto(let targetText, let nearPoint, let text, let submit) = action {
+            let axLabeled: [AXLabeledRect] = latestAXElementsByID.compactMap { id, rect in
+                guard let label = latestAXLabelsByID[id], !label.isEmpty else { return nil }
+                return AXLabeledRect(id: id, label: label, rect: rect)
+            }
+            let resolvedSnap: (picturePoint: CGPoint, matchedText: String, sourceRaw: String)?
+            if let frameData = latestFrame?.jpegData,
+               let hit = await VisualTextSnapper.snapAsync(
+                   targetText: targetText,
+                   nearPicturePoint: nearPoint,
+                   inJPEGData: frameData,
+                   axElements: axLabeled
+               ) {
+                resolvedSnap = (picturePoint: hit.picturePoint, matchedText: hit.matchedText, sourceRaw: hit.source.rawValue)
+            } else {
+                resolvedSnap = nil
+            }
+            let pictureBounds = latestFrame?.primaryViewportSize ?? CGSize(width: 1280, height: 720)
+            let fallbackCenter = CGPoint(x: pictureBounds.width / 2, y: pictureBounds.height / 2)
+            let resolvedPt = resolvedSnap?.picturePoint ?? nearPoint ?? fallbackCenter
+            log.append(
+                channel: .system,
+                title: "🎯 typeInto \"\(targetText)\" → (\(Int(resolvedPt.x)), \(Int(resolvedPt.y)))",
+                detail: resolvedSnap.map { "Matched \"\($0.matchedText)\" via \($0.sourceRaw)" } ?? "Fallback coordinate"
+            )
+            do {
+                try await desktopInput.execute(.click(button: .left, count: .single, point: resolvedPt))
+                try? await Task.sleep(for: .milliseconds(80))
+                try await desktopInput.execute(.text(text))
+                if submit {
+                    try await desktopInput.execute(.press(key: "return"))
+                }
+                let msg = "OK: typed \"\(text)\" into \"\(targetText)\"\(submit ? " and submitted" : "")"
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: resolvedSnap != nil)
+            } catch {
+                return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil, wasGrounded: resolvedSnap != nil)
+            }
+        }
+
         // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) to exact picture center
         var effectiveAction = action
         var actionWasGrounded = true
@@ -2355,6 +2576,7 @@ public final class DesktopSession {
             effectiveAction = .click(button: button, count: count, point: center)
         } else if case .click(_, _, let pt) = action, pt != nil {
             actionWasGrounded = false
+            lastClickPicturePoint = pt
         } else if case .clickLabel(let targetText, let nearPoint, let button, let count) = action {
             let axLabeled: [AXLabeledRect] = latestAXElementsByID.compactMap { id, rect in
                 guard let label = latestAXLabelsByID[id], !label.isEmpty else { return nil }

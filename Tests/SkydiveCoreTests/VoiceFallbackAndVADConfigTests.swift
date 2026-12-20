@@ -768,11 +768,11 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertFalse(acc.isCurrentlyInSpeech)
     }
 
-    func testCompactToolSchemasKeepAll19ToolsAndStayLean() throws {
+    func testCompactToolSchemasKeepAll21ToolsAndStayLean() throws {
         let tools = SkydiveToolSchemas.openAITools(forRealtime: false)
-        XCTAssertEqual(tools.count, 19)
+        XCTAssertEqual(tools.count, 21)
         let bytes = try JSONSerialization.data(withJSONObject: tools).count
-        XCTAssertLessThan(bytes, 6_500, "Compact tool schemas should stay lean (< 6.5 KB JSON) to minimize per-turn prefill tokens")
+        XCTAssertLessThan(bytes, 7_200, "Compact tool schemas should stay lean (< 7.2 KB JSON) to minimize per-turn prefill tokens")
     }
 
     func testFastLineCommandParserHandlesAllVerbsHybridElementIDsAndPlainTextQA() {

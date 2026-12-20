@@ -77,14 +77,16 @@ public enum MacAppFocusController {
                 _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
             }
             best.activate(options: [.activateAllWindows])
-            // Wait up to 480ms until macOS actually reports the target app as frontmost so
-            // subsequent AX tree captures & keystrokes never race with the previous app (e.g. Finder).
+            // Wait up to 600ms until macOS actually reports the target app as frontmost AND has a visible window
+            // (when applicable) so subsequent AX tree captures & keystrokes never race with the previous app.
             let targetPID = best.processIdentifier
-            for attempt in 0..<12 {
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+            for attempt in 0..<15 {
+                let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+                let hasWin = hasVisibleWindow(for: targetPID)
+                if isFront && hasWin {
                     break
                 }
-                if attempt == 4 {
+                if attempt == 4 || attempt == 9 {
                     best.activate(options: [.activateAllWindows])
                     unminimizeAndRaiseWindows(for: targetPID)
                 }
@@ -128,7 +130,19 @@ public enum MacAppFocusController {
             cfg.activates = true
             do {
                 let launched = try await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
-                try? await Task.sleep(for: .milliseconds(250))
+                let targetPID = launched.processIdentifier
+                for attempt in 0..<35 {
+                    let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+                    let hasWin = hasVisibleWindow(for: targetPID)
+                    if isFront && hasWin {
+                        break
+                    }
+                    if attempt == 12 || attempt == 24 {
+                        launched.activate(options: [.activateAllWindows])
+                        unminimizeAndRaiseWindows(for: targetPID)
+                    }
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
                 return "OK: launched and focused \(launched.localizedName ?? appURL.deletingPathExtension().lastPathComponent)."
             } catch {
                 return "Error launching \(appURL.lastPathComponent): \(error.localizedDescription)"
@@ -318,6 +332,24 @@ public enum MacAppFocusController {
             return 60
         }
         return 0
+    }
+
+    private static func hasVisibleWindow(for pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted() else { return true }
+        let appEl = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return true
+        }
+        if windows.isEmpty { return true }
+        for win in windows {
+            var minimizedRef: CFTypeRef?
+            let isMin = (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minimizedRef) == .success)
+                ? ((minimizedRef as? Bool) ?? false) : false
+            if !isMin { return true }
+        }
+        return false
     }
 
     private static func unminimizeAndRaiseWindows(for pid: pid_t) {

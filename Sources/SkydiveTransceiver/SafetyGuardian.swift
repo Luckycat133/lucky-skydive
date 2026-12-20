@@ -219,7 +219,7 @@ public enum SafetyGuardian {
             }
         case .openURL:
             return true
-        case .click, .clickElement, .clickLabel, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
+        case .click, .clickElement, .clickLabel, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .typeInto, .invokeMenu, .confirm:
             return true
         case .manageApp(_, let op):
             return op != .focus
