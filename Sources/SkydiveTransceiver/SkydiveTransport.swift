@@ -223,18 +223,26 @@ public actor VisionTurnClient {
         ConversationHistoryManager.trimAnthropicHistory(&messages, maxMessages: maxMessages)
     }
 
-    public func sendTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+    public func sendTurn(
+        systemPrompt: String,
+        input: ConversationStepInput,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ModelTurnResponse {
         switch profile.provider {
         case .anthropic:
             return try await sendAnthropicTurn(systemPrompt: systemPrompt, input: input)
         case .openAICompatible, .openAIRealtime, .geminiLive:
-            return try await sendOpenAICompatibleTurn(systemPrompt: systemPrompt, input: input)
+            return try await sendOpenAICompatibleTurn(systemPrompt: systemPrompt, input: input, onTextDelta: onTextDelta)
         }
     }
 
     // MARK: - OpenAI-Compatible Chat Completions Vision + Tools
 
-    private func sendOpenAICompatibleTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+    private func sendOpenAICompatibleTurn(
+        systemPrompt: String,
+        input: ConversationStepInput,
+        onTextDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
         var activeModel = resolvedOpenAIModel ?? profile.model
@@ -336,10 +344,7 @@ public actor VisionTurnClient {
             omitTools: usesPromptToolEmulation
         )
 
-        var (data, response) = try await session.data(for: primaryRequest)
-        guard var http = response as? HTTPURLResponse else {
-            throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
-        }
+        var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta)
 
         // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503),
         // skipped immediately when the account's daily/billing quota is exhausted.
@@ -349,11 +354,9 @@ public actor VisionTurnClient {
         )
         if !accountQuotaExhausted && [429, 502, 503].contains(http.statusCode) {
             try await Task.sleep(for: .milliseconds(1200))
-            let (retryData, retryResponse) = try await session.data(for: primaryRequest)
-            if let retryHTTP = retryResponse as? HTTPURLResponse {
-                data = retryData
-                http = retryHTTP
-            }
+            let (retryData, retryHTTP) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta)
+            data = retryData
+            http = retryHTTP
         }
 
         if !(200...299).contains(http.statusCode),
@@ -895,6 +898,60 @@ public actor VisionTurnClient {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
+    }
+
+    /// Executes an OpenAI-compatible Chat Completions request with SSE streaming (`stream: true`)
+    /// when `onTextDelta` is supplied, streaming visible assistant text live while preserving full
+    /// compatibility with non-streaming JSON servers and error/retry pipelines.
+    private func performOpenAIRequest(
+        _ request: URLRequest,
+        onTextDelta: (@Sendable (String) -> Void)?
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard let onTextDelta,
+              let originalBody = request.httpBody,
+              var jsonObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw SkydiveError.wire("Non-HTTP response from \(request.url?.absoluteString ?? profile.baseURL)")
+            }
+            return (data, http)
+        }
+
+        jsonObj["stream"] = true
+        var streamReq = request
+        streamReq.httpBody = try JSONSerialization.data(withJSONObject: jsonObj)
+        streamReq.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        let (bytes, response) = try await session.bytes(for: streamReq)
+        guard let http = response as? HTTPURLResponse else {
+            throw SkydiveError.wire("Non-HTTP response from \(streamReq.url?.absoluteString ?? profile.baseURL)")
+        }
+
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let shouldReadRawBody = !(200...299).contains(http.statusCode) || contentType.contains("application/json")
+        if shouldReadRawBody {
+            var collected = Data()
+            for try await byte in bytes {
+                collected.append(byte)
+            }
+            return (collected, http)
+        }
+
+        var accumulator = OpenAISSEStreamAccumulator()
+        var fallbackRaw = ""
+        for try await line in bytes.lines {
+            if Task.isCancelled { throw CancellationError() }
+            if !accumulator.sawSSEEvent {
+                fallbackRaw += line + "\n"
+            }
+            if let visibleDelta = accumulator.ingest(line: line), !visibleDelta.isEmpty {
+                onTextDelta(visibleDelta)
+            }
+        }
+        if accumulator.sawSSEEvent {
+            return (try accumulator.synthesizeChatCompletionJSONData(), http)
+        }
+        return (Data(fallbackRaw.utf8), http)
     }
 
     public static func parseOpenAIChatCompletionResponse(

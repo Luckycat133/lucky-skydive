@@ -120,19 +120,19 @@ public enum SkydiveToolSchemas {
         let specs: [(name: String, description: String, properties: [String: Any], required: [String])] = [
             (
                 "move_mouse",
-                "Move the pointer smoothly to picture pixel coordinates (x, y).",
+                "Move cursor to picture (x, y).",
                 [
-                    "x": ["type": "number", "description": "Horizontal coordinate in picture pixels"],
-                    "y": ["type": "number", "description": "Vertical coordinate in picture pixels"],
-                    "speed": ["type": "number", "description": "Optional override speed in desktop points/sec"]
+                    "x": ["type": "number"],
+                    "y": ["type": "number"],
+                    "speed": ["type": "number"]
                 ],
                 ["x", "y"]
             ),
             (
                 "click_mouse",
-                "Click an Accessibility element by `element_id` (preferred for zero-drift accuracy), at picture coordinates (x, y), or at the current cursor location.",
+                "Click element_id [N] (preferred) or picture (x, y).",
                 [
-                    "element_id": ["type": "integer", "description": "Accessibility element ID [N] from Accessibility context (preferred over x/y when listed)"],
+                    "element_id": ["type": "integer", "description": "[N] badge/AX ID"],
                     "x": ["type": "number"],
                     "y": ["type": "number"],
                     "button": ["type": "string", "enum": ["left", "right", "middle"]],
@@ -142,7 +142,7 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "drag_mouse",
-                "Drag from (from_x, from_y) to (to_x, to_y).",
+                "Drag (from_x, from_y) to (to_x, to_y).",
                 [
                     "from_x": ["type": "number"],
                     "from_y": ["type": "number"],
@@ -154,9 +154,9 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "scroll_screen",
-                "Scroll vertically (dy) and/or horizontally (dx) in pixels at optional (x, y).",
+                "Scroll dy (<0 down, >0 up) / dx at optional (x, y).",
                 [
-                    "dy": ["type": "integer", "description": "Negative scrolls down, positive scrolls up"],
+                    "dy": ["type": "integer"],
                     "dx": ["type": "integer"],
                     "x": ["type": "number"],
                     "y": ["type": "number"]
@@ -165,31 +165,31 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "type_text",
-                "Type Unicode text into the currently focused macOS control.",
+                "Type Unicode text into focused control.",
                 ["text": ["type": "string"]],
                 ["text"]
             ),
             (
                 "press_key",
-                "Press a single named key (e.g. return, tab, escape, backspace, up, down, space).",
+                "Press named key (return, tab, escape, backspace, up, down, space).",
                 ["key": ["type": "string"]],
                 ["key"]
             ),
             (
                 "hotkey",
-                "Press a keyboard shortcut combination such as ['cmd', 'c'] or ['cmd', 'space'].",
+                "Press shortcut chord e.g. ['cmd','c'].",
                 ["keys": ["type": "array", "items": ["type": "string"]]],
                 ["keys"]
             ),
             (
                 "wait",
-                "Pause briefly (in milliseconds) to let the UI settle before observing the next frame.",
+                "Pause ms for UI to settle.",
                 ["milliseconds": ["type": "integer"]],
                 ["milliseconds"]
             ),
             (
                 "annotate_screen",
-                "Draw a visual annotation overlay on the user's screen (box, circle, line, polyline, label, or translucent glass platter) without taking over the mouse.",
+                "Draw screen overlay shape/label/platter without moving mouse.",
                 [
                     "kind": ["type": "string", "enum": ["box", "rect", "fill", "circle", "line", "polyline", "label", "platter"]],
                     "id": ["type": "string"],
@@ -198,7 +198,7 @@ public enum SkydiveToolSchemas {
                     "x2": ["type": "number"],
                     "y2": ["type": "number"],
                     "radius": ["type": "number"],
-                    "color": ["type": "string", "description": "Color name or #RRGGBB"],
+                    "color": ["type": "string"],
                     "fill": ["type": "string"],
                     "width": ["type": "number"],
                     "text": ["type": "string"],
@@ -208,7 +208,7 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "ink_stroke",
-                "Draw a freehand ink pen, eraser, or selection copy/cut/paste stroke on the screen overlay.",
+                "Draw freehand ink/eraser/selection overlay stroke.",
                 [
                     "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "selection", "text1"]],
                     "points": [
@@ -230,40 +230,40 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "clear_annotations",
-                "Clear all screen annotations or a specific annotation by ID.",
+                "Clear all or one overlay annotation.",
                 ["id": ["type": "string"]],
                 []
             ),
             (
                 "focus_app",
-                "Bring a macOS application to the foreground (default), or atomically `relaunch` (gracefully quit + reopen) or `quit` it in one step. Match by app name or bundle identifier (e.g. 'Gemini', 'com.google.GeminiMacOS', 'Google Chrome', 'Finder').",
+                "Focus, relaunch (quit+reopen), or quit a macOS app by name/bundle ID.",
                 [
-                    "name": ["type": "string", "description": "Application display name or bundle identifier"],
-                    "action": ["type": "string", "enum": ["focus", "relaunch", "quit"], "description": "Lifecycle action: focus (default), relaunch (quit + reopen in one step), or quit"]
+                    "name": ["type": "string"],
+                    "action": ["type": "string", "enum": ["focus", "relaunch", "quit"]]
                 ],
                 ["name"]
             ),
             (
                 "open_url",
-                "Open an http:// or https:// URL directly in the default browser (or a specified browser app) in one step instead of clicking the address bar.",
+                "Open http/https URL directly in browser.",
                 [
-                    "url": ["type": "string", "description": "Full http:// or https:// URL"],
-                    "app": ["type": "string", "description": "Optional browser app name (e.g. 'Safari', 'Google Chrome')"]
+                    "url": ["type": "string"],
+                    "app": ["type": "string"]
                 ],
                 ["url"]
             ),
             (
                 "clipboard",
-                "Read the current macOS clipboard text (returned as untrusted data) or write text to the clipboard before pasting with hotkey(['cmd','v']).",
+                "Read or write macOS clipboard text.",
                 [
                     "operation": ["type": "string", "enum": ["read", "write"]],
-                    "text": ["type": "string", "description": "Text to copy into the clipboard when operation is 'write'"]
+                    "text": ["type": "string"]
                 ],
                 ["operation"]
             ),
             (
                 "manage_window",
-                "Arrange the frontmost application's focused window in one step (left_half, right_half, maximize, center, minimize) instead of dragging window borders.",
+                "Tile/resize frontmost window in one step.",
                 [
                     "action": ["type": "string", "enum": ["left_half", "right_half", "maximize", "center", "minimize"]]
                 ],
@@ -271,42 +271,42 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "inspect_region",
-                "Last-resort zoom: ONLY call when tiny UI text or icons you need are genuinely unreadable in both the screenshot and Accessibility context. Never call for menu bars or active app names already known from Accessibility context.",
+                "Last-resort zoom for unreadable tiny text only.",
                 [
-                    "x": ["type": "number", "description": "Left edge in picture pixels"],
-                    "y": ["type": "number", "description": "Top edge in picture pixels"],
-                    "width": ["type": "number", "description": "Region width in picture pixels"],
-                    "height": ["type": "number", "description": "Region height in picture pixels"]
+                    "x": ["type": "number"],
+                    "y": ["type": "number"],
+                    "width": ["type": "number"],
+                    "height": ["type": "number"]
                 ],
                 ["x", "y", "width", "height"]
             ),
             (
                 "switch_display",
-                "Switch the active captured display when multiple monitors are connected (pass display UUID, 1-based index, or display name).",
+                "Switch active display (UUID, index, or name).",
                 ["display": ["type": "string"]],
                 ["display"]
             ),
             (
                 "memory_note",
-                "Read/write persistent notes OR self-learn reusable user hotwords, ASR phonetic corrections, custom references/aliases, and fixed desktop workflows.",
+                "Read/write notes or learn hotword/correction/alias/workflow.",
                 [
                     "operation": ["type": "string", "enum": ["read", "write", "append", "list", "learn_hotword", "learn_correction", "learn_alias", "learn_workflow"]],
-                    "path": ["type": "string", "description": "Note path (memory.md/preferences.md) or source phrase/misheard/trigger"],
-                    "content": ["type": "string", "description": "Note body or target replacement/steps"],
-                    "term": ["type": "string", "description": "Hotword to remember for ASR (for learn_hotword)"],
-                    "phrase": ["type": "string", "description": "User's shorthand phrase (for learn_alias)"],
-                    "target": ["type": "string", "description": "Resolved app/URL/entity (for learn_alias)"],
-                    "misheard": ["type": "string", "description": "Misheard ASR phrase (for learn_correction)"],
-                    "replacement": ["type": "string", "description": "Correct word/phrase (for learn_correction)"],
-                    "trigger": ["type": "string", "description": "Task trigger description (for learn_workflow)"],
-                    "app": ["type": "string", "description": "Target app name (for learn_workflow)"],
-                    "steps": ["type": "array", "items": ["type": "string"], "description": "Ordered step list (for learn_workflow)"]
+                    "path": ["type": "string"],
+                    "content": ["type": "string"],
+                    "term": ["type": "string"],
+                    "phrase": ["type": "string"],
+                    "target": ["type": "string"],
+                    "misheard": ["type": "string"],
+                    "replacement": ["type": "string"],
+                    "trigger": ["type": "string"],
+                    "app": ["type": "string"],
+                    "steps": ["type": "array", "items": ["type": "string"]]
                 ],
                 ["operation"]
             ),
             (
                 "finish_task",
-                "Mark the current user request complete and return a concise summary.",
+                "Finish task with concise plain-text summary.",
                 ["summary": ["type": "string"]],
                 ["summary"]
             )

@@ -327,6 +327,15 @@ extension DesktopSession {
         if runState != .working {
             statusHeadline = "Transcribing voice (Qwen3-ASR)…"
         }
+        // Speculative parallel screen-capture warmup: start capture while Qwen3-ASR transcribes (~200ms)
+        // so the live screenshot is already hot in memory the millisecond ASR returns.
+        if screenCapture.currentLatestFrame == nil {
+            let warmupCfg = preferences.captureSettings
+            Task { @MainActor [weak self] in
+                guard let self, self.screenCapture.currentLatestFrame == nil else { return }
+                try? await self.screenCapture.start(settings: warmupCfg)
+            }
+        }
         defer {
             if localVoiceGeneration == activeTranscriptionGen {
                 isTranscribingLocalVoice = false

@@ -1446,10 +1446,34 @@ public final class DesktopSession {
                     attachments: stepAttachments,
                     dynamicContext: perTurnDynamicContext
                 )
-                let turnTask = Task {
+                let speechBuffer = StreamingSpeechClauseBuffer()
+                let shouldStreamTalkback = isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies
+                let turnTask = Task { [weak self] in
                     try await client.sendTurn(
                         systemPrompt: systemPrompt,
-                        input: turnInput
+                        input: turnInput,
+                        onTextDelta: { [weak self] delta in
+                            let readySentences = speechBuffer.append(delta)
+                            let fullSoFar = speechBuffer.accumulatedText
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                let cleanLive = ModelCapabilityEmulator.sanitizeDisplayReply(fullSoFar)
+                                if !cleanLive.isEmpty {
+                                    self.lastAssistantReply = cleanLive
+                                }
+                                if shouldStreamTalkback,
+                                   !readySentences.isEmpty,
+                                   !self.interruptedForLiveSteering,
+                                   self.steeringMailbox.isEmpty {
+                                    for sentence in readySentences {
+                                        let speakable = ModelCapabilityEmulator.sanitizeDisplayReply(sentence)
+                                        if !speakable.isEmpty {
+                                            self.localSpeaker.enqueue(speakable)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     )
                 }
                 activeTurnTask = turnTask
@@ -1522,13 +1546,16 @@ public final class DesktopSession {
                     : turn.toolCalls.map { "\($0.name)(\($0.rawArgumentsJSON))" }.joined(separator: "\n")
 
                 let cleanAssistantText = ModelCapabilityEmulator.sanitizeDisplayReply(turn.assistantText)
+                let remainingStreamTail = ModelCapabilityEmulator.sanitizeDisplayReply(speechBuffer.flushRemainder())
+                let alreadyStreamedAnySpeech = speechBuffer.didEmitAnySentence
                 if !cleanAssistantText.isEmpty {
                     lastAssistantReply = cleanAssistantText
-                    // In simulated full-duplex local voice mode, speak brief intermediate replies aloud
-                    // while executing actions (interrupted instantly if the user barges in, and skipped
-                    // if the user already steered while this turn was in flight).
+                    // Speak any remaining un-streamed clause while acting (never double-speaking sentences already streamed via SSE)
                     if isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies && !plannedSummaries.isEmpty && !interruptedForLiveSteering && steeringMailbox.isEmpty {
-                        localSpeaker.enqueue(cleanAssistantText)
+                        let toSpeak = alreadyStreamedAnySpeech ? remainingStreamTail : cleanAssistantText
+                        if !toSpeak.isEmpty {
+                            localSpeaker.enqueue(toSpeak)
+                        }
                     }
                     log.append(
                         channel: .assistant,
@@ -1578,7 +1605,13 @@ public final class DesktopSession {
                     let fallbackSummary = !cleanAssistantText.isEmpty
                         ? cleanAssistantText
                         : (executedActionSummaries.isEmpty ? "Completed." : "Completed: \(executedActionSummaries.suffix(3).joined(separator: ", "))")
-                    await finishTaskSuccessfully(taskRec: taskRec, summary: fallbackSummary, executedSteps: executedActionSummaries)
+                    // If the final reply was already spoken live via SSE streaming, speak only the remaining tail (avoid double-speak)
+                    await finishTaskSuccessfully(
+                        taskRec: taskRec,
+                        summary: fallbackSummary,
+                        executedSteps: executedActionSummaries,
+                        spokenTailOverride: alreadyStreamedAnySpeech ? remainingStreamTail : nil
+                    )
                     return
                 }
 
@@ -1715,7 +1748,7 @@ public final class DesktopSession {
                     if let lastMutating = executedActions.last(where: { SafetyGuardian.isMutatingAction($0) }) {
                         stallDetector.recordAction(summary: lastMutating.humanSummary, preState: currentFingerprint)
                     }
-                    try await Task.sleep(for: .milliseconds(140))
+                    await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
                 }
             }
 
@@ -1766,10 +1799,26 @@ public final class DesktopSession {
         }
     }
 
+    /// Waits adaptively for macOS screen capture to produce a newer frame after an action
+    /// (Freefall-inspired reactive settle: fast UIs proceed in ~40–60ms instead of fixed sleeps).
+    private func waitForScreenReaction(sinceFrameTimestamp priorTimestamp: SessionTimestamp, maxMilliseconds: Int) async {
+        let minSettleMs = 40
+        try? await Task.sleep(for: .milliseconds(minSettleMs))
+        let deadline = Date().addingTimeInterval(Double(max(0, maxMilliseconds - minSettleMs)) / 1000.0)
+        while Date() < deadline && !Task.isCancelled {
+            if let latest = screenCapture.currentLatestFrame,
+               priorTimestamp.elapsedMilliseconds(to: latest.timestamp) > 10 {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
     private func finishTaskSuccessfully(
         taskRec: SessionTaskRecord?,
         summary: String,
-        executedSteps: [String] = []
+        executedSteps: [String] = [],
+        spokenTailOverride: String? = nil
     ) async {
         desktopInput.releaseAllHeldInputs()
         physicalMonitor.isAgentOperating = false
@@ -1808,9 +1857,14 @@ public final class DesktopSession {
         lastTaskEndedCleanly = true
         await reloadTasksAndNotes()
 
-        // Optional local spoken summary when using Qwen ASR Voice Mode
-        if isLocalVoiceMode && preferences.localVoiceASR.speakReplies && !summary.isEmpty {
-            localSpeaker.speak(summary)
+        // Optional local spoken summary when using Qwen ASR Voice Mode (only speak remaining tail if already streamed via SSE)
+        let spokenFinal = spokenTailOverride ?? summary
+        if isLocalVoiceMode && preferences.localVoiceASR.speakReplies && !spokenFinal.isEmpty {
+            if spokenTailOverride != nil {
+                localSpeaker.enqueue(spokenFinal)
+            } else {
+                localSpeaker.speak(spokenFinal)
+            }
         }
 
         // Auto-promote the next queued task if present
@@ -1842,6 +1896,16 @@ public final class DesktopSession {
         let message: String
         let didStop: Bool
         let stopSummary: String?
+    }
+
+    private static func targetPicturePoint(for action: DesktopAction) -> CGPoint? {
+        switch action {
+        case .click(_, _, let point): return point
+        case .move(let point, _): return point
+        case .drag(let from, _, _, _, _): return from
+        case .scroll(_, _, let at): return at
+        default: return nil
+        }
     }
 
     func executeGuardedAction(
@@ -1947,6 +2011,13 @@ public final class DesktopSession {
             let msg = "Peeking at display \"\(slot.displayName)\" for 15 seconds; the next screenshot shows it. Capture returns to the preferred display afterwards."
             log.append(channel: .command, title: "Peeked display via thumbnail", detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        // Freefall-style instant target feedback: show the Blossom cursor at the target coordinate
+        // immediately WHILE the Safety Guardian decides (instead of waiting until after Guardian returns).
+        if let targetPicPt = Self.targetPicturePoint(for: effectiveAction) {
+            let targetDesktopPt = desktopInput.desktopPoint(from: targetPicPt)
+            cursorOverlay.updatePosition(targetDesktopPt)
         }
 
         // Two-Layer Safety Guardian evaluation (only flash safety status when Layer 2 LLM will actually run)

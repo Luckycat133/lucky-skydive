@@ -695,4 +695,83 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertGreaterThan(clearColor?.greenComponent ?? 0.0, 0.95)
         XCTAssertGreaterThan(clearColor?.blueComponent ?? 0.0, 0.95)
     }
+
+    func testOpenAISSEStreamAccumulatorStripsThinkTagsStreamsTextAndReassemblesToolCalls() throws {
+        var acc = OpenAISSEStreamAccumulator()
+        let lines = [
+            #"data: {"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","content":"<thi"}}]}"#,
+            #"data: {"choices":[{"index":0,"delta":{"content":"nk>internal plan</thi"}}]}"#,
+            #"data: {"choices":[{"index":0,"delta":{"content":"nk>好的，我马上点开。"}}]}"#,
+            #"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"click_mouse","arguments":"{\"element_"}}]}}]}"#,
+            #"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"id\":7}"}}]}}]}"#,
+            #"data: {"usage":{"prompt_tokens":420,"completion_tokens":38,"prompt_tokens_details":{"cached_tokens":310}},"choices":[]}"#,
+            "data: [DONE]"
+        ]
+
+        var streamedVisible = ""
+        for line in lines {
+            if let delta = acc.ingest(line: line) {
+                streamedVisible += delta
+            }
+        }
+        XCTAssertTrue(acc.sawSSEEvent)
+        XCTAssertEqual(streamedVisible, "好的，我马上点开。")
+
+        let jsonData = try acc.synthesizeChatCompletionJSONData()
+        let parsed = try VisionTurnClient.parseOpenAIChatCompletionResponse(
+            data: jsonData,
+            pictureSize: CGSize(width: 1280, height: 720)
+        )
+        XCTAssertEqual(parsed.response.assistantText, "好的，我马上点开。")
+        XCTAssertEqual(parsed.response.reasoningText, "internal plan")
+        XCTAssertEqual(parsed.response.toolCalls.count, 1)
+        XCTAssertEqual(parsed.response.toolCalls.first?.name, "click_mouse")
+        XCTAssertEqual(parsed.response.toolCalls.first?.action, .clickElement(id: 7, button: .left, count: .single))
+        XCTAssertEqual(parsed.response.cachedTokens, 310)
+    }
+
+    func testStreamingSpeechClauseBufferEmitsSentencesIncrementallyWithoutDoubleSpeak() {
+        let buf = StreamingSpeechClauseBuffer()
+        XCTAssertEqual(buf.append("我正在打开"), [])
+        XCTAssertEqual(buf.append("设置。马上"), ["我正在打开设置。"])
+        XCTAssertTrue(buf.didEmitAnySentence)
+        XCTAssertEqual(buf.append("帮你切到语言页！还有"), ["马上帮你切到语言页！"])
+        XCTAssertEqual(buf.flushRemainder(), "还有")
+        XCTAssertEqual(buf.flushRemainder(), "")
+    }
+
+    func testVoiceUtteranceAccumulatorNoiseEscapeFinalizesUnderSteadyFanHum() {
+        let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 450)
+        func makePCM(amplitude: Int16, durationMs: Int) -> Data {
+            let count = 16 * durationMs
+            var data = Data(capacity: count * 2)
+            for i in 0..<count {
+                let sample: Int16 = (i % 2 == 0) ? amplitude : -amplitude
+                var le = sample.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            return data
+        }
+
+        // 300ms loud near-field speech (amplitude ~12000 -> RMS ~0.36)
+        XCTAssertNil(acc.append(pcm16Chunk: makePCM(amplitude: 12_000, durationMs: 300), isSpeaking: true))
+
+        // Followed by steady fan/AC hum (amplitude ~1200 -> RMS ~0.036, < 28% of peak) where static VAD stays true!
+        var emitted: Data?
+        for _ in 0..<10 {
+            if let out = acc.append(pcm16Chunk: makePCM(amplitude: 1_200, durationMs: 100), isSpeaking: true) {
+                emitted = out
+                break
+            }
+        }
+        XCTAssertNotNil(emitted, "Noise-escape must finalize utterance under steady fan hum instead of hanging")
+        XCTAssertFalse(acc.isCurrentlyInSpeech)
+    }
+
+    func testCompactToolSchemasKeepAll19ToolsAndStayLean() throws {
+        let tools = SkydiveToolSchemas.openAITools(forRealtime: false)
+        XCTAssertEqual(tools.count, 19)
+        let bytes = try JSONSerialization.data(withJSONObject: tools).count
+        XCTAssertLessThan(bytes, 6_500, "Compact tool schemas should stay lean (< 6.5 KB JSON) to minimize per-turn prefill tokens")
+    }
 }
