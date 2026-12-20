@@ -142,6 +142,15 @@ public enum L10n {
         "lbl.jpegQuality": ["en": "JPEG Quality", "zh-Hans": "JPEG 压缩质量", "ja": "JPEG品質", "ko": "JPEG 품질"],
         "lbl.realtimeFPS": ["en": "Realtime Video FPS", "zh-Hans": "实时视频帧率", "ja": "リアルタイムFPS", "ko": "실시간 비디오 FPS"],
         "lbl.setOfMarks": ["en": "Visual Set-of-Marks [N] Badges on Model Screenshots", "zh-Hans": "为模型截图叠加 Set-of-Marks [N] 定位编号", "ja": "スクリーンショットにSet-of-Marks [N]バッジを表示", "ko": "스크린샷에 Set-of-Marks [N] 배지 표시"],
+        "lbl.harnessMode": ["en": "Execution Harness", "zh-Hans": "执行模式", "ja": "実行ハーネス", "ko": "실행 하니스"],
+        "opt.harnessStandard": ["en": "Standard JSON Tools", "zh-Hans": "标准 JSON 工具调用", "ja": "標準 JSON ツール", "ko": "표준 JSON 도구"],
+        "opt.harnessFastLine": ["en": "Fast Line Stream (Beta)", "zh-Hans": "极速行指令流（测试版）", "ja": "高速ラインストリーム（ベータ）", "ko": "고속 라인 스트림 (베타)"],
+        "footer.harnessMode": [
+            "en": "Standard JSON Tools is default and most compatible. Fast Line Stream pipelines commands as SSE lines arrive for lower TTFA on OpenAI-compatible endpoints (Anthropic automatically uses Standard Tools).",
+            "zh-Hans": "默认使用标准 JSON 工具调用，兼容性最佳。极速行指令流会在 SSE 逐行到达时流水线执行以降低首动作延迟（Anthropic 会自动回退为标准模式）。",
+            "ja": "標準JSONツールが既定で最も互換性があります。高速ラインストリームはOpenAI互換エンドポイントでTTFAを短縮します（Anthropicは自動的に標準モードを使用）。",
+            "ko": "표준 JSON 도구가 기본값이며 호환성이 가장 좋습니다. 고속 라인 스트림은 OpenAI 호환 엔드포인트에서 TTFA를 낮춥니다(Anthropic은 자동으로 표준 모드를 사용)."
+        ],
         "sec.customInstructions": ["en": "Custom Instructions", "zh-Hans": "自定义指令", "ja": "カスタム指示", "ko": "사용자 지정 지침"],
         "desc.customInstructions": ["en": "Rules, preferred apps, or style preferences applied to every Skydive session.", "zh-Hans": "全局生效的规则、常用应用或风格偏好。", "ja": "すべてのセッションに適用されるルールや好み。", "ko": "모든 세션에 적용되는 규칙 및 선호 사항."],
 

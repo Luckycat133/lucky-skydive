@@ -102,6 +102,11 @@ public final class SkydivePreferences {
         didSet { defaults.set(enableInstantCommands, forKey: "skydive.enableInstantCommands") }
     }
 
+    /// Opt-in execution harness mode (default `.standardTools` for maximum compatibility).
+    public var harnessMode: ExecutionHarnessMode {
+        didSet { defaults.set(harnessMode.rawValue, forKey: "skydive.harnessMode") }
+    }
+
     /// Live runtime model catalog cache keyed by profile ID (not persisted to UserDefaults).
     public var discoveredModelsByProfile: [UUID: [DiscoveredCatalogModel]] = [:]
     public var isRefreshingModels: Bool = false
@@ -146,6 +151,7 @@ public final class SkydivePreferences {
         self.showInDock = defaults.object(forKey: "skydive.showInDock") as? Bool ?? true
         self.appLanguage = defaults.string(forKey: "skydive.appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .system
         self.enableInstantCommands = defaults.object(forKey: "skydive.enableInstantCommands") as? Bool ?? true
+        self.harnessMode = defaults.string(forKey: "skydive.harnessMode").flatMap(ExecutionHarnessMode.init(rawValue:)) ?? .standardTools
     }
 
     public var activeProfile: EngineProfile {

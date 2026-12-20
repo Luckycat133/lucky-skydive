@@ -1285,6 +1285,9 @@ public final class DesktopSession {
             }
             var loggedModelFallback = false
             var stallDetector = ActionStallDetector()
+            var previousFrameFingerprint: FrameChangeFingerprint?
+            var previousAXSignature: String = ""
+            var lastTurnHadMutatingAction = false
 
             for step in 1...max(1, profile.maxStepsPerTurn) {
                 if Task.isCancelled { break }
@@ -1383,29 +1386,53 @@ public final class DesktopSession {
                     queuedLines.isEmpty ? nil : queuedLines
                 ].compactMap { $0 }.joined(separator: "\n")
 
+                let visualFrameFingerprint = FrameChangeFingerprint(imageData: frame.jpegData)
+                var visualNoChangeNote = ""
+                if lastTurnHadMutatingAction,
+                   let prevFP = previousFrameFingerprint,
+                   let currFP = visualFrameFingerprint,
+                   !currFP.hasMeaningfulChange(comparedTo: prevFP),
+                   axPresentation.text == previousAXSignature {
+                    visualNoChangeNote = "[Observation: Screen did not visibly change after the last action — try a different target, shortcut, or scroll.]"
+                    log.append(channel: .system, title: "Visual change check", detail: "No meaningful pixel or AX change detected after last mutating action.")
+                }
+                previousFrameFingerprint = visualFrameFingerprint
+                previousAXSignature = axPresentation.text
+                lastTurnHadMutatingAction = false
+
                 // Keep `systemPrompt` byte-identical across steps so local MLX (Songe) and cloud
                 // KV-cache prefix caching stay hot; place volatile apps/tasks/timing in `dynamicContext`.
-                let systemPrompt = SkydiveSystemPrompt.build(
-                    pictureSize: frame.primaryViewportSize,
-                    displayBounds: frame.displayBounds,
-                    cursorSpeed: preferences.inputSettings.cursorSpeed,
-                    symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
-                    customInstructions: profile.customInstructions,
-                    memorySummary: memoryText,
-                    activeTasksSummary: "",
-                    multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
-                    runningAppsSummary: "",
-                    turnMetadata: nil
-                )
+                let effectiveFastLineMode = (preferences.harnessMode == .fastLineStream && profile.provider != .anthropic)
+                let systemPrompt: String = effectiveFastLineMode
+                    ? SkydiveSystemPrompt.buildFastLinePrompt(
+                        pictureSize: frame.primaryViewportSize,
+                        displayBounds: frame.displayBounds,
+                        cursorSpeed: preferences.inputSettings.cursorSpeed,
+                        symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
+                        customInstructions: profile.customInstructions,
+                        memorySummary: memoryText
+                    )
+                    : SkydiveSystemPrompt.build(
+                        pictureSize: frame.primaryViewportSize,
+                        displayBounds: frame.displayBounds,
+                        cursorSpeed: preferences.inputSettings.cursorSpeed,
+                        symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
+                        customInstructions: profile.customInstructions,
+                        memorySummary: memoryText,
+                        activeTasksSummary: "",
+                        multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
+                        runningAppsSummary: "",
+                        turnMetadata: nil
+                    )
                 let learnedHint = await adaptiveMemory.matchingPromptContext(for: currentGoalPrompt)
                 let baseDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
                     runningAppsSummary: runningAppsSummary,
                     activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
-                let perTurnDynamicContext = learnedHint.isEmpty
-                    ? baseDynamicContext
-                    : (baseDynamicContext.isEmpty ? learnedHint : "\(baseDynamicContext)\n\n\(learnedHint)")
+                let perTurnDynamicContext = [baseDynamicContext, learnedHint, visualNoChangeNote]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
@@ -1446,6 +1473,282 @@ public final class DesktopSession {
                     attachments: stepAttachments,
                     dynamicContext: perTurnDynamicContext
                 )
+
+                // MARK: Fast Line-Command Streaming Path (Freefall-style pipelined SSE execution)
+                if effectiveFastLineMode {
+                    let shouldStreamTalkback = isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies
+                    let (lineStream, lineContinuation) = AsyncStream<ParsedFastLine>.makeStream()
+                    let currentTaskID = taskRec?.id
+                    let stepFocus = axPresentation.focus
+
+                    let turnTask = Task {
+                        defer { lineContinuation.finish() }
+                        return try await client.sendTurn(
+                            systemPrompt: systemPrompt,
+                            input: turnInput,
+                            harnessMode: .fastLineStream,
+                            onLine: { rawLine in
+                                if let parsed = FastLineCommandParser.parse(line: rawLine) {
+                                    lineContinuation.yield(parsed)
+                                }
+                            }
+                        )
+                    }
+                    activeTurnTask = turnTask
+
+                    let dispatcherTask = Task<FastLineDispatchOutcome, Never> { @MainActor [weak self] in
+                        var outcome = FastLineDispatchOutcome()
+                        guard let self else { return outcome }
+                        lineLoop: for await parsed in lineStream {
+                            if Task.isCancelled { break lineLoop }
+                            outcome.sawAnyLine = true
+                            switch parsed {
+                            case .say(let text):
+                                let clean = ModelCapabilityEmulator.sanitizeDisplayReply(text)
+                                guard !clean.isEmpty else { continue }
+                                if !outcome.didLogTTFS {
+                                    outcome.didLogTTFS = true
+                                    let ttfsMs = Int(captureTs.elapsedMilliseconds(to: SessionTimestamp()))
+                                    self.log.append(channel: .assistant, title: clean, detail: "⚡ Fast Stream TTFS: \(ttfsMs) ms")
+                                }
+                                outcome.spokenLines.append(clean)
+                                self.lastAssistantReply = clean
+                                if shouldStreamTalkback && !self.interruptedForLiveSteering && self.steeringMailbox.isEmpty {
+                                    self.localSpeaker.enqueue(clean)
+                                }
+
+                            case .plainText(let text):
+                                let clean = ModelCapabilityEmulator.sanitizeDisplayReply(text)
+                                guard !clean.isEmpty else { continue }
+                                outcome.plainTextLines.append(clean)
+                                self.lastAssistantReply = outcome.plainTextLines.joined(separator: " ")
+
+                            case .done(let summary):
+                                let clean = ModelCapabilityEmulator.sanitizeDisplayReply(summary)
+                                outcome.doneSummary = clean.isEmpty ? (outcome.spokenLines.last ?? "Completed.") : clean
+                                outcome.shouldStop = true
+
+                            case .action(let rawAction):
+                                if self.interruptedForLiveSteering {
+                                    outcome.feedback.append((
+                                        "fast_\(outcome.executedActions.count + 1)",
+                                        rawAction.humanSummary,
+                                        "Commands interrupted for live steering."
+                                    ))
+                                    self.activeTurnTask?.cancel()
+                                    break lineLoop
+                                }
+                                let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(
+                                    action: rawAction,
+                                    pictureSize: frame.primaryViewportSize
+                                )
+                                if !outcome.didLogTTFA {
+                                    outcome.didLogTTFA = true
+                                    let ttfaMs = Int(captureTs.elapsedMilliseconds(to: SessionTimestamp()))
+                                    self.log.append(
+                                        channel: .system,
+                                        title: "⚡ Fast Stream TTFA: \(ttfaMs) ms",
+                                        detail: "Dispatched \(action.humanSummary) while SSE stream was open"
+                                    )
+                                }
+                                let actionResult = await self.executeGuardedAction(
+                                    action,
+                                    callID: "fast_\(step)_\(outcome.executedActions.count + 1)",
+                                    captureTs: captureTs,
+                                    readyTs: SessionTimestamp(),
+                                    focus: stepFocus,
+                                    latestFrame: frame,
+                                    taskID: currentTaskID
+                                )
+                                outcome.executedActions.append(action)
+                                outcome.feedback.append((
+                                    "fast_\(outcome.executedActions.count)",
+                                    action.humanSummary,
+                                    actionResult.message
+                                ))
+                                if actionResult.didStop {
+                                    outcome.shouldStop = true
+                                    outcome.doneSummary = actionResult.stopSummary
+                                    self.activeTurnTask?.cancel()
+                                    break lineLoop
+                                }
+                                if actionResult.message.hasPrefix("Blocked") {
+                                    outcome.abortedByGuardian = true
+                                    self.activeTurnTask?.cancel()
+                                    break lineLoop
+                                }
+                                if self.interruptedForLiveSteering {
+                                    self.activeTurnTask?.cancel()
+                                    break lineLoop
+                                }
+                            }
+                        }
+                        return outcome
+                    }
+
+                    var fastTurnResponse: ModelTurnResponse?
+                    do {
+                        fastTurnResponse = try await turnTask.value
+                        activeTurnTask = nil
+                    } catch is CancellationError {
+                        activeTurnTask = nil
+                        activeTurnStartedAt = nil
+                        let partialDispatch = await dispatcherTask.value
+                        if partialDispatch.abortedByGuardian && !Task.isCancelled {
+                            stepPrompt = nil
+                            stepAttachments.removeAll()
+                            pendingToolFeedback = partialDispatch.feedback
+                            executedActionSummaries.append(contentsOf: partialDispatch.executedActions.map(\.humanSummary))
+                            continue
+                        }
+                        if interruptedForLiveSteering && !Task.isCancelled {
+                            interruptedForLiveSteering = false
+                            desktopInput.resetCancellation()
+                            pendingToolFeedback = partialDispatch.feedback
+                            log.append(channel: .system, title: "Preempted fast stream for live steering")
+                            continue
+                        }
+                        throw CancellationError()
+                    } catch {
+                        dispatcherTask.cancel()
+                        activeTurnTask = nil
+                        if interruptedForLiveSteering && !Task.isCancelled {
+                            interruptedForLiveSteering = false
+                            desktopInput.resetCancellation()
+                            continue
+                        }
+                        throw error
+                    }
+
+                    var dispatch = await dispatcherTask.value
+                    stepPrompt = nil
+                    stepAttachments.removeAll()
+                    pendingToolFeedback.removeAll()
+
+                    let readyTs = SessionTimestamp()
+                    let turnLatencyMs = captureTs.elapsedMilliseconds(to: readyTs)
+                    accumulatedActiveSeconds += max(0, Date().timeIntervalSince(turnStartedAt))
+                    activeTurnStartedAt = nil
+                    statistics.turns += 1
+                    if let fastTurn = fastTurnResponse {
+                        statistics.inputTokens += fastTurn.inputTokens
+                        statistics.outputTokens += fastTurn.outputTokens
+                        accumulatedCachedTokens += fastTurn.cachedTokens
+                        metadataBuilder.addTokens(fastTurn.inputTokens + fastTurn.outputTokens)
+                        log.recordConnectionLatency(turnLatencyMs, kind: .modelRoundTrip)
+
+                        // Graceful fallback if the server returned non-streaming JSON (no SSE lines emitted mid-flight)
+                        if !dispatch.sawAnyLine && !fastTurn.assistantText.isEmpty {
+                            var splitter = StreamingLineSplitter()
+                            let lines = splitter.append(fastTurn.assistantText) + splitter.finish()
+                            for rawLine in lines {
+                                guard let parsed = FastLineCommandParser.parse(line: rawLine) else { continue }
+                                switch parsed {
+                                case .say(let text):
+                                    let clean = ModelCapabilityEmulator.sanitizeDisplayReply(text)
+                                    if !clean.isEmpty {
+                                        dispatch.spokenLines.append(clean)
+                                        lastAssistantReply = clean
+                                        if shouldStreamTalkback && !interruptedForLiveSteering && steeringMailbox.isEmpty {
+                                            localSpeaker.enqueue(clean)
+                                        }
+                                    }
+                                case .plainText(let text):
+                                    let clean = ModelCapabilityEmulator.sanitizeDisplayReply(text)
+                                    if !clean.isEmpty { dispatch.plainTextLines.append(clean) }
+                                case .done(let summary):
+                                    dispatch.doneSummary = ModelCapabilityEmulator.sanitizeDisplayReply(summary)
+                                    dispatch.shouldStop = true
+                                case .action(let rawAction):
+                                    if interruptedForLiveSteering { break }
+                                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(
+                                        action: rawAction,
+                                        pictureSize: frame.primaryViewportSize
+                                    )
+                                    let actionResult = await executeGuardedAction(
+                                        action,
+                                        callID: "fast_\(step)_\(dispatch.executedActions.count + 1)",
+                                        captureTs: captureTs,
+                                        readyTs: readyTs,
+                                        focus: stepFocus,
+                                        latestFrame: frame,
+                                        taskID: currentTaskID
+                                    )
+                                    dispatch.executedActions.append(action)
+                                    dispatch.feedback.append(("fast_\(dispatch.executedActions.count)", action.humanSummary, actionResult.message))
+                                    if actionResult.didStop {
+                                        dispatch.shouldStop = true
+                                        dispatch.doneSummary = actionResult.stopSummary
+                                        break
+                                    }
+                                    if actionResult.message.hasPrefix("Blocked") { break }
+                                }
+                            }
+                        }
+
+                        let replySummary = !dispatch.spokenLines.isEmpty
+                            ? dispatch.spokenLines.joined(separator: " ")
+                            : (!dispatch.plainTextLines.isEmpty ? dispatch.plainTextLines.joined(separator: " ") : ModelCapabilityEmulator.sanitizeDisplayReply(fastTurn.assistantText))
+                        log.recordContextTurn(
+                            userPrompt: promptForRecord,
+                            assistantReply: replySummary.isEmpty ? dispatch.executedActions.map(\.humanSummary).joined(separator: ", ") : replySummary,
+                            thumbnailJPEG: frame.jpegData,
+                            inputTokens: fastTurn.inputTokens,
+                            outputTokens: fastTurn.outputTokens,
+                            toolSummaries: dispatch.executedActions.map(\.humanSummary),
+                            timestamp: turnStartedAt,
+                            completedAt: Date()
+                        )
+                    }
+
+                    executedActionSummaries.append(contentsOf: dispatch.executedActions.map(\.humanSummary))
+                    pendingToolFeedback = dispatch.feedback
+
+                    if interruptedForLiveSteering {
+                        interruptedForLiveSteering = false
+                        desktopInput.resetCancellation()
+                        continue
+                    }
+
+                    let pureTextAnswer = dispatch.executedActions.isEmpty && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
+                    if dispatch.shouldStop || pureTextAnswer {
+                        if !steeringMailbox.isEmpty {
+                            continue
+                        }
+                        let finalSummary: String = {
+                            if let done = dispatch.doneSummary, !done.isEmpty { return done }
+                            if !dispatch.plainTextLines.isEmpty { return dispatch.plainTextLines.joined(separator: " ") }
+                            if !dispatch.spokenLines.isEmpty { return dispatch.spokenLines.joined(separator: " ") }
+                            return executedActionSummaries.isEmpty ? "Completed." : "Completed: \(executedActionSummaries.suffix(3).joined(separator: ", "))"
+                        }()
+                        // Avoid double-speaking if `.say` already spoke the final summary live
+                        let alreadySpokeSame = !dispatch.spokenLines.isEmpty && (dispatch.spokenLines.last == finalSummary)
+                        await finishTaskSuccessfully(
+                            taskRec: taskRec,
+                            summary: finalSummary,
+                            executedSteps: executedActionSummaries,
+                            spokenTailOverride: alreadySpokeSame ? "" : nil
+                        )
+                        return
+                    }
+
+                    let needsFastSettle = dispatch.executedActions.contains { action in
+                        switch action {
+                        case .draw, .ink, .clearAnnotations, .vfs, .stop: return false
+                        default: return true
+                        }
+                    }
+                    if needsFastSettle {
+                        if let lastMutating = dispatch.executedActions.last(where: { SafetyGuardian.isMutatingAction($0) }) {
+                            stallDetector.recordAction(summary: lastMutating.humanSummary, preState: currentFingerprint)
+                            lastTurnHadMutatingAction = true
+                        }
+                        await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
+                    }
+                    continue
+                }
+
+                // MARK: Standard JSON Tool Calling Path (Default)
                 let speechBuffer = StreamingSpeechClauseBuffer()
                 let shouldStreamTalkback = isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies
                 let turnTask = Task { [weak self] in
@@ -1747,6 +2050,7 @@ public final class DesktopSession {
                 if needsDesktopSettle {
                     if let lastMutating = executedActions.last(where: { SafetyGuardian.isMutatingAction($0) }) {
                         stallDetector.recordAction(summary: lastMutating.humanSummary, preState: currentFingerprint)
+                        lastTurnHadMutatingAction = true
                     }
                     await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
                 }
@@ -1802,13 +2106,21 @@ public final class DesktopSession {
     /// Waits adaptively for macOS screen capture to produce a newer frame after an action
     /// (Freefall-inspired reactive settle: fast UIs proceed in ~40–60ms instead of fixed sleeps).
     private func waitForScreenReaction(sinceFrameTimestamp priorTimestamp: SessionTimestamp, maxMilliseconds: Int) async {
+        let priorFingerprint = screenCapture.currentLatestFrame.flatMap { FrameChangeFingerprint(imageData: $0.jpegData) }
         let minSettleMs = 40
         try? await Task.sleep(for: .milliseconds(minSettleMs))
         let deadline = Date().addingTimeInterval(Double(max(0, maxMilliseconds - minSettleMs)) / 1000.0)
         while Date() < deadline && !Task.isCancelled {
             if let latest = screenCapture.currentLatestFrame,
                priorTimestamp.elapsedMilliseconds(to: latest.timestamp) > 10 {
-                return
+                if let priorFP = priorFingerprint,
+                   let latestFP = FrameChangeFingerprint(imageData: latest.jpegData) {
+                    if latestFP.hasMeaningfulChange(comparedTo: priorFP) {
+                        return
+                    }
+                } else {
+                    return
+                }
             }
             try? await Task.sleep(for: .milliseconds(25))
         }
@@ -1891,6 +2203,19 @@ public final class DesktopSession {
     }
 
     // MARK: - Guarded Single Action Execution (Layer 1 + Layer 2 LLM Guardian)
+
+    private struct FastLineDispatchOutcome {
+        var sawAnyLine = false
+        var didLogTTFS = false
+        var didLogTTFA = false
+        var spokenLines: [String] = []
+        var plainTextLines: [String] = []
+        var executedActions: [DesktopAction] = []
+        var feedback: [(callID: String, name: String, result: String)] = []
+        var shouldStop = false
+        var doneSummary: String?
+        var abortedByGuardian = false
+    }
 
     struct ActionOutcome {
         let message: String

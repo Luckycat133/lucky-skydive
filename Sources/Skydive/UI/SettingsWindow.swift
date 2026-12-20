@@ -637,8 +637,17 @@ private struct ModelsSettingsTab: View {
                     value: activeProfileBinding.maxStepsPerTurn,
                     in: 1...60
                 )
+
+                Picker(t("lbl.harnessMode"), selection: $session.preferences.harnessMode) {
+                    Text(t("opt.harnessStandard")).tag(ExecutionHarnessMode.standardTools)
+                    Text(t("opt.harnessFastLine")).tag(ExecutionHarnessMode.fastLineStream)
+                }
             } header: {
                 Label(t("sec.profile"), systemImage: "cpu")
+            } footer: {
+                Text(t("footer.harnessMode"))
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Section {

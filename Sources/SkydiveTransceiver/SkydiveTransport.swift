@@ -226,13 +226,21 @@ public actor VisionTurnClient {
     public func sendTurn(
         systemPrompt: String,
         input: ConversationStepInput,
-        onTextDelta: (@Sendable (String) -> Void)? = nil
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        harnessMode: ExecutionHarnessMode = .standardTools,
+        onLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> ModelTurnResponse {
         switch profile.provider {
         case .anthropic:
             return try await sendAnthropicTurn(systemPrompt: systemPrompt, input: input)
         case .openAICompatible, .openAIRealtime, .geminiLive:
-            return try await sendOpenAICompatibleTurn(systemPrompt: systemPrompt, input: input, onTextDelta: onTextDelta)
+            return try await sendOpenAICompatibleTurn(
+                systemPrompt: systemPrompt,
+                input: input,
+                onTextDelta: onTextDelta,
+                harnessMode: harnessMode,
+                onLine: onLine
+            )
         }
     }
 
@@ -241,11 +249,14 @@ public actor VisionTurnClient {
     private func sendOpenAICompatibleTurn(
         systemPrompt: String,
         input: ConversationStepInput,
-        onTextDelta: (@Sendable (String) -> Void)? = nil
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        harnessMode: ExecutionHarnessMode = .standardTools,
+        onLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
         var activeModel = resolvedOpenAIModel ?? profile.model
+        let isFastLineMode = (harnessMode == .fastLineStream)
 
         let wireReasoningSupported = !omitWireReasoningEffort
             && Self.supportsOpenAIReasoningEffort(model: activeModel, baseURL: profile.baseURL)
@@ -256,7 +267,7 @@ public actor VisionTurnClient {
         ) {
             effectiveSystemPrompt += "\n\n" + emulatedReasoning
         }
-        if usesPromptToolEmulation {
+        if usesPromptToolEmulation && !isFastLineMode {
             effectiveSystemPrompt += "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
         }
         if usesTextOnlyFallback {
@@ -269,14 +280,21 @@ public actor VisionTurnClient {
             openAIMessages[0] = ["role": "system", "content": effectiveSystemPrompt]
         }
 
-        // Attach prior tool results (using native `role: "tool"` normally, or user-turn text in prompt-tool emulation mode)
+        // Attach prior tool results (using native `role: "tool"` normally, or compact user-turn text
+        // in prompt-tool emulation / Fast Line-Command Streaming modes)
         let deferredEmulatedSnapshot = pendingEmulatedToolResults
         var effectiveInput = input
-        if usesPromptToolEmulation {
+        if usesPromptToolEmulation || isFastLineMode {
             Self.sanitizeOpenAIHistoryForPromptToolEmulation(&openAIMessages)
             let mergedEmulated = deferredEmulatedSnapshot + input.toolFeedback
             if !mergedEmulated.isEmpty {
-                let fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(mergedEmulated)
+                let fbText: String
+                if isFastLineMode {
+                    let lines = mergedEmulated.map { "- \($0.name): \($0.result)" }
+                    fbText = "Step results:\n" + lines.joined(separator: "\n")
+                } else {
+                    fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(mergedEmulated)
+                }
                 let combinedPrompt = [fbText, input.userPrompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
                 effectiveInput = ConversationStepInput(
                     userPrompt: combinedPrompt,
@@ -335,16 +353,17 @@ public actor VisionTurnClient {
             }
         }
 
+        let omitToolSchemas = usesPromptToolEmulation || isFastLineMode
         let primaryRequest = try Self.buildOpenAIChatRequest(
             profile: profile,
             apiKey: apiKey,
             messages: openAIMessages,
             modelOverride: activeModel,
             omitReasoningEffort: omitWireReasoningEffort,
-            omitTools: usesPromptToolEmulation
+            omitTools: omitToolSchemas
         )
 
-        var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta)
+        var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
 
         // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503),
         // skipped immediately when the account's daily/billing quota is exhausted.
@@ -354,7 +373,7 @@ public actor VisionTurnClient {
         )
         if !accountQuotaExhausted && [429, 502, 503].contains(http.statusCode) {
             try await Task.sleep(for: .milliseconds(1200))
-            let (retryData, retryHTTP) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta)
+            let (retryData, retryHTTP) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
             data = retryData
             http = retryHTTP
         }
@@ -368,18 +387,16 @@ public actor VisionTurnClient {
                 messages: openAIMessages,
                 modelOverride: activeModel,
                 omitReasoningEffort: true,
-                omitTools: usesPromptToolEmulation
+                omitTools: omitToolSchemas
             )
-            let (retryData, retryResponse) = try await session.data(for: noEffortRequest)
-            if let retryHTTP = retryResponse as? HTTPURLResponse {
-                data = retryData
-                http = retryHTTP
-            }
+            let (retryData, retryHTTP) = try await performOpenAIRequest(noEffortRequest, onTextDelta: onTextDelta, onLine: onLine)
+            data = retryData
+            http = retryHTTP
         }
 
         // Software-emulated tool-calling fallback for models/endpoints that reject native `tools` (400/404/422).
         if !(200...299).contains(http.statusCode),
-           !usesPromptToolEmulation,
+           !omitToolSchemas,
            ModelCapabilityEmulator.shouldFallbackToPromptTools(statusCode: http.statusCode, responseBody: data) {
             let emulatedSys = effectiveSystemPrompt + "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
             var emulatedMessages = openAIMessages
@@ -905,9 +922,11 @@ public actor VisionTurnClient {
     /// compatibility with non-streaming JSON servers and error/retry pipelines.
     private func performOpenAIRequest(
         _ request: URLRequest,
-        onTextDelta: (@Sendable (String) -> Void)?
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> (Data, HTTPURLResponse) {
-        guard let onTextDelta,
+        let wantsStreaming = (onTextDelta != nil || onLine != nil)
+        guard wantsStreaming,
               let originalBody = request.httpBody,
               var jsonObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
             let (data, response) = try await session.data(for: request)
@@ -938,6 +957,7 @@ public actor VisionTurnClient {
         }
 
         var accumulator = OpenAISSEStreamAccumulator()
+        var lineSplitter = StreamingLineSplitter()
         var fallbackRaw = ""
         for try await line in bytes.lines {
             if Task.isCancelled { throw CancellationError() }
@@ -945,7 +965,17 @@ public actor VisionTurnClient {
                 fallbackRaw += line + "\n"
             }
             if let visibleDelta = accumulator.ingest(line: line), !visibleDelta.isEmpty {
-                onTextDelta(visibleDelta)
+                onTextDelta?(visibleDelta)
+                if let onLine {
+                    for completedLine in lineSplitter.append(visibleDelta) {
+                        onLine(completedLine)
+                    }
+                }
+            }
+        }
+        if let onLine {
+            for trailing in lineSplitter.finish() {
+                onLine(trailing)
             }
         }
         if accumulator.sawSSEEvent {

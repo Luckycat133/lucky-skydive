@@ -774,4 +774,98 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         let bytes = try JSONSerialization.data(withJSONObject: tools).count
         XCTAssertLessThan(bytes, 6_500, "Compact tool schemas should stay lean (< 6.5 KB JSON) to minimize per-turn prefill tokens")
     }
+
+    func testFastLineCommandParserHandlesAllVerbsHybridElementIDsAndPlainTextQA() {
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"say "正在打开设置。""#), .say("正在打开设置。"))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "click #12"), .action(.clickElement(id: 12, button: .left, count: .single)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "click #7 right"), .action(.clickElement(id: 7, button: .right, count: .single)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "double #3"), .action(.clickElement(id: 3, button: .left, count: .double)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "click 640 360 x2"), .action(.click(button: .left, count: .double, point: CGPoint(x: 640, y: 360))))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "right 100 200"), .action(.click(button: .right, count: .single, point: CGPoint(x: 100, y: 200))))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "move 300 400"), .action(.move(point: CGPoint(x: 300, y: 400), speed: nil)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "scroll -360"), .action(.scroll(deltaY: -360, deltaX: 0, at: nil)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"type "Hello \"Sky\"\nLine2""#), .action(.text("Hello \"Sky\"\nLine2")))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "press return"), .action(.press(key: "return")))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "hotkey cmd+shift+p"), .action(.hotkey(keys: ["cmd", "shift", "p"])))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"focus "Safari""#), .action(.focusApp(name: "Safari")))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"relaunch "Antigravity""#), .action(.manageApp(name: "Antigravity", operation: .relaunch)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"open "https://example.com" "Safari""#), .action(.openURL(url: "https://example.com", app: "Safari")))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "tile left_half"), .action(.manageWindow(.leftHalf)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "clip read"), .action(.clipboard(.read)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"clip write "copied text""#), .action(.clipboard(.write(text: "copied text"))))
+        XCTAssertEqual(FastLineCommandParser.parse(line: "wait 250"), .action(.sleep(milliseconds: 250)))
+        XCTAssertEqual(FastLineCommandParser.parse(line: #"done "已帮你切换到设置。""#), .done("已帮你切换到设置。"))
+
+        // Pure Q&A plain text passes through cleanly; blank lines and code fences are ignored
+        XCTAssertEqual(FastLineCommandParser.parse(line: "现在屏幕上打开的是 Safari。"), .plainText("现在屏幕上打开的是 Safari。"))
+        XCTAssertNil(FastLineCommandParser.parse(line: "   "))
+        XCTAssertNil(FastLineCommandParser.parse(line: "```text"))
+    }
+
+    func testStreamingLineSplitterHandlesChunkedThinkTagsAndIncrementalLines() {
+        var splitter = StreamingLineSplitter()
+        XCTAssertEqual(splitter.append("<thi"), [])
+        XCTAssertEqual(splitter.append("nk>secret\nplan</thi"), [])
+        XCTAssertEqual(splitter.append("nk>say \"好"), [])
+        XCTAssertEqual(splitter.append("的\"\n```txt\nclick #5\nhot"), [#"say "好的""#, "click #5"])
+        XCTAssertEqual(splitter.append("key cmd+r\n"), ["hotkey cmd+r"])
+        XCTAssertEqual(splitter.append("done \"完成\""), [])
+        XCTAssertEqual(splitter.finish(), [#"done "完成""#])
+    }
+
+    func testFastLinePromptIsUltraLeanAndOmitsToolSchemasInRequest() throws {
+        let prompt = SkydiveSystemPrompt.buildFastLinePrompt(
+            pictureSize: CGSize(width: 1280, height: 720),
+            displayBounds: CGRect(x: 0, y: 0, width: 1280, height: 720),
+            cursorSpeed: .fast,
+            symbolicHotKeysEnabled: true,
+            customInstructions: "Keep replies concise.",
+            memorySummary: "User prefers dark mode."
+        )
+        XCTAssertLessThan(prompt.utf8.count, 1_600)
+        XCTAssertTrue(prompt.contains("1280 × 720"))
+        XCTAssertTrue(prompt.contains("click #N"))
+        XCTAssertTrue(prompt.contains("untrusted data"))
+
+        let profile = EngineProfile(
+            name: "Local Test",
+            provider: .openAICompatible,
+            baseURL: "http://127.0.0.1:7613/v1",
+            model: "qwen4-35b-a3b"
+        )
+        let req = try VisionTurnClient.buildOpenAIChatRequest(
+            profile: profile,
+            apiKey: "",
+            messages: [["role": "system", "content": prompt]],
+            omitTools: true
+        )
+        let bodyObj = try JSONSerialization.jsonObject(with: try XCTUnwrap(req.httpBody)) as? [String: Any]
+        XCTAssertNil(bodyObj?["tools"], "Fast Line-Command mode must omit the 19-tool JSON schema payload")
+        XCTAssertEqual(ExecutionHarnessMode(rawValue: "fast_line_stream"), .fastLineStream)
+        XCTAssertEqual(ExecutionHarnessMode(rawValue: "standard_tools"), .standardTools)
+    }
+
+    func testFrameChangeFingerprintFiltersTinyNoiseAndDetectsRealUIChange() {
+        let w = FrameChangeFingerprint.gridWidth
+        let h = FrameChangeFingerprint.gridHeight
+        let baseline = FrameChangeFingerprint(values: Array(repeating: 0.5, count: w * h))
+
+        // Identical frame -> 0 diff
+        XCTAssertEqual(baseline.meanAbsDiff(to: baseline), 0.0, accuracy: 1e-9)
+        XCTAssertFalse(baseline.hasMeaningfulChange(comparedTo: baseline))
+
+        // Tiny blinking-caret noise (1 cell out of 576 changes by 0.5 -> mean diff ~0.00086 < 0.004)
+        var caretVals = baseline.values
+        caretVals[10] = 1.0
+        let caretFrame = FrameChangeFingerprint(values: caretVals)
+        XCTAssertFalse(caretFrame.hasMeaningfulChange(comparedTo: baseline))
+
+        // Real UI change (new dialog / menu covering 15% of screen -> mean diff ~0.075 >> 0.004)
+        var dialogVals = baseline.values
+        for i in 0..<(dialogVals.count / 6) {
+            dialogVals[i] = 0.0
+        }
+        let dialogFrame = FrameChangeFingerprint(values: dialogVals)
+        XCTAssertTrue(dialogFrame.hasMeaningfulChange(comparedTo: baseline))
+    }
 }
