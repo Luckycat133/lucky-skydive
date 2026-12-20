@@ -73,19 +73,22 @@ public struct ConversationStepInput: Sendable {
     public let accessibilityText: String
     public let toolFeedback: [(callID: String, name: String, result: String)]
     public var attachments: [ComposerAttachment]
+    public let dynamicContext: String
 
     public init(
         userPrompt: String?,
         frame: CapturedFrame,
         accessibilityText: String,
         toolFeedback: [(callID: String, name: String, result: String)] = [],
-        attachments: [ComposerAttachment] = []
+        attachments: [ComposerAttachment] = [],
+        dynamicContext: String = ""
     ) {
         self.userPrompt = userPrompt
         self.frame = frame
         self.accessibilityText = accessibilityText
         self.toolFeedback = toolFeedback
         self.attachments = attachments
+        self.dynamicContext = dynamicContext
     }
 }
 
@@ -119,8 +122,8 @@ public actor VisionTurnClient {
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = sessionConfiguration ?? URLSessionConfiguration.default
         if sessionConfiguration == nil {
-            config.timeoutIntervalForRequest = 90
-            config.timeoutIntervalForResource = 180
+            config.timeoutIntervalForRequest = 180
+            config.timeoutIntervalForResource = 600
         }
         self.session = URLSession(configuration: config)
     }
@@ -224,32 +227,66 @@ public actor VisionTurnClient {
         ConversationHistoryManager.trimAnthropicHistory(&messages, maxMessages: maxMessages)
     }
 
-    public func sendTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+    public func sendTurn(
+        systemPrompt: String,
+        input: ConversationStepInput,
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        harnessMode: ExecutionHarnessMode = .standardTools,
+        onLine: (@Sendable (String) -> Void)? = nil,
+        effortOverride: ReasoningEffort? = nil,
+        modelOverride: String? = nil,
+        omitImage: Bool = false
+    ) async throws -> ModelTurnResponse {
         switch profile.provider {
         case .anthropic:
-            return try await sendAnthropicTurn(systemPrompt: systemPrompt, input: input)
+            return try await sendAnthropicTurn(
+                systemPrompt: systemPrompt,
+                input: input,
+                effortOverride: effortOverride,
+                omitImage: omitImage
+            )
         case .openAICompatible, .openAIRealtime, .geminiLive:
-            return try await sendOpenAICompatibleTurn(systemPrompt: systemPrompt, input: input)
+            return try await sendOpenAICompatibleTurn(
+                systemPrompt: systemPrompt,
+                input: input,
+                onTextDelta: onTextDelta,
+                harnessMode: harnessMode,
+                onLine: onLine,
+                effortOverride: effortOverride,
+                modelOverride: modelOverride,
+                omitImage: omitImage
+            )
         }
     }
 
     // MARK: - OpenAI-Compatible Chat Completions Vision + Tools
 
-    private func sendOpenAICompatibleTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+    private func sendOpenAICompatibleTurn(
+        systemPrompt: String,
+        input: ConversationStepInput,
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        harnessMode: ExecutionHarnessMode = .standardTools,
+        onLine: (@Sendable (String) -> Void)? = nil,
+        effortOverride: ReasoningEffort? = nil,
+        modelOverride: String? = nil,
+        omitImage: Bool = false
+    ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
-        var activeModel = resolvedOpenAIModel ?? profile.model
+        var activeModel = modelOverride ?? resolvedOpenAIModel ?? profile.model
+        let isFastLineMode = (harnessMode == .fastLineStream)
 
         let wireReasoningSupported = !omitWireReasoningEffort
             && Self.supportsOpenAIReasoningEffort(model: activeModel, baseURL: profile.baseURL)
         var effectiveSystemPrompt = systemPrompt
+        let effectiveEffort = effortOverride ?? profile.effectiveReasoningEffort
         if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
-            for: profile.effectiveReasoningEffort,
+            for: effectiveEffort,
             wireSupported: wireReasoningSupported
         ) {
             effectiveSystemPrompt += "\n\n" + emulatedReasoning
         }
-        if usesPromptToolEmulation {
+        if usesPromptToolEmulation && !isFastLineMode {
             effectiveSystemPrompt += "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
         }
         if usesTextOnlyFallback {
@@ -262,26 +299,38 @@ public actor VisionTurnClient {
             openAIMessages[0] = ["role": "system", "content": effectiveSystemPrompt]
         }
 
-        // Attach prior tool results (using native `role: "tool"` normally, or user-turn text in prompt-tool emulation mode)
+        // Attach prior tool results (using native `role: "tool"` normally, or compact user-turn text
+        // in prompt-tool emulation / Fast Line-Command Streaming modes)
         let deferredEmulatedSnapshot = pendingEmulatedToolResults
         var effectiveInput = input
-        if usesPromptToolEmulation {
+        if usesPromptToolEmulation || isFastLineMode {
             Self.sanitizeOpenAIHistoryForPromptToolEmulation(&openAIMessages)
             let mergedEmulated = deferredEmulatedSnapshot + input.toolFeedback
             if !mergedEmulated.isEmpty {
-                let fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(mergedEmulated)
+                let fbText: String
+                if isFastLineMode {
+                    let lines = mergedEmulated.map { "- \($0.name): \($0.result)" }
+                    fbText = "Step results:\n" + lines.joined(separator: "\n")
+                } else {
+                    fbText = ModelCapabilityEmulator.formatToolFeedbackAsUserText(mergedEmulated)
+                }
                 let combinedPrompt = [fbText, input.userPrompt].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
                 effectiveInput = ConversationStepInput(
                     userPrompt: combinedPrompt,
                     frame: input.frame,
                     accessibilityText: input.accessibilityText,
                     toolFeedback: [],
-                    attachments: input.attachments
+                    attachments: input.attachments,
+                    dynamicContext: input.dynamicContext
                 )
             }
             pendingEmulatedToolResults.removeAll()
         } else {
-            for fb in input.toolFeedback {
+            let existingToolCallIDs = Set(openAIMessages.compactMap { msg -> String? in
+                guard (msg["role"] as? String) == "tool" else { return nil }
+                return msg["tool_call_id"] as? String
+            })
+            for fb in input.toolFeedback where !existingToolCallIDs.contains(fb.callID) {
                 openAIMessages.append([
                     "role": "tool",
                     "tool_call_id": fb.callID,
@@ -294,13 +343,27 @@ public actor VisionTurnClient {
         // Strip older base64 screenshots before appending the fresh live frame so each turn
         // carries a single current desktop screenshot (cuts Turn 2+ input tokens by ~50–65%).
         pruneOldOpenAIImages()
-        ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
+        ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 80)
 
         let postTrimRollback = openAIMessages.count
-        let contentBlocks = Self.buildOpenAIUserContentBlocks(for: effectiveInput)
+        let activeCoordSpace = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: activeModel)
+        let contentBlocks = Self.buildOpenAIUserContentBlocks(
+            for: effectiveInput,
+            coordinateSpace: activeCoordSpace,
+            omitImage: omitImage
+        )
         openAIMessages.append(["role": "user", "content": contentBlocks])
         if usesTextOnlyFallback {
             ModelCapabilityEmulator.stripOpenAIImagesForTextOnlyModel(&openAIMessages)
+            let imageAttachments = effectiveInput.attachments.filter(\.isImage)
+            let imageMarkers = ModelCapabilityEmulator.formatAttachmentsForTextOnlyModel(imageAttachments)
+            if !imageMarkers.isEmpty {
+                let lastIdx = openAIMessages.count - 1
+                let existing = (openAIMessages[lastIdx]["content"] as? String) ?? ""
+                openAIMessages[lastIdx]["content"] = existing.isEmpty
+                    ? imageMarkers
+                    : existing + "\n\n" + imageMarkers
+            }
         }
 
         // Guaranteed rollback on ANY error or cancellation (initial request, 429 sleep, retry, fallback, or JSON parse).
@@ -314,19 +377,18 @@ public actor VisionTurnClient {
             }
         }
 
+        let omitToolSchemas = usesPromptToolEmulation || isFastLineMode
         let primaryRequest = try Self.buildOpenAIChatRequest(
             profile: profile,
             apiKey: apiKey,
             messages: openAIMessages,
             modelOverride: activeModel,
             omitReasoningEffort: omitWireReasoningEffort,
-            omitTools: usesPromptToolEmulation
+            omitTools: omitToolSchemas,
+            effortOverride: effortOverride
         )
 
-        var (data, response) = try await session.data(for: primaryRequest)
-        guard var http = response as? HTTPURLResponse else {
-            throw SkydiveError.wire("Non-HTTP response from \(primaryRequest.url?.absoluteString ?? profile.baseURL)")
-        }
+        var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
 
         // Single bounded backoff retry on transient upstream rate limits / temporary outages (429/502/503),
         // skipped immediately when the account's daily/billing quota is exhausted.
@@ -336,11 +398,9 @@ public actor VisionTurnClient {
         )
         if !accountQuotaExhausted && [429, 502, 503].contains(http.statusCode) {
             try await Task.sleep(for: .milliseconds(1200))
-            let (retryData, retryResponse) = try await session.data(for: primaryRequest)
-            if let retryHTTP = retryResponse as? HTTPURLResponse {
-                data = retryData
-                http = retryHTTP
-            }
+            let (retryData, retryHTTP) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
+            data = retryData
+            http = retryHTTP
         }
 
         if !(200...299).contains(http.statusCode),
@@ -352,18 +412,16 @@ public actor VisionTurnClient {
                 messages: openAIMessages,
                 modelOverride: activeModel,
                 omitReasoningEffort: true,
-                omitTools: usesPromptToolEmulation
+                omitTools: omitToolSchemas
             )
-            let (retryData, retryResponse) = try await session.data(for: noEffortRequest)
-            if let retryHTTP = retryResponse as? HTTPURLResponse {
-                data = retryData
-                http = retryHTTP
-            }
+            let (retryData, retryHTTP) = try await performOpenAIRequest(noEffortRequest, onTextDelta: onTextDelta, onLine: onLine)
+            data = retryData
+            http = retryHTTP
         }
 
         // Software-emulated tool-calling fallback for models/endpoints that reject native `tools` (400/404/422).
         if !(200...299).contains(http.statusCode),
-           !usesPromptToolEmulation,
+           !omitToolSchemas,
            ModelCapabilityEmulator.shouldFallbackToPromptTools(statusCode: http.statusCode, responseBody: data) {
             let emulatedSys = effectiveSystemPrompt + "\n\n" + ModelCapabilityEmulator.promptToolEmulationInstructions()
             var emulatedMessages = openAIMessages
@@ -486,7 +544,8 @@ public actor VisionTurnClient {
             data: data,
             pictureSize: viewportSize,
             latencyMs: elapsed,
-            effectiveModel: activeModel
+            effectiveModel: activeModel,
+            coordinateSpace: ModelCapabilityEmulator.preferredCoordinateSpace(forModel: activeModel)
         )
         openAIMessages.append(parsed.rawMessage)
         committed = true
@@ -681,14 +740,18 @@ public actor VisionTurnClient {
 
     public static func reasoningEffortPayload(
         for profile: EngineProfile,
-        modelOverride: String? = nil
+        modelOverride: String? = nil,
+        effortOverride: ReasoningEffort? = nil
     ) -> [String: Any] {
         let model = modelOverride ?? profile.model
         guard supportsOpenAIReasoningEffort(model: model, baseURL: profile.baseURL) else {
             return [:]
         }
         let resolvedEffort: ReasoningEffort
-        if let modelOverride, modelOverride != profile.model {
+        if let effortOverride {
+            let supported = EngineProfile.defaultSupportedEffortLevels(for: model)
+            resolvedEffort = effortOverride.clamped(to: supported)
+        } else if let modelOverride, modelOverride != profile.model {
             let overrideSupported = EngineProfile.defaultSupportedEffortLevels(for: modelOverride)
             resolvedEffort = profile.reasoningEffort.clamped(to: overrideSupported)
         } else {
@@ -719,16 +782,17 @@ public actor VisionTurnClient {
 
     public static func anthropicThinkingPayload(
         for profile: EngineProfile,
-        maxTokens: Int = 1200
+        maxTokens: Int = 1200,
+        effortOverride: ReasoningEffort? = nil
     ) -> [String: Any] {
         let mode = anthropicThinkingMode(for: profile.model)
         switch mode {
         case .unsupported:
             return ["max_tokens": maxTokens]
         case .legacyBudget:
-            return anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
+            return anthropicThinkingPayload(for: effortOverride ?? profile.effectiveReasoningEffort, maxTokens: maxTokens)
         case .adaptive:
-            let effort = profile.effectiveReasoningEffort
+            let effort = effortOverride ?? profile.effectiveReasoningEffort
             let supportsXHigh = supportsAnthropicXHighEffort(model: profile.model)
             let effortValue = effort.anthropicAdaptiveEffortValue(supportsXHigh: supportsXHigh)
             if effort == .none {
@@ -770,8 +834,27 @@ public actor VisionTurnClient {
         return "<attached_file name=\"\(escapedName)\">[Binary file: \(attachment.mimeType), \(attachment.formattedByteCount)\(pathSuffix)]</attached_file>"
     }
 
-    public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+    /// Projects the desktop cursor coordinate into picture pixel coordinates matching `Display: WxH`.
+    public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
+        let viewportSize = frame.primaryViewportSize
+        let bounds = frame.displayBounds
+        guard bounds.width > 0, bounds.height > 0, viewportSize.width > 0, viewportSize.height > 0 else {
+            return frame.cursorLocation
+        }
+        let normX = (frame.cursorLocation.x - bounds.minX) / bounds.width
+        let normY = (frame.cursorLocation.y - bounds.minY) / bounds.height
+        let clampedX = min(max(normX, 0), 1) * viewportSize.width
+        let clampedY = min(max(normY, 0), 1) * viewportSize.height
+        return CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
+    }
+
+    public static func buildOpenAIUserContentBlocks(
+        for input: ConversationStepInput,
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels,
+        omitImage: Bool = false
+    ) -> [[String: Any]] {
         let viewportSize = input.frame.primaryViewportSize
+        let cursorPic = pictureCursorPoint(for: input.frame)
         var contentBlocks: [[String: Any]] = []
         var textHeader = ""
         if let prompt = input.userPrompt, !prompt.isEmpty {
@@ -783,20 +866,35 @@ public actor VisionTurnClient {
         if !imageAttachmentNames.isEmpty {
             textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
         }
-        textHeader += """
-        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
-        Accessibility context:
-        \(input.accessibilityText)
-        """
+        if coordinateSpace == .norm1000 {
+            let cx = viewportSize.width > 0 ? Int((cursorPic.x / viewportSize.width * 1000.0).rounded()) : 500
+            let cy = viewportSize.height > 0 ? Int((cursorPic.y / viewportSize.height * 1000.0).rounded()) : 500
+            textHeader += """
+            Display: 0..1000 normalized grid | Cursor: (\(cx), \(cy))
+            Accessibility context (use element_id #N or pass target_text when clicking):
+            \(input.accessibilityText)
+            """
+        } else {
+            textHeader += """
+            Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))
+            Accessibility context (all center=(x,y) coordinates are already in picture pixels 0..\(Int(viewportSize.width)), 0..\(Int(viewportSize.height))):
+            \(input.accessibilityText)
+            """
+        }
+        if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textHeader += "\n\n\(input.dynamicContext)"
+        }
         let imageDetail = max(viewportSize.width, viewportSize.height) > 1280 ? "high" : "auto"
         contentBlocks.append(["type": "text", "text": textHeader])
-        contentBlocks.append([
-            "type": "image_url",
-            "image_url": [
-                "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
-                "detail": imageDetail
-            ]
-        ])
+        if !omitImage {
+            contentBlocks.append([
+                "type": "image_url",
+                "image_url": [
+                    "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
+                    "detail": imageDetail
+                ]
+            ])
+        }
         for attachment in input.attachments {
             if attachment.kind == .image, let base64 = attachment.base64JPEG, !base64.isEmpty {
                 contentBlocks.append([
@@ -816,7 +914,10 @@ public actor VisionTurnClient {
         return contentBlocks
     }
 
-    public static func buildAnthropicUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+    public static func buildAnthropicUserContentBlocks(
+        for input: ConversationStepInput,
+        omitImage: Bool = false
+    ) -> [[String: Any]] {
         var userBlocks: [[String: Any]] = []
         for fb in input.toolFeedback {
             userBlocks.append([
@@ -837,16 +938,22 @@ public actor VisionTurnClient {
             textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
         }
         let viewportSize = input.frame.primaryViewportSize
-        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height))\n\(input.accessibilityText)"
+        let cursorPic = pictureCursorPoint(for: input.frame)
+        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))\n\(input.accessibilityText)"
+        if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textHeader += "\n\n\(input.dynamicContext)"
+        }
         userBlocks.append(["type": "text", "text": textHeader])
-        userBlocks.append([
-            "type": "image",
-            "source": [
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": input.frame.base64JPEG
-            ]
-        ])
+        if !omitImage {
+            userBlocks.append([
+                "type": "image",
+                "source": [
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": input.frame.base64JPEG
+                ]
+            ])
+        }
         for attachment in input.attachments {
             if attachment.kind == .image, let base64 = attachment.base64JPEG, !base64.isEmpty {
                 userBlocks.append([
@@ -906,7 +1013,8 @@ public actor VisionTurnClient {
         apiKey: String,
         systemPrompt: String,
         messages: [[String: Any]],
-        omitThinking: Bool = false
+        omitThinking: Bool = false,
+        effortOverride: ReasoningEffort? = nil
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
@@ -922,12 +1030,13 @@ public actor VisionTurnClient {
         ]
         if omitThinking {
             if anthropicAdaptiveThinkingEnabledByDefault(model: profile.model) {
-                body["max_tokens"] = max(4096, profile.effectiveReasoningEffort.anthropicAdaptiveMaxTokens)
+                let effort = effortOverride ?? profile.effectiveReasoningEffort
+                body["max_tokens"] = max(4096, effort.anthropicAdaptiveMaxTokens)
             } else {
-                body["max_tokens"] = 1200
+                body["max_tokens"] = 4096
             }
         } else {
-            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 4096, effortOverride: effortOverride) {
                 body[key] = value
             }
         }
@@ -950,7 +1059,8 @@ public actor VisionTurnClient {
         messages: [[String: Any]],
         modelOverride: String? = nil,
         omitReasoningEffort: Bool = false,
-        omitTools: Bool = false
+        omitTools: Bool = false,
+        effortOverride: ReasoningEffort? = nil
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -961,15 +1071,14 @@ public actor VisionTurnClient {
         let model = modelOverride ?? profile.model
         var body: [String: Any] = [
             "model": model,
-            "messages": messages,
-            "max_tokens": 1200
+            "messages": messages
         ]
         if !omitTools {
             body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false)
             body["tool_choice"] = "auto"
         }
         if !omitReasoningEffort {
-            for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
+            for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model, effortOverride: effortOverride) {
                 body[key] = value
             }
         }
@@ -989,11 +1098,79 @@ public actor VisionTurnClient {
         return request
     }
 
+    /// Executes an OpenAI-compatible Chat Completions request with SSE streaming (`stream: true`)
+    /// when `onTextDelta` is supplied, streaming visible assistant text live while preserving full
+    /// compatibility with non-streaming JSON servers and error/retry pipelines.
+    private func performOpenAIRequest(
+        _ request: URLRequest,
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onLine: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        let wantsStreaming = (onTextDelta != nil || onLine != nil)
+        guard wantsStreaming,
+              let originalBody = request.httpBody,
+              var jsonObj = (try? JSONSerialization.jsonObject(with: originalBody)) as? [String: Any] else {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw SkydiveError.wire("Non-HTTP response from \(request.url?.absoluteString ?? profile.baseURL)")
+            }
+            return (data, http)
+        }
+
+        jsonObj["stream"] = true
+        var streamReq = request
+        streamReq.httpBody = try JSONSerialization.data(withJSONObject: jsonObj)
+        streamReq.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        let (bytes, response) = try await session.bytes(for: streamReq)
+        guard let http = response as? HTTPURLResponse else {
+            throw SkydiveError.wire("Non-HTTP response from \(streamReq.url?.absoluteString ?? profile.baseURL)")
+        }
+
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let shouldReadRawBody = !(200...299).contains(http.statusCode) || contentType.contains("application/json")
+        if shouldReadRawBody {
+            var collected = Data()
+            for try await byte in bytes {
+                collected.append(byte)
+            }
+            return (collected, http)
+        }
+
+        var accumulator = OpenAISSEStreamAccumulator()
+        var lineSplitter = StreamingLineSplitter()
+        var fallbackRaw = ""
+        for try await line in bytes.lines {
+            if Task.isCancelled { throw CancellationError() }
+            if !accumulator.sawSSEEvent {
+                fallbackRaw += line + "\n"
+            }
+            if let visibleDelta = accumulator.ingest(line: line), !visibleDelta.isEmpty {
+                onTextDelta?(visibleDelta)
+                if let onLine {
+                    for completedLine in lineSplitter.append(visibleDelta) {
+                        onLine(completedLine)
+                    }
+                }
+            }
+        }
+        if let onLine {
+            for trailing in lineSplitter.finish() {
+                onLine(trailing)
+            }
+        }
+        if accumulator.sawSSEEvent {
+            return (try accumulator.synthesizeChatCompletionJSONData(), http)
+        }
+        return (Data(fallbackRaw.utf8), http)
+    }
+
     public static func parseOpenAIChatCompletionResponse(
         data: Data,
         pictureSize: CGSize,
         latencyMs: Double = 0,
-        effectiveModel: String = ""
+        effectiveModel: String = "",
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels
     ) throws -> (response: ModelTurnResponse, rawMessage: [String: Any]) {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
@@ -1028,7 +1205,9 @@ public actor VisionTurnClient {
                 }
                 let (argDict, rawArgStr) = decodeToolArguments(fn["arguments"])
                 if let rawAction = parseToolCallCompatible(name: name, arguments: argDict, pictureSize: pictureSize) {
-                    let action = ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: pictureSize)
+                    let action: DesktopAction = (coordinateSpace == .norm1000)
+                        ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: pictureSize)
+                        : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: pictureSize)
                     proposedCalls.append(ProposedToolCall(id: callID, name: name, action: action, rawArgumentsJSON: rawArgStr))
                 } else {
                     unparsedCalls.append(UnparsedToolCall(
@@ -1042,7 +1221,9 @@ public actor VisionTurnClient {
 
         let inlineActions: [DesktopAction] = (proposedCalls.isEmpty && unparsedCalls.isEmpty)
             ? extractInlineActions(from: assistantText, pictureSize: pictureSize).map {
-                ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: pictureSize)
+                (coordinateSpace == .norm1000)
+                    ? ModelCapabilityEmulator.convertFromNorm1000(action: $0, pictureSize: pictureSize)
+                    : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: $0, pictureSize: pictureSize)
             }
             : []
         let usage = json["usage"] as? [String: Any]
@@ -1094,22 +1275,28 @@ public actor VisionTurnClient {
 
     // MARK: - Anthropic Messages API Vision + Tools
 
-    private func sendAnthropicTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+    private func sendAnthropicTurn(
+        systemPrompt: String,
+        input: ConversationStepInput,
+        effortOverride: ReasoningEffort? = nil,
+        omitImage: Bool = false
+    ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
 
         let anthropicWireThinking = !omitAnthropicThinkingConfig
             && Self.supportsAnthropicExtendedThinking(model: profile.model)
         var effectiveSystemPrompt = systemPrompt
+        let effectiveEffort = effortOverride ?? profile.effectiveReasoningEffort
         if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
-            for: profile.effectiveReasoningEffort,
+            for: effectiveEffort,
             wireSupported: anthropicWireThinking
         ) {
             effectiveSystemPrompt += "\n\n" + emulatedReasoning
         }
 
         let earliestPrunedIndex = pruneOldAnthropicImages()
-        let didTrimFront = ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
+        let didTrimFront = ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 80)
         let systemChanged = (lastAnthropicSystemPrompt != nil && lastAnthropicSystemPrompt != effectiveSystemPrompt)
 
         // On Claude 5.x models with preserved-thinking prefix binding (`claude-sonnet-5-5`,
@@ -1147,7 +1334,7 @@ public actor VisionTurnClient {
             attachments: input.attachments
         )
 
-        let userBlocks = Self.buildAnthropicUserContentBlocks(for: effectiveInput)
+        let userBlocks = Self.buildAnthropicUserContentBlocks(for: effectiveInput, omitImage: omitImage)
         let anthropicRollback = anthropicMessages.count
         anthropicMessages.append(["role": "user", "content": userBlocks])
 
@@ -1168,7 +1355,8 @@ public actor VisionTurnClient {
             apiKey: apiKey,
             systemPrompt: effectiveSystemPrompt,
             messages: anthropicMessages,
-            omitThinking: omitAnthropicThinkingConfig
+            omitThinking: omitAnthropicThinkingConfig,
+            effortOverride: effortOverride
         )
         var (data, response) = try await session.data(for: request)
         var http = response as? HTTPURLResponse
@@ -1213,7 +1401,8 @@ public actor VisionTurnClient {
                 apiKey: apiKey,
                 systemPrompt: effectiveSystemPrompt,
                 messages: anthropicMessages,
-                omitThinking: true
+                omitThinking: true,
+                effortOverride: effortOverride
             )
             let (retryData, retryResponse) = try await session.data(for: noThinkReq)
             data = retryData
@@ -1229,7 +1418,8 @@ public actor VisionTurnClient {
                         apiKey: apiKey,
                         systemPrompt: effectiveSystemPrompt,
                         messages: anthropicMessages,
-                        omitThinking: true
+                        omitThinking: true,
+                        effortOverride: effortOverride
                     )
                     let (finalData, finalResponse) = try await session.data(for: finalReq)
                     data = finalData
@@ -1319,6 +1509,30 @@ public actor VisionTurnClient {
         pictureSize: CGSize
     ) -> DesktopAction? {
         let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if normalizedName == "type_into" {
+            let targetText = (arguments["target_text"] as? String) ?? (arguments["label"] as? String) ?? ""
+            let text = (arguments["text"] as? String) ?? ""
+            let submit = (arguments["submit"] as? Bool) ?? false
+            var pt: CGPoint? = nil
+            if let x = num(arguments["x"]), let y = num(arguments["y"]) {
+                pt = CGPoint(x: x, y: y)
+            }
+            return .typeInto(targetText: targetText, nearPoint: pt, text: text, submit: submit)
+        }
+
+        if normalizedName == "invoke_menu" || normalizedName == "menu" {
+            let path: [String]
+            if let arr = arguments["path"] as? [String] {
+                path = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else if let str = arguments["path"] as? String {
+                path = str.split(separator: ">").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            } else {
+                path = []
+            }
+            guard !path.isEmpty else { return nil }
+            return .invokeMenu(path: path)
+        }
 
         if normalizedName == "task_complete" || normalizedName == "complete_task" {
             let summary = (arguments["summary"] as? String)
@@ -1430,57 +1644,99 @@ public actor VisionTurnClient {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        var actions: [DesktopAction] = []
-        var fencedRanges: [Range<String.Index>] = []
+        var positionedBlocks: [(location: String.Index, actions: [DesktopAction])] = []
+        var excludedRanges: [Range<String.Index>] = []
 
-        // Parse Qwen/Hermes `<tool_call>{...}</tool_call>` XML blocks first when present
-        var xmlSearch = trimmed.startIndex
-        while let openTag = trimmed.range(of: "<tool_call>", range: xmlSearch..<trimmed.endIndex),
-              let closeTag = trimmed.range(of: "</tool_call>", range: openTag.upperBound..<trimmed.endIndex) {
-            fencedRanges.append(openTag.lowerBound..<closeTag.upperBound)
-            let payload = String(trimmed[openTag.upperBound..<closeTag.lowerBound])
-            actions.append(contentsOf: parseJSONToolCallsBlock(payload, pictureSize: pictureSize))
-            xmlSearch = closeTag.upperBound
+        // 1. Scan all tagged blocks (`<tool_call>`, `<function_call>`, `[TOOL_CALL]`) using linear
+        // case-insensitive `String.range(of:)` and record their exact ranges in `excludedRanges`.
+        let taggedBlocks = ModelCapabilityEmulator.scanTaggedBlocks(in: trimmed)
+        let taggedRanges = taggedBlocks.map(\.fullRange)
+        excludedRanges.append(contentsOf: taggedRanges)
+
+        for block in taggedBlocks {
+            let taggedSlice = String(trimmed[block.fullRange])
+            let payloads = ModelCapabilityEmulator.extractEmulatedToolCallPayloads(from: taggedSlice)
+            var blockActions: [DesktopAction] = []
+            if !payloads.isEmpty {
+                for payload in payloads {
+                    if let action = parseToolCallCompatible(name: payload.name, arguments: payload.arguments, pictureSize: pictureSize) {
+                        blockActions.append(action)
+                    }
+                }
+            } else if !block.innerPayload.isEmpty {
+                blockActions.append(contentsOf: parseJSONToolCallsBlock(block.innerPayload, pictureSize: pictureSize))
+            }
+            if !blockActions.isEmpty {
+                positionedBlocks.append((block.fullRange.lowerBound, blockActions))
+            }
         }
 
-        // Parse fenced code blocks first
+        // 2. Scan fenced code blocks, skipping any fence that overlaps or falls inside a tagged block.
         var searchStart = trimmed.startIndex
         while let openRange = trimmed.range(of: "```", range: searchStart..<trimmed.endIndex) {
+            if let containingTag = taggedRanges.first(where: { $0.contains(openRange.lowerBound) }) {
+                searchStart = containingTag.upperBound
+                continue
+            }
             guard let closeRange = trimmed.range(of: "```", range: openRange.upperBound..<trimmed.endIndex) else {
                 break
             }
-            fencedRanges.append(openRange.lowerBound..<closeRange.upperBound)
+            let fenceRange = openRange.lowerBound..<closeRange.upperBound
+            searchStart = closeRange.upperBound
+            excludedRanges.append(fenceRange)
+
+            if taggedRanges.contains(where: { $0.overlaps(fenceRange) }) {
+                continue
+            }
+
             let inner = String(trimmed[openRange.upperBound..<closeRange.lowerBound])
             let firstNewline = inner.firstIndex(of: "\n")
             let langTag = firstNewline.map { String(inner[..<$0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
             let body = firstNewline.map { String(inner[inner.index(after: $0)...]) } ?? inner
 
+            var fenceActions: [DesktopAction] = []
             if langTag == "json" {
-                actions.append(contentsOf: parseJSONToolCallsBlock(body, pictureSize: pictureSize))
+                fenceActions.append(contentsOf: parseJSONToolCallsBlock(body, pictureSize: pictureSize))
             } else if langTag == "skydive" || langTag == "dsl" || langTag.isEmpty || langTag == "text" || langTag == "plaintext" {
                 for rawLine in body.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("//") else { continue }
                     if let fnAction = parseFunctionStyleCall(line, pictureSize: pictureSize) {
-                        actions.append(fnAction)
+                        fenceActions.append(fnAction)
                     } else if let lineAction = DesktopCommandParser.parseSingleLine(line, pictureSize: pictureSize) {
-                        actions.append(lineAction)
+                        fenceActions.append(lineAction)
                     }
                 }
             }
-            searchStart = closeRange.upperBound
+            if !fenceActions.isEmpty {
+                positionedBlocks.append((fenceRange.lowerBound, fenceActions))
+            }
         }
 
-        // Also scan non-fenced text for unambiguous function calls (`draw_on_screen(...)`, `click(...)`,
-        // `task_complete(...)`) and unambiguous coordinate-bearing DSL lines in mixed prose.
+        positionedBlocks.sort { $0.location < $1.location }
+        var actions = positionedBlocks.flatMap(\.actions)
+
+        // 3. Sort and merge `excludedRanges` before building `outsideText` so cursor never rewinds.
+        excludedRanges.sort { $0.lowerBound < $1.lowerBound }
+        var mergedExcluded: [Range<String.Index>] = []
+        for range in excludedRanges {
+            if let last = mergedExcluded.last, range.lowerBound <= last.upperBound {
+                mergedExcluded[mergedExcluded.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                mergedExcluded.append(range)
+            }
+        }
+
         var outsideText = ""
         var cursor = trimmed.startIndex
-        for range in fencedRanges {
+        for range in mergedExcluded {
             if cursor < range.lowerBound {
                 outsideText.append(contentsOf: trimmed[cursor..<range.lowerBound])
                 outsideText.append("\n")
             }
-            cursor = range.upperBound
+            if cursor < range.upperBound {
+                cursor = range.upperBound
+            }
         }
         if cursor < trimmed.endIndex {
             outsideText.append(contentsOf: trimmed[cursor..<trimmed.endIndex])

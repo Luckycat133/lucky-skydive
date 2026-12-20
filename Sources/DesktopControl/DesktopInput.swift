@@ -196,6 +196,24 @@ public final class DesktopInput: @unchecked Sendable {
         case .text(let string):
             try await typeText(string)
 
+        case .typeInto(_, let nearPoint, let text, let submit):
+            if let pt = nearPoint {
+                let target = desktopPoint(from: pt)
+                try await movePointer(to: target, explicitSpeed: nil)
+                try await performClick(at: target, button: .left, count: .single)
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            try await typeText(text)
+            if submit {
+                try await tapKey(named: "return")
+            }
+
+        case .invokeMenu(let path):
+            let result = Self.invokeMenuBarAction(path: path)
+            if !result.ok {
+                throw SkydiveError.invalidCommand(result.message)
+            }
+
         case .sleep(let ms):
             try await Task.sleep(for: .milliseconds(ms))
 
@@ -230,9 +248,70 @@ public final class DesktopInput: @unchecked Sendable {
         case .clearAnnotations(let id):
             onClearAnnotations?(id)
 
-        case .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
+        case .task, .vfs, .stop, .switchDisplay, .focusApp, .manageApp, .clickElement, .clickLabel, .openURL, .clipboard, .manageWindow, .inspectRegion:
             break
         }
+    }
+
+    private static func invokeMenuBarAction(path: [String]) -> (ok: Bool, message: String) {
+        let cleaned = path.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return (false, "Menu path is empty.") }
+        guard AXIsProcessTrusted() else { return (false, "Accessibility permission is not granted.") }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return (false, "No frontmost application found.")
+        }
+        let axApp = AXUIElementCreateApplication(frontApp.processIdentifier)
+        var menuBarRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarRef else {
+            return (false, "Unable to read AXMenuBar.")
+        }
+        let menuBar = menuBarRef as! AXUIElement
+        var childrenRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              var current = childrenRef as? [AXUIElement], !current.isEmpty else {
+            return (false, "Menu bar has no items.")
+        }
+        var target: AXUIElement?
+        for (idx, segment) in cleaned.enumerated() {
+            let q = segment.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            var best: AXUIElement?
+            var bestScore = 0
+            for elem in current {
+                var titleRef: AnyObject?
+                let title = (AXUIElementCopyAttributeValue(elem, kAXTitleAttribute as CFString, &titleRef) == .success ? (titleRef as? String) : nil) ?? ""
+                let c = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                let score = c == q ? 100 : (c.hasPrefix(q) ? 70 : (c.contains(q) ? 55 : 0))
+                if score > bestScore { bestScore = score; best = elem }
+            }
+            guard let matched = best else { return (false, "Menu item \"\(segment)\" not found.") }
+            target = matched
+            if idx + 1 < cleaned.count {
+                var subRef: AnyObject?
+                if AXUIElementCopyAttributeValue(matched, kAXChildrenAttribute as CFString, &subRef) == .success,
+                   let subs = subRef as? [AXUIElement] {
+                    var nextList: [AXUIElement] = []
+                    for sub in subs {
+                        var roleRef: AnyObject?
+                        let role = (AXUIElementCopyAttributeValue(sub, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
+                        if role == (kAXMenuRole as String) {
+                            var itemsRef: AnyObject?
+                            if AXUIElementCopyAttributeValue(sub, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+                               let items = itemsRef as? [AXUIElement] {
+                                nextList = items
+                                break
+                            }
+                        }
+                    }
+                    current = nextList.isEmpty ? subs : nextList
+                } else {
+                    return (false, "Menu item \"\(segment)\" has no submenu.")
+                }
+            }
+        }
+        guard let item = target else { return (false, "No target menu item resolved.") }
+        let err = AXUIElementPerformAction(item, kAXPressAction as CFString)
+        return err == .success ? (true, "Invoked menu.") : (false, "AXPress failed (\(err.rawValue)).")
     }
 
     public func releaseAllHeldInputs() {
@@ -513,26 +592,55 @@ public final class DesktopInput: @unchecked Sendable {
                     try await Task.sleep(for: .milliseconds(ms))
                 }
             case .text(let chunk):
-                var utf16 = Array(chunk.utf16)
-                guard !utf16.isEmpty else { continue }
-                if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    onSyntheticEventMarker?(true)
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                    onSyntheticEventMarker?(false)
-                }
-                let textDelay = settings.textEventMilliseconds
-                if textDelay > 0 {
-                    try await Task.sleep(for: .milliseconds(textDelay))
+                // macOS `CGEvent.keyboardSetUnicodeString` silently drops or truncates buffers
+                // exceeding 20 UTF-16 code units; emit Character-aligned chunks of ≤ 16 UTF-16 units.
+                for subchunk in Self.splitUTF16SafeChunks(chunk, maxUTF16Units: 16) {
+                    if checkCancelled() { throw SkydiveError.cancelled }
+                    var utf16 = Array(subchunk.utf16)
+                    guard !utf16.isEmpty else { continue }
+                    if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        onSyntheticEventMarker?(true)
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                        onSyntheticEventMarker?(false)
+                    }
+                    let textDelay = settings.textEventMilliseconds
+                    if textDelay > 0 {
+                        try await Task.sleep(for: .milliseconds(textDelay))
+                    }
                 }
             }
         }
         periodGuard.noteEmitted()
+    }
+
+    /// Splits arbitrary Unicode/CJK/emoji strings on `Character` boundaries so each slice stays
+    /// within macOS `CGEvent.keyboardSetUnicodeString`'s 20 UTF-16 code-unit HID limit.
+    public static func splitUTF16SafeChunks(_ text: String, maxUTF16Units: Int = 16) -> [String] {
+        let limit = max(2, maxUTF16Units)
+        var chunks: [String] = []
+        var current = ""
+        var currentUnits = 0
+        for ch in text {
+            let units = ch.utf16.count
+            if currentUnits > 0 && currentUnits + units > limit {
+                chunks.append(current)
+                current = String(ch)
+                currentUnits = units
+            } else {
+                current.append(ch)
+                currentUnits += units
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
     }
 
     private func postKeyEvent(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {

@@ -46,10 +46,12 @@ public enum IndexedElementTable {
     }
 
     /// Formats interactive elements (optionally filtered to those overlapping `inRegion`) into
-    /// a compact `[rN]` table capped at `maxCount` rows.
+    /// a compact `[rN]` table capped at `maxCount` rows. When `pictureMapping` is provided,
+    /// `center=(cx,cy)` and `size=WxH` are projected into exact screenshot picture pixels.
     public static func format(
         elements: [IndexedUIElement],
         inRegion region: CGRect? = nil,
+        pictureMapping: AXPictureMapping? = nil,
         maxCount: Int = 24
     ) -> String {
         guard maxCount > 0 else { return "" }
@@ -70,10 +72,11 @@ public enum IndexedElementTable {
             let shortRole = el.role.hasPrefix("AX") ? String(el.role.dropFirst(2)) : el.role
             let safeRole = sanitizeLabel(shortRole, maxLength: 24)
             let safeTitle = sanitizeLabel(el.title, maxLength: 56)
-            let cx = Int(el.frame.midX.rounded())
-            let cy = Int(el.frame.midY.rounded())
-            let w = Int(el.frame.width.rounded())
-            let h = Int(el.frame.height.rounded())
+            let mapped = pictureMapping?.mapDesktopRect(el.frame) ?? el.frame
+            let cx = Int(mapped.midX.rounded())
+            let cy = Int(mapped.midY.rounded())
+            let w = Int(mapped.width.rounded())
+            let h = Int(mapped.height.rounded())
             let disabledSuffix = el.isEnabled ? "" : " [disabled]"
             let titlePart = safeTitle.isEmpty ? "" : " \"\(safeTitle)\""
             lines.append("[r\(idx + 1)] \(safeRole)\(titlePart) center=(\(cx),\(cy)) size=\(w)x\(h)\(disabledSuffix)")

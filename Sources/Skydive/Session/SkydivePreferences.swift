@@ -92,6 +92,21 @@ public final class SkydivePreferences {
         didSet { defaults.set(showInDock, forKey: "skydive.showInDock") }
     }
 
+    /// UI display language (`system` follows macOS preferred language; switches live without restart).
+    public var appLanguage: AppLanguage {
+        didSet { defaults.set(appLanguage.rawValue, forKey: "skydive.appLanguage") }
+    }
+
+    /// Enables Freefall-inspired zero-LLM instant local shortcuts (scroll, tabs, tile window, clear input, switch/relaunch app).
+    public var enableInstantCommands: Bool {
+        didSet { defaults.set(enableInstantCommands, forKey: "skydive.enableInstantCommands") }
+    }
+
+    /// Opt-in execution harness mode (default `.standardTools` for maximum compatibility).
+    public var harnessMode: ExecutionHarnessMode {
+        didSet { defaults.set(harnessMode.rawValue, forKey: "skydive.harnessMode") }
+    }
+
     /// Live runtime model catalog cache keyed by profile ID (not persisted to UserDefaults).
     public var discoveredModelsByProfile: [UUID: [DiscoveredCatalogModel]] = [:]
     public var isRefreshingModels: Bool = false
@@ -134,6 +149,9 @@ public final class SkydivePreferences {
         self.hasCompletedOnboarding = defaults.bool(forKey: "skydive.hasCompletedOnboarding")
         self.showsDeveloperSettings = defaults.object(forKey: "skydive.showsDeveloperSettings") as? Bool ?? true
         self.showInDock = defaults.object(forKey: "skydive.showInDock") as? Bool ?? true
+        self.appLanguage = defaults.string(forKey: "skydive.appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .system
+        self.enableInstantCommands = defaults.object(forKey: "skydive.enableInstantCommands") as? Bool ?? true
+        self.harnessMode = defaults.string(forKey: "skydive.harnessMode").flatMap(ExecutionHarnessMode.init(rawValue:)) ?? .standardTools
     }
 
     public var activeProfile: EngineProfile {
@@ -237,6 +255,18 @@ public final class SkydivePreferences {
         try? KeychainCredentialStore.saveAPIKey(
             key.trimmingCharacters(in: .whitespacesAndNewlines),
             for: GuardianModelConfig.keychainCredentialID
+        )
+    }
+
+    /// Optional Keychain credential for a remote OpenAI-compatible Speech-to-Text endpoint.
+    public func sttAPIKey() -> String {
+        KeychainCredentialStore.loadAPIKey(for: LocalVoiceASRSettings.keychainCredentialID) ?? ""
+    }
+
+    public func setSTTAPIKey(_ key: String) {
+        try? KeychainCredentialStore.saveAPIKey(
+            key.trimmingCharacters(in: .whitespacesAndNewlines),
+            for: LocalVoiceASRSettings.keychainCredentialID
         )
     }
 

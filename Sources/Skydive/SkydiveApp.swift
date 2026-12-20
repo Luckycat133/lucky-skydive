@@ -23,6 +23,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     private var settingsWindow: NSWindow?
     private var inspectorWindow: NSWindow?
     private var notesWindow: NSWindow?
+    private var historyWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var practiceLabWindow: NSWindow?
     private var dockSwipeMonitor: ComposerDockSwipeMonitor?
@@ -36,7 +37,8 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             session: session,
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
-            onOpenNotes: { [weak self] in self?.openNotesWindow() }
+            onOpenNotes: { [weak self] in self?.openNotesWindow() },
+            onOpenHistory: { [weak self] in self?.openHistory() }
         )
         self.launcherController = launcher
 
@@ -46,6 +48,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
             onOpenNotes: { [weak self] in self?.openNotesWindow() },
+            onOpenHistory: { [weak self] in self?.openHistory() },
             onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() },
             onOpenPracticeLab: { [weak self] in self?.openPracticeLabWindow() }
         )
@@ -57,6 +60,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
         session.bootstrap()
         observeComposerVisibility()
+        observeAppLanguage()
 
         let swipeMonitor = ComposerDockSwipeMonitor(
             isComposerVisible: { [weak self] in self?.launcherController?.isVisible ?? false },
@@ -150,6 +154,18 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         return NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
     }
 
+    private func observeAppLanguage() {
+        _ = withObservationTracking {
+            session.preferences.appLanguage
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.installMainMenu()
+                self?.menuBarController?.rebuildMenu()
+                self?.observeAppLanguage()
+            }
+        }
+    }
+
     private func observeComposerVisibility() {
         _ = withObservationTracking {
             session.isComposerVisible
@@ -200,7 +216,16 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             session: session,
             onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() }
         )
-        let win = makeUtilityWindow(title: "Skydive Settings", rootView: view, size: NSSize(width: 740, height: 540))
+        let win = makeUtilityWindow(
+            title: "Skydive Settings",
+            rootView: view,
+            size: NSSize(width: 820, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            titleVisibility: .hidden,
+            titlebarAppearsTransparent: true,
+            toolbarStyle: .unified
+        )
+        win.minSize = NSSize(width: 780, height: 560)
         settingsWindow = win
         bringWindowToActiveSpace(win)
     }
@@ -224,6 +249,20 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         let view = SkydiveNotesWindowView(session: session)
         let win = makeUtilityWindow(title: "Skydive Memory & Notes", rootView: view, size: NSSize(width: 740, height: 480))
         notesWindow = win
+        bringWindowToActiveSpace(win)
+    }
+
+    func openHistory() {
+        if let win = historyWindow {
+            bringWindowToActiveSpace(win)
+            return
+        }
+        let view = ConversationHistoryView(
+            session: session,
+            onReusePrompt: { [weak self] in self?.showComposer(expand: true) }
+        )
+        let win = makeUtilityWindow(title: "Skydive History & Queue", rootView: view, size: NSSize(width: 760, height: 540))
+        historyWindow = win
         bringWindowToActiveSpace(win)
     }
 
@@ -298,29 +337,33 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     // MARK: - Native App & Edit Menu (Cmd+C/V/X/A, Cmd+, Settings)
 
     private func installMainMenu() {
+        let lang = session.preferences.appLanguage
+        func t(_ key: String) -> String { L10n.t(key, lang: lang) }
+
         let mainMenu = NSMenu()
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Skydive")
-        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
-        appMenu.addItem(withTitle: "Memory & Notes…", action: #selector(menuOpenNotes), keyEquivalent: "m")
-        appMenu.addItem(withTitle: "Session Inspector…", action: #selector(menuOpenInspector), keyEquivalent: "i")
-        appMenu.addItem(withTitle: "Practice Lab…", action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
-        appMenu.addItem(withTitle: "Setup & Permissions Guide…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
+        appMenu.addItem(withTitle: t("menu.settings"), action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: t("menu.history"), action: #selector(menuOpenHistory), keyEquivalent: "y")
+        appMenu.addItem(withTitle: t("menu.notes"), action: #selector(menuOpenNotes), keyEquivalent: "m")
+        appMenu.addItem(withTitle: t("menu.inspector"), action: #selector(menuOpenInspector), keyEquivalent: "i")
+        appMenu.addItem(withTitle: t("menu.practiceLab"), action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
+        appMenu.addItem(withTitle: t("menu.onboarding"), action: #selector(menuOpenOnboarding), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: t("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: t("menu.edit"))
+        editMenu.addItem(withTitle: t("menu.undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: t("menu.redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: t("menu.cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: t("menu.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: t("menu.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: t("menu.selectAll"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
@@ -331,19 +374,31 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     }
 
     @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuOpenHistory() { openHistory() }
     @objc private func menuOpenNotes() { openNotesWindow() }
     @objc private func menuOpenInspector() { openInspectorWindow() }
     @objc private func menuOpenPracticeLab() { openPracticeLabWindow() }
     @objc private func menuOpenOnboarding() { openOnboardingWindow() }
 
-    private func makeUtilityWindow<V: View>(title: String, rootView: V, size: NSSize) -> NSWindow {
+    private func makeUtilityWindow<V: View>(
+        title: String,
+        rootView: V,
+        size: NSSize,
+        styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable],
+        titleVisibility: NSWindow.TitleVisibility = .visible,
+        titlebarAppearsTransparent: Bool = false,
+        toolbarStyle: NSWindow.ToolbarStyle = .automatic
+    ) -> NSWindow {
         let win = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
         win.title = title
+        win.titleVisibility = titleVisibility
+        win.titlebarAppearsTransparent = titlebarAppearsTransparent
+        win.toolbarStyle = toolbarStyle
         win.isReleasedWhenClosed = false
         win.collectionBehavior.insert(.moveToActiveSpace)
         win.contentView = NSHostingView(rootView: rootView)

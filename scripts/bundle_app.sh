@@ -86,6 +86,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <string>Skydive uses your microphone so you can control your Mac with your voice.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Skydive observes your screen to help guide and automate tasks on your Mac.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Skydive uses on-device speech recognition as an offline fallback when local voice transcription is unavailable.</string>
 </dict>
 </plist>
 PLIST

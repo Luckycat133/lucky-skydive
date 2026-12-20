@@ -19,7 +19,15 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public var isAgentOperating: Bool {
         get { lock.withLock { _isAgentOperating } }
-        set { lock.withLock { _isAgentOperating = newValue } }
+        set {
+            let currentCursor = newValue ? CGEvent(source: nil)?.location : nil
+            lock.withLock {
+                _isAgentOperating = newValue
+                if let currentCursor {
+                    lastPhysicalPointerPoint = currentCursor
+                }
+            }
+        }
     }
 
     public var isClickReviewPending: Bool {
@@ -41,6 +49,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private var _isClickReviewPending = false
     private var lastEscapeTime: TimeInterval = 0
     private var lastPhysicalPointerPoint: CGPoint?
+    private var lastSyntheticMouseTime: TimeInterval = 0
+    private var lastSyntheticMousePoint: CGPoint?
     private var lastPacingTabTimestamp: CGEventTimestamp = 0
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -209,8 +219,21 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             return
         }
 
-        // Ignore Skydive's own synthetic CGEvent actions
+        // Ignore Skydive's own synthetic CGEvent actions, while keeping `lastPhysicalPointerPoint`
+        // synchronized with the agent's cursor position so a subsequent coalesced WindowServer
+        // `mouseMoved` event never looks like a giant physical jump by the user.
         if event.getIntegerValueField(.eventSourceUserData) == DesktopInput.syntheticEventUserData {
+            if type == .mouseMoved || type == .leftMouseDown || type == .rightMouseDown ||
+                type == .leftMouseUp || type == .rightMouseUp ||
+                type == .leftMouseDragged || type == .rightMouseDragged {
+                let loc = event.location
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.withLock {
+                    lastPhysicalPointerPoint = loc
+                    lastSyntheticMousePoint = loc
+                    lastSyntheticMouseTime = now
+                }
+            }
             return
         }
 
@@ -249,7 +272,23 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 return
             }
             let pt = event.location
+            let deltaX = event.getIntegerValueField(.mouseEventDeltaX)
+            let deltaY = event.getIntegerValueField(.mouseEventDeltaY)
+            let now = ProcessInfo.processInfo.systemUptime
             let movedSignificantly = lock.withLock { () -> Bool in
+                // WindowServer frequently emits a coalesced zero-delta mouseMoved echo immediately
+                // after synthetic CGEvent cursor moves; absorb it without falsely tripping takeover.
+                if deltaX == 0 && deltaY == 0,
+                   now - lastSyntheticMouseTime < 0.25 {
+                    lastPhysicalPointerPoint = pt
+                    return false
+                }
+                if let synthPt = lastSyntheticMousePoint,
+                   now - lastSyntheticMouseTime < 0.25,
+                   hypot(pt.x - synthPt.x, pt.y - synthPt.y) <= 24.0 {
+                    lastPhysicalPointerPoint = pt
+                    return false
+                }
                 defer { lastPhysicalPointerPoint = pt }
                 guard let prev = lastPhysicalPointerPoint else { return false }
                 return hypot(pt.x - prev.x, pt.y - prev.y) > 18.0

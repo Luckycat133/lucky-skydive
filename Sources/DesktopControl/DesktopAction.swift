@@ -210,6 +210,10 @@ public enum VFSCommandKind: Codable, Hashable, Sendable {
     case write(path: String, content: String)
     case append(path: String, content: String)
     case search(query: String)
+    case learnHotword(term: String)
+    case learnCorrection(misheard: String, replacement: String)
+    case learnAlias(phrase: String, target: String)
+    case learnWorkflow(trigger: String, appContext: String, steps: [String])
 }
 
 public enum TaskCommandKind: Codable, Hashable, Sendable {
@@ -219,9 +223,30 @@ public enum TaskCommandKind: Codable, Hashable, Sendable {
     case stop(reason: String, isSuccess: Bool)
 }
 
+public enum AppLifecycleOperation: String, Codable, Hashable, Sendable {
+    case focus
+    case relaunch
+    case quit
+}
+
+public enum ClipboardOperation: Equatable, Hashable, Sendable {
+    case read
+    case write(text: String)
+}
+
+public enum WindowTileOperation: String, Codable, Hashable, Sendable {
+    case leftHalf = "left_half"
+    case rightHalf = "right_half"
+    case maximize
+    case center
+    case minimize
+}
+
 public enum DesktopAction: Equatable, Sendable {
     case move(point: CGPoint, speed: Double?)
     case click(button: MouseButtonKind, count: ClickCountKind, point: CGPoint?)
+    case clickElement(id: Int, button: MouseButtonKind, count: ClickCountKind)
+    case clickLabel(text: String, nearPoint: CGPoint?, button: MouseButtonKind, count: ClickCountKind)
     case drag(from: CGPoint, to: CGPoint, waypoints: [CGPoint], button: MouseButtonKind, speed: Double?)
     case scroll(deltaY: Int32, deltaX: Int32, at: CGPoint?)
     case press(key: String)
@@ -230,6 +255,8 @@ public enum DesktopAction: Equatable, Sendable {
     case hotkey(keys: [String])
     case symbolicHotKey(SymbolicHotKey)
     case text(String)
+    case typeInto(targetText: String, nearPoint: CGPoint?, text: String, submit: Bool)
+    case invokeMenu(path: [String])
     case sleep(milliseconds: Int)
     case confirm(milliseconds: Int, point: CGPoint, description: String?)
     case cancelConfirmation
@@ -239,6 +266,10 @@ public enum DesktopAction: Equatable, Sendable {
     case clearAnnotations(id: String?)
     case switchDisplay(identifier: String)
     case focusApp(name: String)
+    case manageApp(name: String, operation: AppLifecycleOperation)
+    case openURL(url: String, app: String?)
+    case clipboard(ClipboardOperation)
+    case manageWindow(WindowTileOperation)
     case inspectRegion(x: Double, y: Double, width: Double, height: Double)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
@@ -250,6 +281,11 @@ public enum DesktopAction: Equatable, Sendable {
         case .click(let btn, let cnt, let pt):
             let pos = pt.map { "(\(Int($0.x)), \(Int($0.y)))" } ?? "here"
             return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click \(pos)"
+        case .clickElement(let id, let btn, let cnt):
+            return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click element [\(id)]"
+        case .clickLabel(let text, let pt, let btn, let cnt):
+            let loc = pt.map { " near (\(Int($0.x)), \(Int($0.y)))" } ?? ""
+            return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) click \"\(text)\"\(loc)"
         case .drag(let from, let to, _, _, _):
             return "drag (\(Int(from.x)),\(Int(from.y))) → (\(Int(to.x)),\(Int(to.y)))"
         case .scroll(let dy, let dx, _):
@@ -260,6 +296,12 @@ public enum DesktopAction: Equatable, Sendable {
         case .hotkey(let keys): return "hotkey(\(keys.joined(separator: "+")))"
         case .symbolicHotKey(let sym): return "symbolicHotKey(\(sym.rawValue))"
         case .text(let s): return "text(\"\(s.prefix(32))\")"
+        case .typeInto(let target, let pt, let text, let submit):
+            let loc = pt.map { " near (\(Int($0.x)), \(Int($0.y)))" } ?? ""
+            let suffix = submit ? " + return" : ""
+            return "typeInto(\"\(target.prefix(24))\"\(loc), \"\(text.prefix(24))\"\(suffix))"
+        case .invokeMenu(let path):
+            return "menu(\(path.joined(separator: " → ")))"
         case .sleep(let ms): return "sleep(\(ms)ms)"
         case .confirm(let ms, let pt, _): return "confirm(\(ms)ms @ \(Int(pt.x)),\(Int(pt.y)))"
         case .cancelConfirmation: return "confirm.cancel"
@@ -269,6 +311,15 @@ public enum DesktopAction: Equatable, Sendable {
         case .clearAnnotations(let id): return id.map { "clearAnnotation(\($0))" } ?? "clearAnnotations"
         case .switchDisplay(let id): return "switchDisplay(\(id))"
         case .focusApp(let name): return "focusApp(\"\(name)\")"
+        case .manageApp(let name, let op): return "\(op.rawValue)App(\"\(name)\")"
+        case .openURL(let url, let app):
+            return app.map { "openURL(\"\(url.prefix(48))\" in \($0))" } ?? "openURL(\"\(url.prefix(48))\")"
+        case .clipboard(let op):
+            switch op {
+            case .read: return "clipboard.read"
+            case .write(let text): return "clipboard.write(\"\(text.prefix(28))\")"
+            }
+        case .manageWindow(let op): return "window.\(op.rawValue)"
         case .inspectRegion(let x, let y, let w, let h):
             return "inspectRegion(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
         case .task(let t): return "task(\(t))"
@@ -434,14 +485,26 @@ public enum DesktopCommandParser {
             guard let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) else { return nil }
             return .move(point: CGPoint(x: x, y: y), speed: doubleVal(arguments["speed"]))
 
-        case "click_mouse", "click":
+        case "click_mouse", "click", "click_element":
             let btn = MouseButtonKind(rawValue: (arguments["button"] as? String)?.lowercased() ?? "left") ?? .left
             let cnt = ClickCountKind(rawValue: (arguments["click_type"] as? String)?.lowercased() ?? "single") ?? .single
+            if let eid = doubleVal(arguments["element_id"] ?? arguments["ax_id"] ?? (name == "click_element" ? arguments["id"] : nil)) {
+                let intID = Int(eid.rounded())
+                if intID > 0 {
+                    return .clickElement(id: intID, button: btn, count: cnt)
+                }
+            }
             let pt: CGPoint?
             if let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) {
                 pt = CGPoint(x: x, y: y)
             } else {
                 pt = nil
+            }
+            if let rawLabel = (arguments["target_text"] as? String) ?? (arguments["label"] as? String) {
+                let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return .clickLabel(text: trimmed, nearPoint: pt, button: btn, count: cnt)
+                }
             }
             return .click(button: btn, count: cnt, point: pt)
 
@@ -568,7 +631,7 @@ public enum DesktopCommandParser {
             }
             return .switchDisplay(identifier: id)
 
-        case "focus_app", "activate_app", "open_app", "switch_app":
+        case "focus_app", "activate_app", "open_app", "switch_app", "relaunch_app", "quit_app":
             let appName = (arguments["app"] as? String)
                 ?? (arguments["name"] as? String)
                 ?? (arguments["app_name"] as? String)
@@ -577,7 +640,44 @@ public enum DesktopCommandParser {
                 ?? ""
             let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
+            let rawOp = (arguments["action"] as? String)?.lowercased()
+            if name == "relaunch_app" || rawOp == "relaunch" || rawOp == "restart" {
+                return .manageApp(name: trimmed, operation: .relaunch)
+            }
+            if name == "quit_app" || rawOp == "quit" || rawOp == "close" {
+                return .manageApp(name: trimmed, operation: .quit)
+            }
             return .focusApp(name: trimmed)
+
+        case "open_url":
+            guard let rawURL = (arguments["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty else {
+                return nil
+            }
+            let app = (arguments["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .openURL(url: rawURL, app: (app?.isEmpty == false) ? app : nil)
+
+        case "clipboard":
+            let op = (arguments["operation"] as? String)?.lowercased() ?? "read"
+            if op == "write" || op == "set" || op == "copy" {
+                guard let text = arguments["text"] as? String else { return nil }
+                return .clipboard(.write(text: text))
+            }
+            return .clipboard(.read)
+
+        case "manage_window", "tile_window":
+            let rawAction = ((arguments["action"] as? String) ?? (arguments["layout"] as? String) ?? "").lowercased()
+            let op: WindowTileOperation?
+            switch rawAction {
+            case "left_half", "left": op = .leftHalf
+            case "right_half", "right": op = .rightHalf
+            case "maximize", "full", "fill": op = .maximize
+            case "center": op = .center
+            case "minimize": op = .minimize
+            default: op = nil
+            }
+            guard let op else { return nil }
+            return .manageWindow(op)
 
         case "inspect_region", "zoom_region", "crop_region":
             guard let x = doubleVal(arguments["x"] ?? arguments["x1"]),
@@ -607,6 +707,34 @@ public enum DesktopCommandParser {
             case "append": return .vfs(.append(path: path, content: content))
             case "list": return .vfs(.list(directory: path))
             case "search": return .vfs(.search(query: content))
+            case "learn_hotword":
+                let term = (arguments["term"] as? String) ?? content
+                guard !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return .vfs(.learnHotword(term: term))
+            case "learn_correction":
+                let misheard = (arguments["misheard"] as? String) ?? path
+                let replacement = (arguments["replacement"] as? String) ?? content
+                guard !misheard.isEmpty, !replacement.isEmpty else { return nil }
+                return .vfs(.learnCorrection(misheard: misheard, replacement: replacement))
+            case "learn_alias":
+                let phrase = (arguments["phrase"] as? String) ?? path
+                let target = (arguments["target"] as? String) ?? content
+                guard !phrase.isEmpty, !target.isEmpty else { return nil }
+                return .vfs(.learnAlias(phrase: phrase, target: target))
+            case "learn_workflow":
+                let trigger = (arguments["trigger"] as? String) ?? path
+                let appCtx = (arguments["app"] as? String) ?? ""
+                let steps: [String]
+                if let arr = arguments["steps"] as? [String], !arr.isEmpty {
+                    steps = arr
+                } else {
+                    steps = content
+                        .split(whereSeparator: { $0 == "\n" || $0 == "→" || $0 == ";" })
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                }
+                guard !trigger.isEmpty, !steps.isEmpty else { return nil }
+                return .vfs(.learnWorkflow(trigger: trigger, appContext: appCtx, steps: steps))
             default: return .vfs(.read(path: path))
             }
 

@@ -26,8 +26,8 @@ public enum BlossomTimingPreset: String, Codable, CaseIterable, Sendable, Identi
         case .fasterReleaseAndFade: return 0.34
         }
     }
-    public var speakingThreshold: Float { 0.045 }
-    public var idleThreshold: Float { 0.018 }
+    public var speakingThreshold: Float { 0.075 }
+    public var idleThreshold: Float { 0.042 }
 }
 
 public struct MicrophoneReading: Sendable {
@@ -46,10 +46,13 @@ public struct MicrophoneReading: Sendable {
 public final class MicrophoneMeter: @unchecked Sendable {
     private let lock = NSLock()
     private var preset: BlossomTimingPreset = .standard
+    private var customSpeechThreshold: Float?
     private var envelope: Float = 0
+    private var vadLevel: Float = 0
     private var noiseFloor: Float = 0.004
     private var speaking: Bool = false
     private var assistantSpeaking: Bool = false
+    private var assistantEchoCooldownUntil: Date = .distantPast
 
     public init(preset: BlossomTimingPreset = .standard) {
         self.preset = preset
@@ -61,13 +64,38 @@ public final class MicrophoneMeter: @unchecked Sendable {
         }
     }
 
-    /// Raises the barge-in speech threshold while local TTS is playing so speaker output does not
-    /// self-trigger fake voice utterances, while real human speech still interrupts immediately.
+    public func setSpeechThreshold(_ threshold: Float?) {
+        lock.withLock {
+            guard let threshold else {
+                self.customSpeechThreshold = nil
+                return
+            }
+            self.customSpeechThreshold = LocalVoiceASRSettings.clampVadSpeechThreshold(threshold)
+        }
+    }
+
+    public static func effectiveSpeakingThreshold(baseThreshold: Float, assistantSpeaking: Bool) -> Float {
+        assistantSpeaking ? min(0.85, baseThreshold * 2.4) : baseThreshold
+    }
+
+    public static func effectiveIdleThreshold(startThreshold: Float) -> Float {
+        min(0.45, max(0.012, startThreshold * 0.55))
+    }
+
+    /// Raises the barge-in speech threshold while local TTS is playing (plus a brief post-TTS reverb cooldown)
+    /// so speaker output does not self-trigger fake voice utterances, while real human speech still interrupts immediately.
     public func setAssistantSpeaking(_ speaking: Bool) {
         lock.withLock {
+            let wasSpeaking = self.assistantSpeaking
             self.assistantSpeaking = speaking
             if speaking {
                 self.speaking = false
+                self.vadLevel = 0
+                self.assistantEchoCooldownUntil = .distantFuture
+            } else if wasSpeaking {
+                self.speaking = false
+                self.vadLevel = 0
+                self.assistantEchoCooldownUntil = Date().addingTimeInterval(0.35)
             }
         }
     }
@@ -80,33 +108,50 @@ public final class MicrophoneMeter: @unchecked Sendable {
         vDSP_rmsqv(channelData, 1, &rms, vDSP_Length(buffer.frameLength))
 
         return lock.withLock {
-            // Adaptive noise floor tracking
+            // Adaptive noise floor tracking (tracks steady room ambience without rising during user speech)
             if rms < noiseFloor {
-                noiseFloor = noiseFloor * 0.92 + rms * 0.08
+                noiseFloor = noiseFloor * 0.90 + rms * 0.10
             } else if !speaking {
-                noiseFloor = noiseFloor * 0.995 + rms * 0.005
+                noiseFloor = noiseFloor * 0.992 + rms * 0.008
             }
 
             let aboveFloor = max(0, rms - noiseFloor * 1.15)
             let normalized = min(1.0, powf(aboveFloor * 9.5, 0.72))
 
+            // Smooth visual envelope for Blossom orb animation
             if normalized > envelope {
                 envelope += (normalized - envelope) * preset.meterAttack
             } else {
                 envelope += (normalized - envelope) * preset.meterRelease
             }
 
-            let effectiveStartThreshold = assistantSpeaking
-                ? min(0.85, preset.speakingThreshold * 2.4)
-                : preset.speakingThreshold
-            let effectiveIdleThreshold = assistantSpeaking
-                ? min(0.5, preset.idleThreshold * 2.0)
-                : preset.idleThreshold
+            // Dedicated fast speech-energy follower for snappy VAD release (~100-140ms instead of >1s visual tail)
+            let vadAttack: Float = 0.68
+            let vadRelease: Float = 0.48
+            if normalized > vadLevel {
+                vadLevel += (normalized - vadLevel) * vadAttack
+            } else {
+                vadLevel += (normalized - vadLevel) * vadRelease
+            }
+
+            let echoGuardActive = assistantSpeaking || Date() < assistantEchoCooldownUntil
+            let baseStartThreshold = customSpeechThreshold ?? preset.speakingThreshold
+            let effectiveStartThreshold = Self.effectiveSpeakingThreshold(
+                baseThreshold: baseStartThreshold,
+                assistantSpeaking: echoGuardActive
+            )
+            let effectiveIdleThreshold = Self.effectiveIdleThreshold(startThreshold: effectiveStartThreshold)
+            // Near-field SNR gate tuned for Apple VPIO desk mics (e.g. Studio Display / AirPods):
+            // blocks steady room ambience (~0.0014 RMS) and faint distant voices (<0.0035 RMS),
+            // while reliably picking up normal conversational speech at 60–80cm desk distance.
+            let minNearFieldRMS = max(noiseFloor * 2.0, 0.0035)
 
             if speaking {
-                if envelope < effectiveIdleThreshold { speaking = false }
+                if vadLevel < effectiveIdleThreshold { speaking = false }
             } else {
-                if envelope > effectiveStartThreshold { speaking = true }
+                if vadLevel > effectiveStartThreshold && rms >= minNearFieldRMS {
+                    speaking = true
+                }
             }
 
             return MicrophoneReading(level: envelope, isSpeaking: speaking, noiseFloor: noiseFloor)
@@ -116,7 +161,9 @@ public final class MicrophoneMeter: @unchecked Sendable {
     public func reset() {
         lock.withLock {
             envelope = 0
+            vadLevel = 0
             speaking = false
+            assistantEchoCooldownUntil = .distantPast
         }
     }
 }
@@ -150,9 +197,14 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     private var cachedPlaybackFormat: AVAudioFormat?
     private var isCapturing = false
     private var isPlaybackEnabled = false
+    private var isVoiceProcessingEnabled = false
     private var isMuted = false
     private var targetSampleRate: Double = 24_000
     private var captureGeneration: UInt64 = 0
+
+    public var isVoiceProcessingActive: Bool {
+        lock.withLock { isVoiceProcessingEnabled }
+    }
 
     public init() {}
 
@@ -175,7 +227,11 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         lock.withLock { isMuted }
     }
 
-    public func start(targetSampleRate: Double = 24_000, enablePlayback: Bool = true) throws {
+    public func start(
+        targetSampleRate: Double = 24_000,
+        enablePlayback: Bool = true,
+        enableVoiceProcessing: Bool = true
+    ) throws {
         stop()
 
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
@@ -183,85 +239,132 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         }
 
         try engineLock.withLock {
-            let inputNode = engine.inputNode
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-                throw SkydiveError.apple("No active microphone input device is available.")
+            do {
+                try startLocked(
+                    targetSampleRate: targetSampleRate,
+                    enablePlayback: enablePlayback,
+                    enableVoiceProcessing: enableVoiceProcessing
+                )
+            } catch where enableVoiceProcessing {
+                // Fallback gracefully if a specific virtual/Bluetooth audio device rejects VPIO.
+                engine.inputNode.removeTap(onBus: 0)
+                playerNode.stop()
+                engine.stop()
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                try startLocked(
+                    targetSampleRate: targetSampleRate,
+                    enablePlayback: enablePlayback,
+                    enableVoiceProcessing: false
+                )
             }
+        }
+    }
 
-            guard let targetFmt = AVAudioFormat(
-                commonFormat: .pcmFormatInt16,
+    private func startLocked(
+        targetSampleRate: Double,
+        enablePlayback: Bool,
+        enableVoiceProcessing: Bool
+    ) throws {
+        let inputNode = engine.inputNode
+        var vpioActive = false
+        if enableVoiceProcessing {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                if #available(macOS 14.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                        enableAdvancedDucking: false,
+                        duckingLevel: .min
+                    )
+                }
+                vpioActive = inputNode.isVoiceProcessingEnabled
+            } catch {
+                try? inputNode.setVoiceProcessingEnabled(false)
+                vpioActive = false
+            }
+        } else {
+            try? inputNode.setVoiceProcessingEnabled(false)
+        }
+
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw SkydiveError.apple("No active microphone input device is available.")
+        }
+
+        guard let targetFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: true
+        ) else {
+            throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
+        }
+
+        converterLock.withLock {
+            self.outputFormat = targetFmt
+            self.converter = Self.makeConverter(from: hwFormat, to: targetFmt)
+        }
+
+        if enablePlayback {
+            guard let playFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
                 sampleRate: targetSampleRate,
                 channels: 1,
-                interleaved: true
+                interleaved: false
             ) else {
-                throw SkydiveError.apple("Cannot initialize target PCM16 audio format.")
+                throw SkydiveError.apple("Cannot initialize playback audio format.")
             }
-
-            converterLock.withLock {
-                self.outputFormat = targetFmt
-                self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
+            lock.withLock {
+                self.playbackFormat = playFmt
+                self.cachedPlaybackFormat = playFmt
+                self.isPlaybackEnabled = true
             }
-
-            if enablePlayback {
-                guard let playFmt = AVAudioFormat(
-                    commonFormat: .pcmFormatFloat32,
-                    sampleRate: targetSampleRate,
-                    channels: 1,
-                    interleaved: false
-                ) else {
-                    throw SkydiveError.apple("Cannot initialize playback audio format.")
-                }
-                lock.withLock {
-                    self.playbackFormat = playFmt
-                    self.cachedPlaybackFormat = playFmt
-                    self.isPlaybackEnabled = true
-                }
-                if !engine.attachedNodes.contains(playerNode) {
-                    engine.attach(playerNode)
-                }
+            if !engine.attachedNodes.contains(playerNode) {
+                engine.attach(playerNode)
+            }
+            engine.disconnectNodeOutput(playerNode)
+            engine.connect(playerNode, to: engine.mainMixerNode, format: playFmt)
+        } else {
+            lock.withLock {
+                self.isPlaybackEnabled = false
+            }
+            if engine.attachedNodes.contains(playerNode) {
+                playerNode.stop()
                 engine.disconnectNodeOutput(playerNode)
-                engine.connect(playerNode, to: engine.mainMixerNode, format: playFmt)
-            } else {
-                lock.withLock {
-                    self.isPlaybackEnabled = false
-                }
-                if engine.attachedNodes.contains(playerNode) {
-                    playerNode.stop()
-                    engine.disconnectNodeOutput(playerNode)
-                    engine.detach(playerNode)
-                }
+                engine.detach(playerNode)
             }
+        }
 
-            let startGen = lock.withLock { () -> UInt64 in
-                self.targetSampleRate = targetSampleRate
-                self.captureGeneration &+= 1
-                self.isCapturing = true
-                return self.captureGeneration
+        let startGen = lock.withLock { () -> UInt64 in
+            self.targetSampleRate = targetSampleRate
+            self.captureGeneration &+= 1
+            self.isCapturing = true
+            self.isVoiceProcessingEnabled = vpioActive
+            return self.captureGeneration
+        }
+
+        inputNode.removeTap(onBus: 0)
+        // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
+        // always deliver their live native format without sample-rate mismatch stalls.
+        // 1024 frames (~21ms @ 48kHz) halves tap scheduling latency for snappy VAD & barge-in.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
+            self?.handleInputBuffer(buffer, time: time, generation: startGen)
+        }
+
+        do {
+            engine.prepare()
+            try engine.start()
+            if enablePlayback, !playerNode.isPlaying {
+                playerNode.play()
             }
-
+        } catch {
             inputNode.removeTap(onBus: 0)
-            // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
-            // always deliver their live native format without sample-rate mismatch stalls.
-            inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
-                self?.handleInputBuffer(buffer, time: time, generation: startGen)
+            lock.withLock {
+                isCapturing = false
+                isPlaybackEnabled = false
+                isVoiceProcessingEnabled = false
+                captureGeneration &+= 1
             }
-
-            do {
-                engine.prepare()
-                try engine.start()
-                if enablePlayback, !playerNode.isPlaying {
-                    playerNode.play()
-                }
-            } catch {
-                inputNode.removeTap(onBus: 0)
-                lock.withLock {
-                    isCapturing = false
-                    isPlaybackEnabled = false
-                    captureGeneration &+= 1
-                }
-                throw error
-            }
+            throw error
         }
     }
 
@@ -271,6 +374,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 let prev = isCapturing
                 isCapturing = false
                 isPlaybackEnabled = false
+                isVoiceProcessingEnabled = false
                 captureGeneration &+= 1
                 return prev
             }
@@ -385,7 +489,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 converter?.inputFormat.sampleRate != buffer.format.sampleRate ||
                 converter?.inputFormat.channelCount != buffer.format.channelCount ||
                 converter?.inputFormat.commonFormat != buffer.format.commonFormat {
-                converter = AVAudioConverter(from: buffer.format, to: outFmt)
+                converter = Self.makeConverter(from: buffer.format, to: outFmt)
             }
             guard let converter else { return nil }
             return Self.convertToPCM16(buffer: buffer, using: converter, outputFormat: outFmt)
@@ -396,6 +500,19 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         guard stillValid else { return }
         onPCM16Chunk?(chunk, state.rate)
         onPCM16ChunkWithVAD?(chunk, state.rate, reading.isSpeaking)
+    }
+
+    /// Creates an `AVAudioConverter` with explicit mono channel mapping `[0]` whenever the input
+    /// is multi-channel (e.g. macOS Voice Processing I/O on Studio Display exposes 10 channels where
+    /// default channel mixing silently outputs all-zero PCM16 without an explicit channelMap).
+    public static func makeConverter(from inputFormat: AVAudioFormat, to outputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+            return nil
+        }
+        if inputFormat.channelCount > 1 && outputFormat.channelCount == 1 {
+            converter.channelMap = [0]
+        }
+        return converter
     }
 
     /// Converts an incoming hardware PCM buffer into mono interleaved Int16 PCM bytes.
@@ -409,6 +526,9 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         outputFormat outFmt: AVAudioFormat
     ) -> Data? {
         guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return nil }
+        if buffer.format.channelCount > 1 && outFmt.channelCount == 1 && converter.channelMap != [0] {
+            converter.channelMap = [0]
+        }
         let ratio = outFmt.sampleRate / buffer.format.sampleRate
         let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
         guard let converted = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outFrames) else { return nil }

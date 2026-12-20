@@ -20,6 +20,7 @@ struct GlassComposerView: View {
     var onOpenSettings: () -> Void
     var onOpenInspector: () -> Void
     var onOpenNotes: () -> Void
+    var onOpenHistory: () -> Void = {}
     var onHidePanel: () -> Void
     var onContentHeightChanged: ((CGFloat) -> Void)? = nil
 
@@ -531,7 +532,7 @@ struct GlassComposerView: View {
             .allowsHitTesting(false)
         } else if editorFocused {
             Capsule()
-                .strokeBorder(skydiveSkyRing.opacity(0.92), lineWidth: 2.0)
+                .strokeBorder(skydiveSkyRing.opacity(0.55), lineWidth: 1.25)
                 .allowsHitTesting(false)
         }
     }
@@ -641,8 +642,9 @@ struct GlassComposerView: View {
         let availableEfforts = active.availableEffortLevels
         let models = quickModelChoices
         return Menu {
+            let lang = session.preferences.appLanguage
             if availableEfforts.count > 1 || availableEfforts != [.none] {
-                Section("Reasoning Effort") {
+                Section(L10n.t("menu.reasoning", lang: lang)) {
                     ForEach(availableEfforts) { effort in
                         Button {
                             setReasoningEffort(effort)
@@ -658,7 +660,7 @@ struct GlassComposerView: View {
                 Divider()
             }
 
-            Section("Provider Profile") {
+            Section(L10n.t("menu.provider", lang: lang)) {
                 ForEach(session.preferences.profiles) { profile in
                     let label = profile.name.hasSuffix(profile.model)
                         ? profile.name
@@ -669,7 +671,7 @@ struct GlassComposerView: View {
                             session.log.resetConnectionHealth()
                             if session.runState == .error {
                                 session.runState = .idle
-                                session.statusHeadline = "Ready"
+                                session.statusHeadline = L10n.t("status.ready", lang: lang)
                                 session.noticeMessage = nil
                             }
                         }
@@ -686,7 +688,7 @@ struct GlassComposerView: View {
 
             Divider()
 
-            Section("Model (\(active.name))") {
+            Section("\(L10n.t("menu.model", lang: lang)) (\(active.name))") {
                 ForEach(models) { item in
                     Button {
                         if item.id != active.model {
@@ -694,7 +696,7 @@ struct GlassComposerView: View {
                             session.log.resetConnectionHealth()
                             if session.runState == .error {
                                 session.runState = .idle
-                                session.statusHeadline = "Ready"
+                                session.statusHeadline = L10n.t("status.ready", lang: lang)
                                 session.noticeMessage = nil
                             }
                         }
@@ -709,25 +711,27 @@ struct GlassComposerView: View {
                 Button {
                     Task { await session.preferences.refreshModelsForActiveProfile() }
                 } label: {
-                    Label("Refresh Models…", systemImage: "arrow.clockwise")
+                    Label(L10n.t("btn.refreshModels", lang: lang), systemImage: "arrow.clockwise")
                 }
             }
         } label: {
             Image(nsImage: iconImage)
-                .frame(width: 24, height: 24)
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.05), in: Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("\(active.name) · \(active.model) · Effort: \(currentReasoningEffort.displayName)")
-        .accessibilityLabel("Reasoning Effort: \(currentReasoningEffort.displayName)")
+        .help("\(active.name) · \(active.model) · \(currentReasoningEffort.displayName)")
+        .accessibilityLabel("\(L10n.t("menu.reasoning", lang: session.preferences.appLanguage)): \(currentReasoningEffort.displayName)")
     }
 
     // MARK: - Context Menu (keeps main capsule 100% uncluttered)
 
     @ViewBuilder
     private var composerContextMenu: some View {
-        Menu("Model: \(session.preferences.activeProfile.name)") {
+        let lang = session.preferences.appLanguage
+        Menu("\(L10n.t("menu.model", lang: lang)): \(session.preferences.activeProfile.name)") {
             ForEach(session.preferences.profiles) { profile in
                 Button {
                     session.preferences.selectedProfileID = profile.id
@@ -741,7 +745,7 @@ struct GlassComposerView: View {
             }
         }
 
-        Menu("Reasoning: \(currentReasoningEffort.displayName)") {
+        Menu("\(L10n.t("menu.reasoning", lang: lang)): \(currentReasoningEffort.displayName)") {
             ForEach(session.preferences.activeProfile.availableEffortLevels) { effort in
                 Button {
                     setReasoningEffort(effort)
@@ -755,15 +759,15 @@ struct GlassComposerView: View {
             }
         }
 
-        Menu("Safety: \(session.preferences.safetyStrictness.rawValue.capitalized)") {
+        Menu("\(L10n.t("menu.safety", lang: lang)): \(L10n.t("opt.safety.\(session.preferences.safetyStrictness.rawValue)", lang: lang))") {
             ForEach(SafetyStrictness.allCases) { level in
                 Button {
                     session.preferences.safetyStrictness = level
                 } label: {
                     if level == session.preferences.safetyStrictness {
-                        Label(level.displayName, systemImage: "checkmark")
+                        Label(L10n.t("opt.safety.\(level.rawValue)", lang: lang), systemImage: "checkmark")
                     } else {
-                        Text(level.displayName)
+                        Text(L10n.t("opt.safety.\(level.rawValue)", lang: lang))
                     }
                 }
             }
@@ -771,16 +775,16 @@ struct GlassComposerView: View {
 
         Divider()
 
-        Button("Attach File…") {
+        Button(L10n.t("menu.attachFile", lang: lang)) {
             presentFileAttachmentPicker()
         }
-        Button("Paste Image") {
+        Button(L10n.t("menu.pasteImage", lang: lang)) {
             if !session.pasteAttachmentFromClipboard() {
                 session.noticeMessage = "No image or file found on the clipboard."
             }
         }
         if !session.pendingAttachments.isEmpty {
-            Button("Clear Attachments (\(session.pendingAttachments.count))") {
+            Button("\(L10n.t("menu.clearAttachments", lang: lang)) (\(session.pendingAttachments.count))") {
                 session.clearAttachments()
             }
         }
@@ -788,31 +792,34 @@ struct GlassComposerView: View {
         Divider()
 
         if session.isVoiceActive {
-            Button(session.isMicrophoneMuted ? "Unmute Microphone" : "Mute Microphone") {
+            Button(session.isMicrophoneMuted ? L10n.t("menu.unmuteMic", lang: lang) : L10n.t("menu.muteMic", lang: lang)) {
                 session.toggleMicrophoneMute()
             }
         }
         if session.runState == .working && canSubmit {
-            Button("Queue Draft as Next Task") {
+            Button(L10n.t("menu.queueDraft", lang: lang)) {
                 session.queuePromptForNextTask()
             }
         }
-        Button("New Conversation") {
+        Button(L10n.t("menu.newConversation", lang: lang)) {
             session.startNewConversation()
         }
-        Button(session.showsUsagePlatter ? "Hide Session Usage Pill" : "Show Session Usage Pill") {
+        Button(session.showsUsagePlatter ? L10n.t("menu.hideUsage", lang: lang) : L10n.t("menu.showUsage", lang: lang)) {
             session.showsUsagePlatter.toggle()
         }
-        Button("Collapse to Blossom") { session.glassForm = .collapsed }
+        Button(L10n.t("menu.collapseBlossom", lang: lang)) { session.glassForm = .collapsed }
         if session.annotationCount > 0 {
-            Button("Clear Screen Annotations") { session.clearAnnotations() }
+            Button(L10n.t("menu.clearAnnotations", lang: lang)) { session.clearAnnotations() }
         }
 
         Divider()
 
-        Button("Memory & Notes…", action: onOpenNotes)
-        Button("Session Inspector…", action: onOpenInspector)
-        Button("Settings…", action: onOpenSettings)
+        Button(L10n.t("menu.history", lang: lang), action: onOpenHistory)
+        Button(L10n.t("menu.notes", lang: lang), action: onOpenNotes)
+        if session.preferences.showsDeveloperSettings {
+            Button(L10n.t("menu.inspector", lang: lang), action: onOpenInspector)
+        }
+        Button(L10n.t("menu.settings", lang: lang), action: onOpenSettings)
     }
 }
 
@@ -857,8 +864,8 @@ private struct FloatingTaskTitlePill: View {
             .lineLimit(1)
             .truncationMode(.tail)
             .titleShimmer(active: shimmering)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7.5)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .frame(maxWidth: 320)
             .clipShape(Capsule())
             .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
@@ -1201,10 +1208,10 @@ struct GuardianCardView: View {
         }
         .padding(14)
         .frame(width: 404)
-        .skydiveGlassRoundedRect(cornerRadius: 20, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1.2)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.50), lineWidth: 1.1)
         )
         .shadow(color: Color.black.opacity(0.22), radius: 18, y: 8)
     }
@@ -1306,9 +1313,9 @@ struct GlassNoticePillView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 11)
         .frame(maxWidth: 440)
-        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.18), radius: 14, y: 5)
     }
 }
@@ -1547,12 +1554,13 @@ struct AssistantReplyPlatter: View {
                 .padding(.top, 2)
             Text(text)
                 .font(.system(size: 13))
+                .lineSpacing(2.5)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineLimit(5)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
@@ -1565,6 +1573,8 @@ struct AssistantReplyPlatter: View {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(copied ? .green : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .help(copied ? "Copied reply" : "Copy reply")
@@ -1573,14 +1583,16 @@ struct AssistantReplyPlatter: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(width: 420, alignment: .leading)
-        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.20), radius: 16, y: 6)
     }
 }

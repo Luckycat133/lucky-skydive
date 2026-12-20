@@ -171,4 +171,27 @@ final class ReaParityAndRecoveryTests: XCTestCase {
         let untouched = "Wait . . . check items[0] and [docs](https://example.com)."
         XCTAssertEqual(ModelCapabilityEmulator.sanitizeDisplayReply(untouched), untouched)
     }
+
+    func testAXPictureMappingProjectsOffsetDisplayDesktopPointsIntoPicturePixels() {
+        // Secondary display at x=1920..3840 (1920x1080 points) captured at 1280x720 picture pixels
+        let mapping = AXPictureMapping(
+            displayBounds: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+            pictureSize: CGSize(width: 1280, height: 720)
+        )
+        let desktopButton = CGRect(x: 1920 + 900, y: 540, width: 120, height: 30)
+        let mapped = mapping.mapDesktopRect(desktopButton)
+        XCTAssertEqual(mapped.minX, 600, accuracy: 0.5)
+        XCTAssertEqual(mapped.minY, 360, accuracy: 0.5)
+        XCTAssertEqual(mapped.width, 80, accuracy: 0.5)
+        XCTAssertEqual(mapped.height, 20, accuracy: 0.5)
+
+        let element = IndexedUIElement(role: "AXButton", title: "Export PDF", frame: desktopButton, isEnabled: true)
+        let formatted = IndexedElementTable.format(
+            elements: [element],
+            inRegion: CGRect(x: 1920, y: 0, width: 1920, height: 1080),
+            pictureMapping: mapping,
+            maxCount: 10
+        )
+        XCTAssertTrue(formatted.contains("center=(640,370) size=80x20"), formatted)
+    }
 }

@@ -1,15 +1,17 @@
 import AppKit
 import Foundation
 
-/// Native macOS status bar menu mirroring `Skydive.ComposerMenuBar`.
+/// Native macOS status bar menu mirroring `Skydive.ComposerMenuBar`, dynamically localized via `L10n`.
 @MainActor
-public final class ComposerMenuBarController: NSObject {
+public final class ComposerMenuBarController: NSObject, NSMenuDelegate {
     private let session: DesktopSession
     private let statusItem: NSStatusItem
+    private let menu = NSMenu()
     private let onToggleLauncher: () -> Void
     private let onOpenSettings: () -> Void
     private let onOpenInspector: () -> Void
     private let onOpenNotes: () -> Void
+    private let onOpenHistory: () -> Void
     private let onOpenOnboarding: () -> Void
     private let onOpenPracticeLab: () -> Void
 
@@ -19,6 +21,7 @@ public final class ComposerMenuBarController: NSObject {
         onOpenSettings: @escaping () -> Void,
         onOpenInspector: @escaping () -> Void,
         onOpenNotes: @escaping () -> Void,
+        onOpenHistory: @escaping () -> Void = {},
         onOpenOnboarding: @escaping () -> Void,
         onOpenPracticeLab: @escaping () -> Void = {}
     ) {
@@ -27,6 +30,7 @@ public final class ComposerMenuBarController: NSObject {
         self.onOpenSettings = onOpenSettings
         self.onOpenInspector = onOpenInspector
         self.onOpenNotes = onOpenNotes
+        self.onOpenHistory = onOpenHistory
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenPracticeLab = onOpenPracticeLab
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -39,6 +43,12 @@ public final class ComposerMenuBarController: NSObject {
             button.image = Self.makeSkydiveMenuBarTemplateImage()
             button.image?.isTemplate = true
         }
+        menu.delegate = self
+        statusItem.menu = menu
+        rebuildMenu()
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu()
     }
 
@@ -80,10 +90,13 @@ public final class ComposerMenuBarController: NSObject {
     }
 
     public func rebuildMenu() {
-        let menu = NSMenu()
+        let lang = session.preferences.appLanguage
+        func t(_ key: String) -> String { L10n.t(key, lang: lang) }
+
+        menu.removeAllItems()
 
         let toggleItem = NSMenuItem(
-            title: "Show / Hide Composer (\(session.preferences.launcherShortcut.displayString))",
+            title: "\(t("menu.showHide")) (\(session.preferences.launcherShortcut.displayString))",
             action: #selector(handleToggleLauncher),
             keyEquivalent: ""
         )
@@ -91,7 +104,7 @@ public final class ComposerMenuBarController: NSObject {
         menu.addItem(toggleItem)
 
         let voiceItem = NSMenuItem(
-            title: session.isVoiceActive ? "Stop Voice Mode" : "Start Voice Mode",
+            title: session.isVoiceActive ? t("menu.stopVoice") : t("menu.startVoice"),
             action: #selector(handleToggleVoice),
             keyEquivalent: "v"
         )
@@ -100,7 +113,7 @@ public final class ComposerMenuBarController: NSObject {
         menu.addItem(voiceItem)
 
         let stopItem = NSMenuItem(
-            title: "Stop Session (Esc × 2)",
+            title: t("menu.stopSession"),
             action: #selector(handleStop),
             keyEquivalent: ""
         )
@@ -108,7 +121,7 @@ public final class ComposerMenuBarController: NSObject {
         menu.addItem(stopItem)
 
         let newChatItem = NSMenuItem(
-            title: "New Conversation",
+            title: t("menu.newConversation"),
             action: #selector(handleNewConversation),
             keyEquivalent: "n"
         )
@@ -116,47 +129,54 @@ public final class ComposerMenuBarController: NSObject {
         newChatItem.target = self
         menu.addItem(newChatItem)
 
-        let clearItem = NSMenuItem(
-            title: "Clear Screen Annotations",
-            action: #selector(handleClearAnnotations),
-            keyEquivalent: "k"
-        )
-        clearItem.keyEquivalentModifierMask = [.command, .shift]
-        clearItem.target = self
-        menu.addItem(clearItem)
+        if session.annotationCount > 0 {
+            let clearItem = NSMenuItem(
+                title: t("menu.clearAnnotations"),
+                action: #selector(handleClearAnnotations),
+                keyEquivalent: "k"
+            )
+            clearItem.keyEquivalentModifierMask = [.command, .shift]
+            clearItem.target = self
+            menu.addItem(clearItem)
+        }
 
         menu.addItem(.separator())
 
-        let inspectorItem = NSMenuItem(title: "Session Inspector & Timing Log…", action: #selector(handleOpenInspector), keyEquivalent: "l")
-        inspectorItem.keyEquivalentModifierMask = [.command, .option]
-        inspectorItem.target = self
-        menu.addItem(inspectorItem)
+        let historyItem = NSMenuItem(title: t("menu.history"), action: #selector(handleOpenHistory), keyEquivalent: "h")
+        historyItem.keyEquivalentModifierMask = [.command, .option]
+        historyItem.target = self
+        menu.addItem(historyItem)
 
-        let notesItem = NSMenuItem(title: "Memory & Task Notes…", action: #selector(handleOpenNotes), keyEquivalent: "m")
+        let notesItem = NSMenuItem(title: t("menu.notes"), action: #selector(handleOpenNotes), keyEquivalent: "m")
         notesItem.keyEquivalentModifierMask = [.command, .option]
         notesItem.target = self
         menu.addItem(notesItem)
 
-        let practiceItem = NSMenuItem(title: "Practice Lab (7 Mini-Apps)…", action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
+        if session.preferences.showsDeveloperSettings {
+            let inspectorItem = NSMenuItem(title: t("menu.inspector"), action: #selector(handleOpenInspector), keyEquivalent: "l")
+            inspectorItem.keyEquivalentModifierMask = [.command, .option]
+            inspectorItem.target = self
+            menu.addItem(inspectorItem)
+        }
+
+        let practiceItem = NSMenuItem(title: t("menu.practiceLab"), action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
         practiceItem.keyEquivalentModifierMask = [.command, .option]
         practiceItem.target = self
         menu.addItem(practiceItem)
 
-        let onboardingItem = NSMenuItem(title: "Setup & Permissions Guide…", action: #selector(handleOpenOnboarding), keyEquivalent: "")
+        let onboardingItem = NSMenuItem(title: t("menu.onboarding"), action: #selector(handleOpenOnboarding), keyEquivalent: "")
         onboardingItem.target = self
         menu.addItem(onboardingItem)
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: t("menu.settings"), action: #selector(handleOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let quitItem = NSMenuItem(title: "Quit Skydive", action: #selector(handleQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: t("menu.quit"), action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
     @objc private func handleToggleLauncher() { onToggleLauncher() }
@@ -166,6 +186,7 @@ public final class ComposerMenuBarController: NSObject {
     @objc private func handleClearAnnotations() { session.clearAnnotations() }
     @objc private func handleOpenInspector() { onOpenInspector() }
     @objc private func handleOpenNotes() { onOpenNotes() }
+    @objc private func handleOpenHistory() { onOpenHistory() }
     @objc private func handleOpenPracticeLab() { onOpenPracticeLab() }
     @objc private func handleOpenOnboarding() { onOpenOnboarding() }
     @objc private func handleOpenSettings() { onOpenSettings() }

@@ -21,11 +21,11 @@ Run everything locally with zero API keys and zero cloud cost:
 
 1. **Vision + Control LLM**: Start any local OpenAI-compatible multimodal server (e.g. Ollama `http://127.0.0.1:11434/v1`, LM Studio `http://127.0.0.1:1234/v1`, or MLX server):
    - Recommended models: `qwen4-35b-a3b`, `qwen2.5-vl`, `gemma-4` vision variants, or any OpenAI-compatible VLM.
-   - Skydive automatically tunes local captures (`1024 px` / `0.62` JPEG, cutting 35B Apple Silicon MLX turn latency from ~`31 s` down to ~`18 s` in live tests while keeping menu bar text readable) and applies relaxed `.localModel` latency thresholds (`50 s` degraded / `95 s` slow) so local thinking models never trigger false "Slow connection" alerts.
-   - Need pixel accuracy on dense toolbars? Any model can invoke `inspect_region(x, y, width, height)` to receive a crisp 1:1 Retina crop plus a compact `[rN]` Accessibility element index for that region.
-2. **Local Voice (Simulated Full-Duplex)**:
-   - Install `qwen-asr` and let Skydive auto-start `qwen-asr serve --port 8990 --idle-unload-minutes 10` on demand (weights unload automatically after 10 minutes idle).
-   - Enable **Speak replies locally** in **Settings → Local Mac** (enabled by default). Skydive automatically selects a matching high-quality macOS Chinese/English/Japanese/Korean voice and raises VAD echo-guard thresholds during playback so you can interrupt naturally at any time.
+   - Skydive honors your exact capture resolution and JPEG quality configured in **Settings → Models** without silently downscaling, automatically switches Gemini & Qwen-VL families to their native `NORM1000` (`0..1000`) coordinate space, and applies relaxed `.localModel` latency thresholds (`50 s` degraded / `95 s` slow) with no artificial step or `max_tokens` caps.
+   - For small sidebar/toolbar buttons, models can emit `click X Y "label"` (or `click_mouse(target_text:)`) for 0 ms AX + ~125 ms local-crop Apple Vision OCR snapping, or invoke `inspect_region(x, y, width, height)` for a 1:1 Retina crop + `[rN]` Accessibility index.
+2. **Local or Cloud Voice (Generic OpenAI-Compatible STT)**:
+   - Configure any OpenAI-compatible `/v1/audio/transcriptions` server in **Settings → Voice** (local `qwen-asr`, `whisper.cpp`, OpenAI Whisper, etc., with custom model name and optional API key) or fall back automatically to Apple on-device speech recognition.
+   - Enable **Speak replies locally** in **Settings → Voice**. Skydive streams sentences live as they arrive, selects a matching macOS Chinese/English/Japanese/Korean voice, and applies acoustic energy + hallucination + echo-guard filtering so you can talk while tasks run without false triggers.
 3. **Layer-2 Safety Guardian**:
    - Point **Settings → General → Safety Guardian** to a small fast local model (or choose `Rules Only` for 0 ms deterministic Layer-1 safety if RAM is tight).
 
@@ -59,7 +59,7 @@ Run everything locally with zero API keys and zero cloud cost:
 | Live bidirectional voice & barge-in | WebRTC / Realtime WebSocket | `DesktopAudioEngine` + `LocalQwenASRClient` + echo-guarded `MicrophoneMeter` + language-aware `LocalVoiceSpeaker` + instant mid-batch steering interruption |
 | Native JSON `tools` schema | Required by server | Auto-fallback to `<tool_call>` + ` ```skydive ` DSL when upstream returns 400/404/422 tool-unsupported |
 | `reasoning_effort` / `thinking` | Wire parameter | Calibrated prompt-level `<think>` guidance + clean `<think>` extraction to Session Inspector |
-| Coordinate conventions | Exact picture pixels | Automatic unit-normalized `[0..1]` fractional coordinate scaling into picture pixels |
+| Coordinate conventions | Exact picture pixels | Automatic `NORM1000` (`0..1000`) coordinate space for Gemini/Qwen-VL, `[0..1]` adaptation, plus `VisualTextSnapper` 0 ms AX + ~125 ms local-crop Apple Vision OCR text-center snapping |
 | Multi-turn stateful thread | Server session | Local `VisionTurnClient` + `ConversationHistoryManager` with single-live-frame pruning, dangling `tool_call_id` repair, Anthropic strict role alternation, and `defer`-guaranteed rollback |
 | App switching across macOS Spaces | OS/accessibility heuristics | Native `focus_app` tool matching display name & bundle ID (e.g., `Codex` → `com.openai.codex`) + `BorrowedFocusController` focus return |
 | Fine-grained UI precision on 4K/5K | Full-res server vision | `inspect_region` Retina crop + compact `[rN]` `IndexedElementTable` + one-click **Retry / Switch Model & Retry** failure recovery |
