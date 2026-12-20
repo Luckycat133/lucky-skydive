@@ -19,6 +19,7 @@ public final class LauncherPanelController {
     private let onOpenSettings: () -> Void
     private let onOpenInspector: () -> Void
     private let onOpenNotes: () -> Void
+    private let onOpenHistory: () -> Void
     private let dockTile = GlassDockTileController()
 
     private var anchor: ComposerPlacementAnchor = .stored
@@ -38,12 +39,14 @@ public final class LauncherPanelController {
         session: DesktopSession,
         onOpenSettings: @escaping () -> Void,
         onOpenInspector: @escaping () -> Void,
-        onOpenNotes: @escaping () -> Void
+        onOpenNotes: @escaping () -> Void,
+        onOpenHistory: @escaping () -> Void = {}
     ) {
         self.session = session
         self.onOpenSettings = onOpenSettings
         self.onOpenInspector = onOpenInspector
         self.onOpenNotes = onOpenNotes
+        self.onOpenHistory = onOpenHistory
         dockTile.bind(to: session)
     }
 
@@ -92,6 +95,7 @@ public final class LauncherPanelController {
             onOpenSettings: onOpenSettings,
             onOpenInspector: onOpenInspector,
             onOpenNotes: onOpenNotes,
+            onOpenHistory: onOpenHistory,
             onHidePanel: { [weak self] in self?.hide() },
             onContentHeightChanged: { [weak self] newHeight in
                 self?.resizeKeepingTopAnchored(contentHeight: newHeight)

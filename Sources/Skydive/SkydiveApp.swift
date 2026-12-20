@@ -23,6 +23,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     private var settingsWindow: NSWindow?
     private var inspectorWindow: NSWindow?
     private var notesWindow: NSWindow?
+    private var historyWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var practiceLabWindow: NSWindow?
     private var dockSwipeMonitor: ComposerDockSwipeMonitor?
@@ -36,7 +37,8 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             session: session,
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
-            onOpenNotes: { [weak self] in self?.openNotesWindow() }
+            onOpenNotes: { [weak self] in self?.openNotesWindow() },
+            onOpenHistory: { [weak self] in self?.openHistory() }
         )
         self.launcherController = launcher
 
@@ -46,6 +48,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onOpenInspector: { [weak self] in self?.openInspectorWindow() },
             onOpenNotes: { [weak self] in self?.openNotesWindow() },
+            onOpenHistory: { [weak self] in self?.openHistory() },
             onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() },
             onOpenPracticeLab: { [weak self] in self?.openPracticeLabWindow() }
         )
@@ -227,6 +230,20 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         bringWindowToActiveSpace(win)
     }
 
+    func openHistory() {
+        if let win = historyWindow {
+            bringWindowToActiveSpace(win)
+            return
+        }
+        let view = ConversationHistoryView(
+            session: session,
+            onReusePrompt: { [weak self] in self?.showComposer(expand: true) }
+        )
+        let win = makeUtilityWindow(title: "Skydive History & Queue", rootView: view, size: NSSize(width: 760, height: 540))
+        historyWindow = win
+        bringWindowToActiveSpace(win)
+    }
+
     func openOnboardingWindow() {
         if let win = onboardingWindow {
             bringWindowToActiveSpace(win)
@@ -303,6 +320,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Skydive")
         appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "History & Queue…", action: #selector(menuOpenHistory), keyEquivalent: "y")
         appMenu.addItem(withTitle: "Memory & Notes…", action: #selector(menuOpenNotes), keyEquivalent: "m")
         appMenu.addItem(withTitle: "Session Inspector…", action: #selector(menuOpenInspector), keyEquivalent: "i")
         appMenu.addItem(withTitle: "Practice Lab…", action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
@@ -331,6 +349,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     }
 
     @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuOpenHistory() { openHistory() }
     @objc private func menuOpenNotes() { openNotesWindow() }
     @objc private func menuOpenInspector() { openInspectorWindow() }
     @objc private func menuOpenPracticeLab() { openPracticeLabWindow() }

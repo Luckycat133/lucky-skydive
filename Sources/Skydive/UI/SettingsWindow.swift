@@ -467,20 +467,49 @@ private struct LocalMacSettingsTab: View {
                         Text("English (en)").tag("en")
                     }
 
-                    LabeledContent("Silence Commit Delay") {
-                        Stepper(
-                            "\(session.preferences.localVoiceASR.silenceCommitMilliseconds) ms",
-                            value: Binding(
-                                get: { session.preferences.localVoiceASR.silenceCommitMilliseconds },
-                                set: {
-                                    session.preferences.localVoiceASR.silenceCommitMilliseconds = max(300, min(3000, $0))
-                                    session.applyPreferencesToSubsystems()
-                                }
-                            ),
-                            in: 300...3000,
-                            step: 100
-                        )
+                    LabeledContent("Mic VAD Sensitivity Threshold") {
+                        HStack {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(session.preferences.localVoiceASR.vadSpeechThreshold) },
+                                    set: {
+                                        session.preferences.localVoiceASR.vadSpeechThreshold = LocalVoiceASRSettings.clampVadSpeechThreshold(Float($0))
+                                        session.applyPreferencesToSubsystems()
+                                    }
+                                ),
+                                in: 0.005...0.060,
+                                step: 0.001
+                            )
+                            .frame(width: 190)
+                            Text(String(format: "%.3f", session.preferences.localVoiceASR.vadSpeechThreshold))
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 48, alignment: .trailing)
+                        }
                     }
+
+                    LabeledContent("Pause Before Sending") {
+                        HStack {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(session.preferences.localVoiceASR.silenceCommitMs) },
+                                    set: {
+                                        let clamped = LocalVoiceASRSettings.clampSilenceCommitMs(Int($0))
+                                        session.preferences.localVoiceASR.silenceCommitMs = clamped
+                                        session.preferences.localVoiceASR.silenceCommitMilliseconds = clamped
+                                        session.applyPreferencesToSubsystems()
+                                    }
+                                ),
+                                in: 350...2500,
+                                step: 50
+                            )
+                            .frame(width: 190)
+                            Text("\(session.preferences.localVoiceASR.silenceCommitMs) ms")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 56, alignment: .trailing)
+                        }
+                    }
+
+                    Toggle("Fallback to Apple On-Device Speech if Qwen3-ASR is unavailable", isOn: $session.preferences.localVoiceASR.allowAppleOfflineFallback)
 
                     Toggle("Auto-start local qwen-asr server when microphone is clicked", isOn: $session.preferences.localVoiceASR.autoStartLocalServer)
                     Toggle("Speak replies locally (AVSpeechSynthesizer)", isOn: $session.preferences.localVoiceASR.speakReplies)
@@ -645,6 +674,30 @@ private struct ProvidersSettingsTab: View {
                         session.log.resetConnectionHealth()
                         loadKey()
                     }
+
+                    Menu("Add Preset…") {
+                        ForEach(ModelPreset.Category.allCases, id: \.self) { category in
+                            let categoryPresets = ModelPresetCatalog.all.filter { $0.category == category }
+                            if !categoryPresets.isEmpty {
+                                Section(Self.presetCategoryLabel(category)) {
+                                    ForEach(categoryPresets) { preset in
+                                        Button {
+                                            let profile = preset.makeProfile()
+                                            session.preferences.profiles.append(profile)
+                                            session.preferences.selectedProfileID = profile.id
+                                            session.log.resetConnectionHealth()
+                                            loadKey()
+                                        } label: {
+                                            Text("\(preset.title) · \(preset.model)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .help("Add a curated provider preset without replacing existing profiles")
 
                     Button {
                         let custom = EngineProfile(
@@ -863,6 +916,15 @@ private struct ProvidersSettingsTab: View {
 
     private func loadKey() {
         editingAPIKey = session.preferences.apiKey(for: session.preferences.selectedProfileID)
+    }
+
+    private static func presetCategoryLabel(_ category: ModelPreset.Category) -> String {
+        switch category {
+        case .localOffline: return "Local Offline"
+        case .freeCloud: return "Free Cloud"
+        case .byokCloud: return "BYOK"
+        case .realtimeVoice: return "Realtime Voice"
+        }
     }
 }
 

@@ -46,6 +46,7 @@ public struct MicrophoneReading: Sendable {
 public final class MicrophoneMeter: @unchecked Sendable {
     private let lock = NSLock()
     private var preset: BlossomTimingPreset = .standard
+    private var customSpeechThreshold: Float?
     private var envelope: Float = 0
     private var noiseFloor: Float = 0.004
     private var speaking: Bool = false
@@ -59,6 +60,20 @@ public final class MicrophoneMeter: @unchecked Sendable {
         lock.withLock {
             self.preset = preset
         }
+    }
+
+    public func setSpeechThreshold(_ threshold: Float?) {
+        lock.withLock {
+            guard let threshold else {
+                self.customSpeechThreshold = nil
+                return
+            }
+            self.customSpeechThreshold = LocalVoiceASRSettings.clampVadSpeechThreshold(threshold)
+        }
+    }
+
+    public static func effectiveSpeakingThreshold(baseThreshold: Float, assistantSpeaking: Bool) -> Float {
+        assistantSpeaking ? min(0.85, baseThreshold * 2.4) : baseThreshold
     }
 
     /// Raises the barge-in speech threshold while local TTS is playing so speaker output does not
@@ -96,9 +111,11 @@ public final class MicrophoneMeter: @unchecked Sendable {
                 envelope += (normalized - envelope) * preset.meterRelease
             }
 
-            let effectiveStartThreshold = assistantSpeaking
-                ? min(0.85, preset.speakingThreshold * 2.4)
-                : preset.speakingThreshold
+            let baseStartThreshold = customSpeechThreshold ?? preset.speakingThreshold
+            let effectiveStartThreshold = Self.effectiveSpeakingThreshold(
+                baseThreshold: baseStartThreshold,
+                assistantSpeaking: assistantSpeaking
+            )
             let effectiveIdleThreshold = assistantSpeaking
                 ? min(0.5, preset.idleThreshold * 2.0)
                 : preset.idleThreshold

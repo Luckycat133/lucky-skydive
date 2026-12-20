@@ -3,6 +3,12 @@ import Foundation
 import SkydiveSupport
 
 public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
+    public static let vadSpeechThresholdRange: ClosedRange<Float> = 0.004...0.08
+    public static let silenceCommitMsRange: ClosedRange<Int> = 350...2500
+    public static let defaultVadSpeechThreshold: Float = 0.015
+    public static let defaultSilenceCommitMs: Int = 850
+    public static let defaultAllowAppleOfflineFallback: Bool = true
+
     public var enabled: Bool
     public var baseURL: String
     public var model: String
@@ -10,6 +16,9 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
     public var silenceCommitMilliseconds: Int
     public var autoStartLocalServer: Bool
     public var speakReplies: Bool
+    public var vadSpeechThreshold: Float
+    public var silenceCommitMs: Int
+    public var allowAppleOfflineFallback: Bool
 
     public init(
         enabled: Bool = true,
@@ -18,7 +27,10 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         language: String = "auto",
         silenceCommitMilliseconds: Int = 850,
         autoStartLocalServer: Bool = true,
-        speakReplies: Bool = true
+        speakReplies: Bool = true,
+        vadSpeechThreshold: Float = Self.defaultVadSpeechThreshold,
+        silenceCommitMs: Int = Self.defaultSilenceCommitMs,
+        allowAppleOfflineFallback: Bool = Self.defaultAllowAppleOfflineFallback
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -27,6 +39,47 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.silenceCommitMilliseconds = silenceCommitMilliseconds
         self.autoStartLocalServer = autoStartLocalServer
         self.speakReplies = speakReplies
+        self.vadSpeechThreshold = Self.clampVadSpeechThreshold(vadSpeechThreshold)
+        self.silenceCommitMs = Self.clampSilenceCommitMs(silenceCommitMs)
+        self.allowAppleOfflineFallback = allowAppleOfflineFallback
+    }
+
+    public static func clampVadSpeechThreshold(_ value: Float) -> Float {
+        guard value.isFinite else { return defaultVadSpeechThreshold }
+        return min(vadSpeechThresholdRange.upperBound, max(vadSpeechThresholdRange.lowerBound, value))
+    }
+
+    public static func clampSilenceCommitMs(_ value: Int) -> Int {
+        min(silenceCommitMsRange.upperBound, max(silenceCommitMsRange.lowerBound, value))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case baseURL
+        case model
+        case language
+        case silenceCommitMilliseconds
+        case autoStartLocalServer
+        case speakReplies
+        case vadSpeechThreshold
+        case silenceCommitMs
+        case allowAppleOfflineFallback
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? "http://127.0.0.1:8990"
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? "0.6b"
+        self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "auto"
+        self.silenceCommitMilliseconds = try container.decodeIfPresent(Int.self, forKey: .silenceCommitMilliseconds) ?? 850
+        self.autoStartLocalServer = try container.decodeIfPresent(Bool.self, forKey: .autoStartLocalServer) ?? true
+        self.speakReplies = try container.decodeIfPresent(Bool.self, forKey: .speakReplies) ?? true
+        let rawThreshold = try container.decodeIfPresent(Float.self, forKey: .vadSpeechThreshold) ?? Self.defaultVadSpeechThreshold
+        self.vadSpeechThreshold = Self.clampVadSpeechThreshold(rawThreshold)
+        let rawSilence = try container.decodeIfPresent(Int.self, forKey: .silenceCommitMs) ?? Self.defaultSilenceCommitMs
+        self.silenceCommitMs = Self.clampSilenceCommitMs(rawSilence)
+        self.allowAppleOfflineFallback = try container.decodeIfPresent(Bool.self, forKey: .allowAppleOfflineFallback) ?? Self.defaultAllowAppleOfflineFallback
     }
 }
 

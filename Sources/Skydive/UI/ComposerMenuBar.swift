@@ -10,6 +10,7 @@ public final class ComposerMenuBarController: NSObject {
     private let onOpenSettings: () -> Void
     private let onOpenInspector: () -> Void
     private let onOpenNotes: () -> Void
+    private let onOpenHistory: () -> Void
     private let onOpenOnboarding: () -> Void
     private let onOpenPracticeLab: () -> Void
 
@@ -19,6 +20,7 @@ public final class ComposerMenuBarController: NSObject {
         onOpenSettings: @escaping () -> Void,
         onOpenInspector: @escaping () -> Void,
         onOpenNotes: @escaping () -> Void,
+        onOpenHistory: @escaping () -> Void = {},
         onOpenOnboarding: @escaping () -> Void,
         onOpenPracticeLab: @escaping () -> Void = {}
     ) {
@@ -27,6 +29,7 @@ public final class ComposerMenuBarController: NSObject {
         self.onOpenSettings = onOpenSettings
         self.onOpenInspector = onOpenInspector
         self.onOpenNotes = onOpenNotes
+        self.onOpenHistory = onOpenHistory
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenPracticeLab = onOpenPracticeLab
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -137,6 +140,11 @@ public final class ComposerMenuBarController: NSObject {
         notesItem.target = self
         menu.addItem(notesItem)
 
+        let historyItem = NSMenuItem(title: "History & Queue…", action: #selector(handleOpenHistory), keyEquivalent: "h")
+        historyItem.keyEquivalentModifierMask = [.command, .option]
+        historyItem.target = self
+        menu.addItem(historyItem)
+
         let practiceItem = NSMenuItem(title: "Practice Lab (7 Mini-Apps)…", action: #selector(handleOpenPracticeLab), keyEquivalent: "p")
         practiceItem.keyEquivalentModifierMask = [.command, .option]
         practiceItem.target = self
@@ -166,6 +174,7 @@ public final class ComposerMenuBarController: NSObject {
     @objc private func handleClearAnnotations() { session.clearAnnotations() }
     @objc private func handleOpenInspector() { onOpenInspector() }
     @objc private func handleOpenNotes() { onOpenNotes() }
+    @objc private func handleOpenHistory() { onOpenHistory() }
     @objc private func handleOpenPracticeLab() { onOpenPracticeLab() }
     @objc private func handleOpenOnboarding() { onOpenOnboarding() }
     @objc private func handleOpenSettings() { onOpenSettings() }

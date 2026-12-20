@@ -42,11 +42,14 @@ cd lucky-skydive
 ./scripts/doctor.sh
 ```
 
-### 2. 编译、测试并安装到 `~/Applications/Skydive.app`
+### 2. 编译、测试、安装或打包 DMG
 ```bash
 swift test
 ./scripts/bundle_app.sh --install
 open ~/Applications/Skydive.app
+
+# 可选：生成带 SHA-256 校验码的分发 DMG
+./scripts/package_dmg.sh
 ```
 
 > **签名提示**：为避免每次重新打包后 macOS 重复要求授予辅助功能 / 录屏权限，建议在「钥匙串访问」创建一张本地代码签名证书并通过环境变量 `SKYDIVE_SIGN_IDENTITY` 传入 `bundle_app.sh`。

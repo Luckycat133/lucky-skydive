@@ -282,4 +282,191 @@ public enum ModelCapabilityEmulator {
             .replacingOccurrences(of: " 。", with: "。")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Formats attachments for text-only Accessibility fallback mode so image attachments are
+    /// explicitly marked as omitted while text/file attachments remain preserved.
+    public static func formatAttachmentsForTextOnlyModel(_ attachments: [ComposerAttachment]) -> String {
+        guard !attachments.isEmpty else { return "" }
+        return attachments.map { attachment in
+            if attachment.kind == .image {
+                return "[Attached image: \(attachment.displayName) (\(attachment.formattedByteCount)) — omitted in text-only Accessibility mode]"
+            }
+            return VisionTurnClient.formatAttachedFileBlock(for: attachment)
+        }.joined(separator: "\n\n")
+    }
+
+    /// Extracts emulated tool-call payloads from OSS model text outputs, tolerating
+    /// `<tool_call>`, `<function_call>`, `[TOOL_CALL]` tags, nested fenced JSON, trailing
+    /// commas, stringified `arguments`, and `parameters` aliases.
+    public static func extractEmulatedToolCallPayloads(from text: String) -> [(name: String, arguments: [String: Any])] {
+        guard !text.isEmpty else { return [] }
+        let blocks = extractTaggedPayloads(from: text)
+        guard !blocks.isEmpty else { return [] }
+
+        var results: [(name: String, arguments: [String: Any])] = []
+        for rawBlock in blocks {
+            let normalized = stripFencesAndTrailingCommas(rawBlock)
+            guard let data = normalized.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) else {
+                continue
+            }
+            let items: [[String: Any]]
+            if let dict = parsed as? [String: Any] {
+                if let list = dict["tool_calls"] as? [[String: Any]] {
+                    items = list
+                } else {
+                    items = [dict]
+                }
+            } else if let arr = parsed as? [[String: Any]] {
+                items = arr
+            } else {
+                continue
+            }
+
+            for item in items {
+                if let fn = item["function"] as? [String: Any],
+                   let rawName = fn["name"] as? String {
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    let rawArgs = fn["arguments"] ?? fn["parameters"] ?? [:]
+                    results.append((name: name, arguments: decodeEmulatedArguments(rawArgs)))
+                } else if let rawName = (item["name"] as? String) ?? (item["tool"] as? String) {
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    let rawArgs = item["arguments"] ?? item["parameters"] ?? item["args"] ?? item["input"] ?? [:]
+                    results.append((name: name, arguments: decodeEmulatedArguments(rawArgs)))
+                }
+            }
+        }
+        return results
+    }
+
+    public struct TaggedBlock: Sendable {
+        public let fullRange: Range<String.Index>
+        public let innerPayload: String
+
+        public init(fullRange: Range<String.Index>, innerPayload: String) {
+            self.fullRange = fullRange
+            self.innerPayload = innerPayload
+        }
+    }
+
+    /// Scans `<tool_call>...</tool_call>`, `<function_call>...</function_call>`, and
+    /// `[TOOL_CALL]...[/TOOL_CALL]` blocks in document order using linear case-insensitive
+    /// `String.range(of:)` without backtracking regexes.
+    public static func scanTaggedBlocks(in text: String) -> [TaggedBlock] {
+        let tagPairs: [(open: String, close: String)] = [
+            ("<tool_call>", "</tool_call>"),
+            ("<function_call>", "</function_call>"),
+            ("[TOOL_CALL]", "[/TOOL_CALL]")
+        ]
+
+        var blocks: [TaggedBlock] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            var earliestMatch: (openRange: Range<String.Index>, closeTag: String)?
+            for pair in tagPairs {
+                guard let foundOpen = text.range(of: pair.open, options: .caseInsensitive, range: cursor..<text.endIndex) else {
+                    continue
+                }
+                if earliestMatch == nil || foundOpen.lowerBound < earliestMatch!.openRange.lowerBound {
+                    earliestMatch = (foundOpen, pair.close)
+                }
+            }
+
+            guard let match = earliestMatch else { break }
+            if let closeRange = text.range(of: match.closeTag, options: .caseInsensitive, range: match.openRange.upperBound..<text.endIndex) {
+                let payload = String(text[match.openRange.upperBound..<closeRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                blocks.append(TaggedBlock(
+                    fullRange: match.openRange.lowerBound..<closeRange.upperBound,
+                    innerPayload: payload
+                ))
+                cursor = closeRange.upperBound
+            } else {
+                cursor = match.openRange.upperBound
+            }
+        }
+        return blocks
+    }
+
+    private static func extractTaggedPayloads(from text: String) -> [String] {
+        scanTaggedBlocks(in: text)
+            .map(\.innerPayload)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func stripFencesAndTrailingCommas(_ raw: String) -> String {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = candidate.range(of: "```") {
+            let afterOpen = open.upperBound
+            let bodyStart: String.Index
+            if let nl = candidate[afterOpen...].firstIndex(of: "\n") {
+                bodyStart = candidate.index(after: nl)
+            } else {
+                bodyStart = afterOpen
+            }
+            if let close = candidate.range(of: "```", range: bodyStart..<candidate.endIndex) {
+                candidate = String(candidate[bodyStart..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let start = candidate.firstIndex(where: { $0 == "{" || $0 == "[" }),
+           let end = candidate.lastIndex(where: { $0 == "}" || $0 == "]" }),
+           start <= end {
+            candidate = String(candidate[start...end])
+        }
+        return removeTrailingCommasOutsideStrings(candidate)
+    }
+
+    private static func removeTrailingCommasOutsideStrings(_ json: String) -> String {
+        var out = ""
+        out.reserveCapacity(json.count)
+        var inString = false
+        var escaped = false
+        var idx = json.startIndex
+        while idx < json.endIndex {
+            let ch = json[idx]
+            if inString {
+                out.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else if ch == "\"" {
+                inString = true
+                out.append(ch)
+            } else if ch == "," {
+                var lookahead = json.index(after: idx)
+                while lookahead < json.endIndex && json[lookahead].isWhitespace {
+                    lookahead = json.index(after: lookahead)
+                }
+                if lookahead < json.endIndex && (json[lookahead] == "}" || json[lookahead] == "]") {
+                    // Omit trailing comma before closing brace/bracket.
+                } else {
+                    out.append(ch)
+                }
+            } else {
+                out.append(ch)
+            }
+            idx = json.index(after: idx)
+        }
+        return out
+    }
+
+    private static func decodeEmulatedArguments(_ raw: Any) -> [String: Any] {
+        if let dict = raw as? [String: Any] {
+            return dict
+        }
+        if let str = raw as? String {
+            let cleaned = stripFencesAndTrailingCommas(str)
+            if let data = cleaned.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return dict
+            }
+        }
+        return [:]
+    }
 }

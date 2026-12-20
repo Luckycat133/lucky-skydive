@@ -109,6 +109,7 @@ public final class DesktopSession {
     private let axInspector = UIElementTreeInspector()
     private let guardianClient = GuardianDecisionClient()
     let localASRClient = LocalQwenASRClient()
+    let appleSpeechRecognizer = AppleOfflineSpeechRecognizer()
     let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
     let localSpeaker = LocalVoiceSpeaker()
     private let metadataBuilder = PromptMetadataBuilder()
@@ -191,7 +192,8 @@ public final class DesktopSession {
         drawingOverlay.rasterSpeedMultiplier = preferences.drawingSpeedMultiplier
         cursorOverlay.treatment = preferences.cursorTreatment
         audioEngine.meter.updatePreset(preferences.blossomTiming)
-        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
+        audioEngine.meter.setSpeechThreshold(preferences.localVoiceASR.vadSpeechThreshold)
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
     }
 
     private func wireSubsystems() {
