@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import SkydiveSupport
+import SkydiveTransceiver
 import XCTest
 @testable import DesktopCapture
 
@@ -90,8 +91,8 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
     }
 
     func testVADSliderBoundsAndWAVFallbackPayloadEncoding() {
-        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.03), 0.03, accuracy: 0.0001)
-        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.45), 0.45, accuracy: 0.0001)
+        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.02), 0.02, accuracy: 0.0001)
+        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.35), 0.35, accuracy: 0.0001)
         XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(250), 250)
         XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(2000), 2000)
 
@@ -116,22 +117,28 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             return buf
         }
 
-        // Distant background chatter (~0.0056 RMS) must NOT trigger near-field VAD
-        let distantVoice = try makeSine(amplitude: 0.008)
+        // Let noise floor settle to realistic VPIO room ambience (~0.0014 RMS)
+        let ambience = try makeSine(amplitude: 0.002)
+        for _ in 0..<20 {
+            XCTAssertFalse(meter.process(buffer: ambience).isSpeaking)
+        }
+
+        // Faint distant background chatter (~0.0028 RMS) must NOT trigger near-field VAD
+        let distantVoice = try makeSine(amplitude: 0.004)
         for _ in 0..<10 {
             XCTAssertFalse(meter.process(buffer: distantVoice).isSpeaking, "Distant room voice must not trigger near-field VAD")
         }
 
-        // Near-field user speech (~0.05 RMS) triggers quickly
-        let nearSpeech = try makeSine(amplitude: 0.07)
+        // Normal Studio Display desk-distance speech (~0.012 RMS) triggers quickly
+        let nearSpeech = try makeSine(amplitude: 0.018)
         var started = false
-        for _ in 0..<3 {
+        for _ in 0..<4 {
             if meter.process(buffer: nearSpeech).isSpeaking {
                 started = true
                 break
             }
         }
-        XCTAssertTrue(started, "Near-field speech must trigger VAD immediately")
+        XCTAssertTrue(started, "Desk-distance Studio Display speech must trigger VAD immediately")
 
         // When user stops speaking, VAD must release within <= 6 buffers (~130ms), not > 20 buffers (~1s+)
         let silence = try makeSine(amplitude: 0.0)
@@ -144,6 +151,37 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         }
         XCTAssertGreaterThan(releaseFrames, 0)
         XCTAssertLessThanOrEqual(releaseFrames, 6, "Fast VAD should release within ~130ms instead of lagging behind visual envelope")
+    }
+
+    func testPictureCursorProjectionAndStaticSystemPromptSplit() {
+        let frame = CapturedFrame(
+            jpegData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            pictureSize: CGSize(width: 1024, height: 576),
+            displayBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            displayID: 1,
+            displayUUID: "test",
+            cursorLocation: CGPoint(x: 1280, y: 720)
+        )
+        let projected = VisionTurnClient.pictureCursorPoint(for: frame)
+        XCTAssertEqual(projected.x, 512, accuracy: 1.0)
+        XCTAssertEqual(projected.y, 288, accuracy: 1.0)
+
+        let dynamicCtx = SkydiveSystemPrompt.buildPerTurnDynamicContext(
+            runningAppsSummary: "- Gemini (com.google.GeminiMacOS)",
+            activeTasksSummary: "- Active #1: Quit and reopen Gemini",
+            turnMetadata: nil
+        )
+        XCTAssertTrue(dynamicCtx.contains("<running_apps_untrusted_data>"))
+        XCTAssertTrue(dynamicCtx.contains("com.google.GeminiMacOS"))
+        let blocks = VisionTurnClient.buildOpenAIUserContentBlocks(for: ConversationStepInput(
+            userPrompt: "重开 Gemini",
+            frame: frame,
+            accessibilityText: "App: Gemini",
+            dynamicContext: dynamicCtx
+        ))
+        let firstText = (blocks.first?["text"] as? String) ?? ""
+        XCTAssertTrue(firstText.contains("Cursor: (512, 288)"), "Cursor must be projected into picture pixel coordinates")
+        XCTAssertTrue(firstText.contains("<running_apps_untrusted_data>"), "Dynamic context must be appended to user turn")
     }
 
     func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {

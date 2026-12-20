@@ -477,11 +477,11 @@ private struct LocalMacSettingsTab: View {
                                         session.applyPreferencesToSubsystems()
                                     }
                                 ),
-                                in: 0.03...0.45,
-                                step: 0.01
+                                in: 0.02...0.35,
+                                step: 0.005
                             )
                             .frame(width: 190)
-                            Text(String(format: "%.2f", session.preferences.localVoiceASR.vadSpeechThreshold))
+                            Text(String(format: "%.3f", session.preferences.localVoiceASR.vadSpeechThreshold))
                                 .font(.caption.monospacedDigit())
                                 .frame(width: 48, alignment: .trailing)
                         }

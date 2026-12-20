@@ -73,19 +73,22 @@ public struct ConversationStepInput: Sendable {
     public let accessibilityText: String
     public let toolFeedback: [(callID: String, name: String, result: String)]
     public var attachments: [ComposerAttachment]
+    public let dynamicContext: String
 
     public init(
         userPrompt: String?,
         frame: CapturedFrame,
         accessibilityText: String,
         toolFeedback: [(callID: String, name: String, result: String)] = [],
-        attachments: [ComposerAttachment] = []
+        attachments: [ComposerAttachment] = [],
+        dynamicContext: String = ""
     ) {
         self.userPrompt = userPrompt
         self.frame = frame
         self.accessibilityText = accessibilityText
         self.toolFeedback = toolFeedback
         self.attachments = attachments
+        self.dynamicContext = dynamicContext
     }
 }
 
@@ -272,7 +275,8 @@ public actor VisionTurnClient {
                     frame: input.frame,
                     accessibilityText: input.accessibilityText,
                     toolFeedback: [],
-                    attachments: input.attachments
+                    attachments: input.attachments,
+                    dynamicContext: input.dynamicContext
                 )
             }
             pendingEmulatedToolResults.removeAll()
@@ -652,8 +656,23 @@ public actor VisionTurnClient {
         return "<attached_file name=\"\(escapedName)\">[Binary file: \(attachment.mimeType), \(attachment.formattedByteCount)\(pathSuffix)]</attached_file>"
     }
 
+    /// Projects the desktop cursor coordinate into picture pixel coordinates matching `Display: WxH`.
+    public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
+        let viewportSize = frame.primaryViewportSize
+        let bounds = frame.displayBounds
+        guard bounds.width > 0, bounds.height > 0, viewportSize.width > 0, viewportSize.height > 0 else {
+            return frame.cursorLocation
+        }
+        let normX = (frame.cursorLocation.x - bounds.minX) / bounds.width
+        let normY = (frame.cursorLocation.y - bounds.minY) / bounds.height
+        let clampedX = min(max(normX, 0), 1) * viewportSize.width
+        let clampedY = min(max(normY, 0), 1) * viewportSize.height
+        return CGPoint(x: clampedX.rounded(), y: clampedY.rounded())
+    }
+
     public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
         let viewportSize = input.frame.primaryViewportSize
+        let cursorPic = pictureCursorPoint(for: input.frame)
         var contentBlocks: [[String: Any]] = []
         var textHeader = ""
         if let prompt = input.userPrompt, !prompt.isEmpty {
@@ -666,10 +685,13 @@ public actor VisionTurnClient {
             textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
         }
         textHeader += """
-        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
+        Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))
         Accessibility context (all center=(x,y) coordinates are already in picture pixels 0..\(Int(viewportSize.width)), 0..\(Int(viewportSize.height))):
         \(input.accessibilityText)
         """
+        if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textHeader += "\n\n\(input.dynamicContext)"
+        }
         let imageDetail = max(viewportSize.width, viewportSize.height) > 1280 ? "high" : "auto"
         contentBlocks.append(["type": "text", "text": textHeader])
         contentBlocks.append([
@@ -719,7 +741,11 @@ public actor VisionTurnClient {
             textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
         }
         let viewportSize = input.frame.primaryViewportSize
-        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height))\n\(input.accessibilityText)"
+        let cursorPic = pictureCursorPoint(for: input.frame)
+        textHeader += "Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(cursorPic.x)), \(Int(cursorPic.y)))\n\(input.accessibilityText)"
+        if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textHeader += "\n\n\(input.dynamicContext)"
+        }
         userBlocks.append(["type": "text", "text": textHeader])
         userBlocks.append([
             "type": "image",

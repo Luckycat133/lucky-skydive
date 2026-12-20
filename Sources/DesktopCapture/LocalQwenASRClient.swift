@@ -3,9 +3,9 @@ import Foundation
 import SkydiveSupport
 
 public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
-    public static let vadSpeechThresholdRange: ClosedRange<Float> = 0.03...0.45
+    public static let vadSpeechThresholdRange: ClosedRange<Float> = 0.02...0.35
     public static let silenceCommitMsRange: ClosedRange<Int> = 250...2000
-    public static let defaultVadSpeechThreshold: Float = 0.14
+    public static let defaultVadSpeechThreshold: Float = 0.075
     public static let defaultSilenceCommitMs: Int = 450
     public static let defaultAllowAppleOfflineFallback: Bool = true
     public static let defaultEnableVoiceProcessing: Bool = true

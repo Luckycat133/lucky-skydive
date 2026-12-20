@@ -1117,6 +1117,8 @@ public final class DesktopSession {
                     queuedLines.isEmpty ? nil : queuedLines
                 ].compactMap { $0 }.joined(separator: "\n")
 
+                // Keep `systemPrompt` byte-identical across steps so local MLX (Songe) and cloud
+                // KV-cache prefix caching stay hot; place volatile apps/tasks/timing in `dynamicContext`.
                 let systemPrompt = SkydiveSystemPrompt.build(
                     pictureSize: frame.primaryViewportSize,
                     displayBounds: frame.displayBounds,
@@ -1124,9 +1126,14 @@ public final class DesktopSession {
                     symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
                     customInstructions: profile.customInstructions,
                     memorySummary: memoryText,
-                    activeTasksSummary: activeSummary,
+                    activeTasksSummary: "",
                     multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
+                    runningAppsSummary: "",
+                    turnMetadata: nil
+                )
+                let perTurnDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
                     runningAppsSummary: runningAppsSummary,
+                    activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
 
@@ -1144,7 +1151,8 @@ public final class DesktopSession {
                         frame: frame,
                         accessibilityText: axPresentation.text,
                         toolFeedback: pendingToolFeedback,
-                        attachments: stepAttachments
+                        attachments: stepAttachments,
+                        dynamicContext: perTurnDynamicContext
                     )
                 )
                 stepPrompt = nil

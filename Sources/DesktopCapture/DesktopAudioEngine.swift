@@ -26,8 +26,8 @@ public enum BlossomTimingPreset: String, Codable, CaseIterable, Sendable, Identi
         case .fasterReleaseAndFade: return 0.34
         }
     }
-    public var speakingThreshold: Float { 0.14 }
-    public var idleThreshold: Float { 0.075 }
+    public var speakingThreshold: Float { 0.075 }
+    public var idleThreshold: Float { 0.042 }
 }
 
 public struct MicrophoneReading: Sendable {
@@ -141,8 +141,10 @@ public final class MicrophoneMeter: @unchecked Sendable {
                 assistantSpeaking: echoGuardActive
             )
             let effectiveIdleThreshold = Self.effectiveIdleThreshold(startThreshold: effectiveStartThreshold)
-            // Near-field SNR gate: faint distant voices or low room hum cannot enter `speaking`
-            let minNearFieldRMS = max(noiseFloor * 2.2, 0.008)
+            // Near-field SNR gate tuned for Apple VPIO desk mics (e.g. Studio Display / AirPods):
+            // blocks steady room ambience (~0.0014 RMS) and faint distant voices (<0.0035 RMS),
+            // while reliably picking up normal conversational speech at 60–80cm desk distance.
+            let minNearFieldRMS = max(noiseFloor * 2.0, 0.0035)
 
             if speaking {
                 if vadLevel < effectiveIdleThreshold { speaking = false }
