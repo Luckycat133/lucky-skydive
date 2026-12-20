@@ -768,21 +768,25 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private func makeCGImage(pixelBuffer: CVPixelBuffer) -> CGImage? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        return ciContext.createCGImage(ciImage, from: ciImage.extent)
+        autoreleasepool {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            return ciContext.createCGImage(ciImage, from: ciImage.extent)
+        }
     }
 
     private func encodeJPEG(cgImage: CGImage, quality: Double) -> Data? {
-        let mutableData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return nil
+        autoreleasepool {
+            let mutableData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            let options: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: max(0.2, min(0.95, quality))
+            ]
+            CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return Data(referencing: mutableData)
         }
-        let options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: max(0.2, min(0.95, quality))
-        ]
-        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return mutableData as Data
     }
 }
 

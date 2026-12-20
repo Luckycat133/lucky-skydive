@@ -462,8 +462,8 @@ public final class SystemSettingsAccessCoordinator {
         return false
     }
 
-    /// Uses Apple's `/usr/bin/tccutil reset` to clear any stale ad-hoc `cdhash` entry for
-    /// Skydive's own bundle ID so the next drag-and-drop writes the persistent certificate requirement.
+    /// Resets a stale TCC entry for the current permission via `/usr/bin/tccutil` when requested
+    /// explicitly by the user from the recovery drawer (never invoked automatically).
     public func resetStaleTCCEntryForCurrentPermission() {
         guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return }
         let service: String
@@ -477,12 +477,17 @@ public final class SystemSettingsAccessCoordinator {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             process.arguments = ["reset", service, bundleID]
-            try? process.run()
-            process.waitUntilExit()
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                // Best-effort reset; ignore non-fatal launch failures.
+            }
             await MainActor.run { [weak self] in
-                self?.manager?.refresh()
-                self?.manager?.openSystemSettings(for: targetKind)
-                self?.activateSystemSettings()
+                guard let self else { return }
+                self.manager?.refresh()
+                self.manager?.openSystemSettings(for: targetKind)
+                self.activateSystemSettings()
             }
         }
     }

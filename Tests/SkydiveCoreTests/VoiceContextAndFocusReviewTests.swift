@@ -436,4 +436,50 @@ final class VoiceContextAndFocusReviewTests: XCTestCase {
         engine.stop()
         XCTAssertFalse(engine.isAudioEngineRunning)
     }
+
+    func testVisionTurnClientParsingAndScreenCaptureSettingsDefaults() throws {
+        let pictureSize = CGSize(width: 1280, height: 720)
+        let openAIPayload = Data(#"{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"<think>Inspecting dock</think>\n```skydive\nclick left 640,360\n```","tool_calls":[{"id":"call_1","type":"function","function":{"name":"click_mouse","arguments":"{\"x\":640,\"y\":360,\"button\":\"left\"}"}}]}}],"usage":{"prompt_tokens":120,"completion_tokens":34,"prompt_tokens_details":{"cached_tokens":40}}}"#.utf8)
+        let (parsed, rawMsg) = try VisionTurnClient.parseOpenAIChatCompletionResponse(
+            data: openAIPayload,
+            pictureSize: pictureSize,
+            latencyMs: 18.5,
+            effectiveModel: "fallback-model"
+        )
+        XCTAssertEqual(parsed.effectiveModel, "gpt-4o-mini")
+        XCTAssertEqual(parsed.reasoningText, "Inspecting dock")
+        XCTAssertEqual(parsed.inputTokens, 120)
+        XCTAssertEqual(parsed.outputTokens, 34)
+        XCTAssertEqual(parsed.cachedTokens, 40)
+        XCTAssertEqual(parsed.toolCalls.count, 1)
+        XCTAssertEqual(parsed.toolCalls.first?.id, "call_1")
+        XCTAssertEqual(parsed.toolCalls.first?.action, .click(button: .left, count: .single, point: CGPoint(x: 640, y: 360)))
+        XCTAssertTrue(parsed.inlineActions.isEmpty, "Native tool_calls should suppress duplicate inlineActions")
+        XCTAssertEqual(rawMsg["role"] as? String, "assistant")
+
+        let stopAction = VisionTurnClient.parseToolCallCompatible(
+            name: "task_complete",
+            arguments: ["summary": "Finished"],
+            pictureSize: pictureSize
+        )
+        XCTAssertEqual(stopAction, .stop(summary: "Finished"))
+
+        let split = VisionTurnClient.splitInlineThinkBlocks(from: "Before <think>hidden</think> After")
+        XCTAssertEqual(split.visible, "Before  After")
+        XCTAssertEqual(split.thinking, "hidden")
+
+        let defaults = ScreenCaptureSettings()
+        let legacyJSON = Data(#"{"fps":4.0,"maxDimension":1024}"#.utf8)
+        let decoded = try JSONDecoder().decode(ScreenCaptureSettings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.fps, 4.0)
+        XCTAssertEqual(decoded.maxDimension, 1024)
+        XCTAssertEqual(decoded.jpegQuality, defaults.jpegQuality)
+        XCTAssertEqual(decoded.includeSkydiveUI, defaults.includeSkydiveUI)
+        XCTAssertEqual(decoded.compositeCursor, defaults.compositeCursor)
+        XCTAssertEqual(decoded.includeMultiDisplayStrip, defaults.includeMultiDisplayStrip)
+        XCTAssertEqual(decoded.codec, defaults.codec)
+        XCTAssertEqual(decoded.exceptingWindowTitles, ScreenCaptureSettings.defaultExceptingWindowTitles)
+        XCTAssertNil(decoded.pinnedWindowID)
+        XCTAssertNil(decoded.pinnedWindowTitle)
+    }
 }
