@@ -11,21 +11,23 @@ public enum SetOfMarksAnnotator {
     public struct Mark: Equatable, Sendable {
         public let id: Int
         public let rect: CGRect
+        public let priority: Int
 
-        public init(id: Int, rect: CGRect) {
+        public init(id: Int, rect: CGRect, priority: Int = 0) {
             self.id = id
             self.rect = rect
+            self.priority = priority
         }
     }
 
     /// Annotates `jpegData` with up to `maxMarks` numbered `[id]` pill badges positioned at the
     /// top-left corner of each control without overlapping existing badges.
-    /// Returns the original `jpegData` unchanged if decoding fails or `marks` is empty.
+    /// Prioritizes high-priority labeled action controls (buttons/inputs) before unlabeled small icons.
     public static func annotate(
         jpegData: Data,
         marks: [Mark],
         jpegQuality: Double = 0.72,
-        maxMarks: Int = 36
+        maxMarks: Int = 48
     ) -> Data {
         guard !marks.isEmpty, maxMarks > 0 else { return jpegData }
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
@@ -37,17 +39,20 @@ public enum SetOfMarksAnnotator {
         let height = cgImage.height
         guard width > 0, height > 0 else { return jpegData }
 
-        // Prioritize smaller, clickable-sized controls over giant full-window containers
+        // Prioritize labeled interactive buttons/inputs first, then compact clickable controls over giant containers
         let eligible = marks
             .filter { m in
                 m.id > 0
                     && m.rect.width >= 10 && m.rect.height >= 10
-                    && m.rect.width < CGFloat(width) * 0.75
+                    && m.rect.width < CGFloat(width) * 0.78
                     && m.rect.height < CGFloat(height) * 0.65
                     && m.rect.maxX > 0 && m.rect.maxY > 0
                     && m.rect.minX < CGFloat(width) && m.rect.minY < CGFloat(height)
             }
             .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority > rhs.priority
+                }
                 let areaL = lhs.rect.width * lhs.rect.height
                 let areaR = rhs.rect.width * rhs.rect.height
                 if abs(areaL - areaR) > 120 {

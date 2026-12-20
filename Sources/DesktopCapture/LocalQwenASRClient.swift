@@ -250,16 +250,48 @@ public enum LocalVoiceCommitPolicy {
         return fillers.contains(trimmed)
     }
 
+    /// Recognizes explicit spoken approval/denial phrases when a Safety Guardian card is waiting.
+    public static func isVoiceApprovalCommand(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
+        let phrases: Set<String> = [
+            "确认", "允许", "同意", "可以", "好", "好的", "行", "继续", "批准", "执行", "点允许",
+            "yes", "ok", "okay", "approve", "allow", "confirm", "proceed", "go ahead"
+        ]
+        return phrases.contains(trimmed)
+    }
+
+    public static func isVoiceDenialCommand(_ raw: String) -> Bool {
+        let trimmed = raw
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
+        let phrases: Set<String> = [
+            "拒绝", "不允许", "不同意", "不行", "别点", "不要", "取消", "算了",
+            "no", "deny", "reject", "cancel", "don't", "dont", "stop"
+        ]
+        return phrases.contains(trimmed)
+    }
+
     /// Builds a compact domain-vocabulary hint for local Qwen3-ASR so macOS app names,
-    /// active window titles, and AI model names transcribe accurately instead of phonetic gibberish.
+    /// active window titles, learned user hotwords, and AI model names transcribe accurately.
     public static func buildASRContextPrompt(
         runningAppsSummary: String,
         activeWindowTitle: String?,
-        activeModelName: String
+        activeModelName: String,
+        learnedHotwords: [String] = []
     ) -> String {
         var terms: [String] = [
             "Skydive", "Antigravity", "Gemini", "Gemini Web Studio", "Claude", "Qwen", "OpenRouter"
         ]
+        for hw in learnedHotwords.prefix(18) {
+            let trimmed = hw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !terms.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                terms.append(trimmed)
+            }
+        }
         if !activeModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             terms.append(activeModelName.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -276,7 +308,7 @@ public enum LocalVoiceCommitPolicy {
                 terms.append(trimmed)
             }
         }
-        return String(terms.joined(separator: ", ").prefix(360))
+        return String(terms.joined(separator: ", ").prefix(420))
     }
 
     private static func normalizeForComparison(_ raw: String) -> String {
@@ -947,7 +979,12 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVA
         let uid = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            var stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            // Safety net: if AVSpeechSynthesizer finished all queued utterances, never leave `isSpeaking` stuck true
+            if stillActive && !synthesizer.isSpeaking && self.audioPlayer == nil {
+                self.activeUtteranceIDs.removeAll()
+                stillActive = false
+            }
             self.setSpeakingState(stillActive)
         }
     }
@@ -956,7 +993,11 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVA
         let uid = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            var stillActive = Self.applyUtteranceCompletion(completedID: uid, activeIDs: &self.activeUtteranceIDs)
+            if stillActive && !synthesizer.isSpeaking && self.audioPlayer == nil {
+                self.activeUtteranceIDs.removeAll()
+                stillActive = false
+            }
             self.setSpeakingState(stillActive)
         }
     }

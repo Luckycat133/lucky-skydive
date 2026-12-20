@@ -332,17 +332,20 @@ extension DesktopSession {
         }
 
         do {
+            let learnedHotwords = await adaptiveMemory.topHotwords(limit: 18)
             let asrContextPrompt = LocalVoiceCommitPolicy.buildASRContextPrompt(
                 runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary(),
                 activeWindowTitle: FocusTracker.captureCurrentFocus()?.windowTitle,
-                activeModelName: preferences.activeProfile.model
+                activeModelName: preferences.activeProfile.model,
+                learnedHotwords: learnedHotwords
             )
-            let transcript = try await localASRClient.transcribe(
+            let rawTranscript = try await localASRClient.transcribe(
                 pcm16Data: pcm16Data,
                 sampleRate: sampleRate,
                 settings: preferences.localVoiceASR,
                 contextPrompt: asrContextPrompt
             )
+            let transcript = await adaptiveMemory.applyASRCorrections(to: rawTranscript)
             let teardownValid = manualFlushTeardownGeneration.map {
                 teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
             } ?? true
@@ -422,7 +425,8 @@ extension DesktopSession {
                         title: "Qwen3-ASR unavailable — fell back to Apple On-Device Speech",
                         detail: "Primary error: \(error.localizedDescription)"
                     )
-                    let trimmed = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawFallback = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = await adaptiveMemory.applyASRCorrections(to: rawFallback)
                     commitFilteredLocalVoiceTranscript(trimmed, priorHeadline: priorHeadline)
                     return
                 } catch let fallbackError {

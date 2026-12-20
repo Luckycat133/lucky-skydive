@@ -210,6 +210,10 @@ public enum VFSCommandKind: Codable, Hashable, Sendable {
     case write(path: String, content: String)
     case append(path: String, content: String)
     case search(query: String)
+    case learnHotword(term: String)
+    case learnCorrection(misheard: String, replacement: String)
+    case learnAlias(phrase: String, target: String)
+    case learnWorkflow(trigger: String, appContext: String, steps: [String])
 }
 
 public enum TaskCommandKind: Codable, Hashable, Sendable {
@@ -685,6 +689,34 @@ public enum DesktopCommandParser {
             case "append": return .vfs(.append(path: path, content: content))
             case "list": return .vfs(.list(directory: path))
             case "search": return .vfs(.search(query: content))
+            case "learn_hotword":
+                let term = (arguments["term"] as? String) ?? content
+                guard !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return .vfs(.learnHotword(term: term))
+            case "learn_correction":
+                let misheard = (arguments["misheard"] as? String) ?? path
+                let replacement = (arguments["replacement"] as? String) ?? content
+                guard !misheard.isEmpty, !replacement.isEmpty else { return nil }
+                return .vfs(.learnCorrection(misheard: misheard, replacement: replacement))
+            case "learn_alias":
+                let phrase = (arguments["phrase"] as? String) ?? path
+                let target = (arguments["target"] as? String) ?? content
+                guard !phrase.isEmpty, !target.isEmpty else { return nil }
+                return .vfs(.learnAlias(phrase: phrase, target: target))
+            case "learn_workflow":
+                let trigger = (arguments["trigger"] as? String) ?? path
+                let appCtx = (arguments["app"] as? String) ?? ""
+                let steps: [String]
+                if let arr = arguments["steps"] as? [String], !arr.isEmpty {
+                    steps = arr
+                } else {
+                    steps = content
+                        .split(whereSeparator: { $0 == "\n" || $0 == "→" || $0 == ";" })
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                }
+                guard !trigger.isEmpty, !steps.isEmpty else { return nil }
+                return .vfs(.learnWorkflow(trigger: trigger, appContext: appCtx, steps: steps))
             default: return .vfs(.read(path: path))
             }
 

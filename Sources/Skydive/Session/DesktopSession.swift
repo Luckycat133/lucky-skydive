@@ -68,6 +68,8 @@ public final class DesktopSession {
     public var pausedTasks: [SessionTaskRecord] = []
     public var recentTasks: [SessionTaskRecord] = []
     public var savedNotes: [NoteFileRecord] = []
+    public var learnedKnowledge = LearnedKnowledgeSnapshot()
+    public let adaptiveMemory = AdaptiveMemoryStore()
     public var statusHeadline: String = "Ready"
     public var lastAssistantReply: String = ""
     public var noticeMessage: String?
@@ -149,8 +151,11 @@ public final class DesktopSession {
     var realtimeProvider: EngineProviderKind?
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
+    private var lastCompletedGoalPrompt: String = ""
+    private var lastAssistantAskedQuestionAt: Date = .distantPast
     private var latestAXContext: String = ""
     private var latestAXElementsByID: [Int: CGRect] = [:]
+    private var latestAXAppContext: String = ""
     private var lastTaskCompletedAt: Date?
     private var lastTaskEndedCleanly: Bool = true
     private var queuedTaskAttachments: [Int: [ComposerAttachment]] = [:]
@@ -665,6 +670,32 @@ public final class DesktopSession {
             promptHistory.append(text)
         }
 
+        // Hands-free voice/text approval or denial for an active Safety Guardian card
+        if pendingGuardianAssessment != nil {
+            if LocalVoiceCommitPolicy.isVoiceApprovalCommand(text) {
+                log.append(channel: .safety, title: "Approved Guardian check via \(source == .voice ? "voice" : "text")", detail: text)
+                approveGuardianAction()
+                return
+            }
+            if LocalVoiceCommitPolicy.isVoiceDenialCommand(text) {
+                log.append(channel: .safety, title: "Denied Guardian check via \(source == .voice ? "voice" : "text")", detail: text)
+                denyGuardianAction()
+                return
+            }
+        }
+
+        // Background self-learning: harvest domain hotwords & explicit user reference aliases
+        Task { [weak self] in
+            guard let self else { return }
+            await self.adaptiveMemory.harvestHotwords(from: text)
+            let learnedAliases = await self.adaptiveMemory.learnImplicitAliases(from: text)
+            if !learnedAliases.isEmpty {
+                await self.reloadLearnedKnowledge()
+                let desc = learnedAliases.map { "\($0.phrase) → \($0.target)" }.joined(separator: ", ")
+                self.log.append(channel: .system, title: "Auto-learned user alias", detail: desc)
+            }
+        }
+
         let attachmentDetail = Self.attachmentLogSummary(attachmentsSnapshot)
         let firstAttachmentThumb = attachmentsSnapshot.first(where: { $0.imageJPEGData != nil })?.imageJPEGData
 
@@ -1016,7 +1047,18 @@ public final class DesktopSession {
             log.append(channel: .system, title: "Returned focus to \(returnedTo)")
         }
         pendingIssueRecovery = nil
-        currentGoalPrompt = prompt
+        // Carry over the prior pending goal when the user gives a short confirmation reply
+        // (e.g. "确认。", "允许", "yes") right after Skydive asked a confirmation question.
+        var effectivePrompt = prompt
+        if existingTask == nil,
+           !lastCompletedGoalPrompt.isEmpty,
+           Date().timeIntervalSince(lastAssistantAskedQuestionAt) <= 120,
+           LocalVoiceCommitPolicy.isVoiceApprovalCommand(prompt) {
+            effectivePrompt = "User explicitly confirmed (\"\(prompt)\") to proceed with the pending goal: \(lastCompletedGoalPrompt). Carry out the previously requested action now."
+            lastAssistantAskedQuestionAt = .distantPast
+        }
+
+        currentGoalPrompt = effectivePrompt
         statusHeadline = prompt
         lastAssistantReply = ""
         desktopInput.resetCancellation()
@@ -1055,7 +1097,7 @@ public final class DesktopSession {
         activeRunTask = Task { [weak self] in
             guard let self else { return }
             await self.runVisionLoop(
-                prompt: prompt,
+                prompt: effectivePrompt,
                 profile: profile,
                 client: client,
                 existingTask: existingTask,
@@ -1193,6 +1235,9 @@ public final class DesktopSession {
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
                 latestAXElementsByID = axPresentation.elementsByID
+                if let appName = axPresentation.focus?.applicationName, !appName.isEmpty {
+                    latestAXAppContext = appName
+                }
                 let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
 
                 let currentFingerprint = ActionStallDetector.StateFingerprint(
@@ -1234,11 +1279,15 @@ public final class DesktopSession {
                     runningAppsSummary: "",
                     turnMetadata: nil
                 )
-                let perTurnDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
+                let learnedHint = await adaptiveMemory.matchingPromptContext(for: currentGoalPrompt)
+                let baseDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
                     runningAppsSummary: runningAppsSummary,
                     activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
+                let perTurnDynamicContext = learnedHint.isEmpty
+                    ? baseDynamicContext
+                    : (baseDynamicContext.isEmpty ? learnedHint : "\(baseDynamicContext)\n\n\(learnedHint)")
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
@@ -1249,7 +1298,13 @@ public final class DesktopSession {
                 }
                 let modelFrame: CapturedFrame
                 if preferences.captureSettings.enableSetOfMarks && !axPresentation.elementsByID.isEmpty {
-                    let marks = axPresentation.elementsByID.map { SetOfMarksAnnotator.Mark(id: $0.key, rect: $0.value) }
+                    let marks = axPresentation.elementsByID.map {
+                        SetOfMarksAnnotator.Mark(
+                            id: $0.key,
+                            rect: $0.value,
+                            priority: axPresentation.elementPrioritiesByID[$0.key] ?? 0
+                        )
+                    }
                     let annotatedJPEG = SetOfMarksAnnotator.annotate(
                         jpegData: frame.jpegData,
                         marks: marks,
@@ -1362,7 +1417,7 @@ public final class DesktopSession {
                     let fallbackSummary = !cleanAssistantText.isEmpty
                         ? cleanAssistantText
                         : (executedActionSummaries.isEmpty ? "Completed." : "Completed: \(executedActionSummaries.suffix(3).joined(separator: ", "))")
-                    await finishTaskSuccessfully(taskRec: taskRec, summary: fallbackSummary)
+                    await finishTaskSuccessfully(taskRec: taskRec, summary: fallbackSummary, executedSteps: executedActionSummaries)
                     return
                 }
 
@@ -1479,7 +1534,7 @@ public final class DesktopSession {
                         }
                         return "Completed."
                     }()
-                    await finishTaskSuccessfully(taskRec: taskRec, summary: resolvedSummary)
+                    await finishTaskSuccessfully(taskRec: taskRec, summary: resolvedSummary, executedSteps: executedActionSummaries)
                     return
                 }
 
@@ -1503,7 +1558,7 @@ public final class DesktopSession {
                 }
             }
 
-            await finishTaskSuccessfully(taskRec: taskRec, summary: "Reached step limit (\(profile.maxStepsPerTurn) steps).")
+            await finishTaskSuccessfully(taskRec: taskRec, summary: "Reached step limit (\(profile.maxStepsPerTurn) steps).", executedSteps: executedActionSummaries)
         } catch is CancellationError {
             // Handled by stop/interruption
         } catch let err as SkydiveError where err.localizedDescription == SkydiveError.cancelled.localizedDescription {
@@ -1545,11 +1600,16 @@ public final class DesktopSession {
                 )
             }
             activeTask = nil
+            lastTaskEndedCleanly = false
             await reloadTasksAndNotes()
         }
     }
 
-    private func finishTaskSuccessfully(taskRec: SessionTaskRecord?, summary: String) async {
+    private func finishTaskSuccessfully(
+        taskRec: SessionTaskRecord?,
+        summary: String,
+        executedSteps: [String] = []
+    ) async {
         desktopInput.releaseAllHeldInputs()
         physicalMonitor.isAgentOperating = false
         cursorOverlay.hide()
@@ -1562,6 +1622,26 @@ public final class DesktopSession {
                 await taskStore?.appendHistory(taskID: taskRec.id, role: "assistant", channel: "text", text: summary)
             }
         }
+        // Track confirmation questions so a follow-up "确认。" carries over the full pending goal
+        lastCompletedGoalPrompt = currentGoalPrompt
+        if summary.contains("?") || summary.contains("？") || summary.contains("确认") {
+            lastAssistantAskedQuestionAt = Date()
+        } else {
+            lastAssistantAskedQuestionAt = .distantPast
+        }
+
+        // Automatic episodic self-learning: distill reusable multi-step workflows & domain hotwords
+        if !executedSteps.isEmpty && !currentGoalPrompt.isEmpty {
+            await adaptiveMemory.recordWorkflow(
+                trigger: currentGoalPrompt,
+                appContext: latestAXAppContext,
+                steps: executedSteps
+            )
+        }
+        if !summary.isEmpty {
+            await adaptiveMemory.harvestHotwords(from: summary)
+        }
+
         activeTask = nil
         lastTaskCompletedAt = Date()
         lastTaskEndedCleanly = true
@@ -1994,12 +2074,37 @@ public final class DesktopSession {
                 let displayPath = $0.taskID == 0 ? $0.path : "task\($0.taskID)/\($0.path)"
                 return "\(displayPath): \($0.content.prefix(160))"
             }.joined(separator: "\n")
+
+        case .learnHotword(let term):
+            await adaptiveMemory.learnHotword(term)
+            await reloadLearnedKnowledge()
+            return "Learned ASR hotword: \(term)"
+
+        case .learnCorrection(let misheard, let replacement):
+            await adaptiveMemory.learnASRCorrection(misheard: misheard, replacement: replacement)
+            await reloadLearnedKnowledge()
+            return "Learned ASR correction: \"\(misheard)\" → \"\(replacement)\""
+
+        case .learnAlias(let phrase, let target):
+            await adaptiveMemory.learnAlias(phrase: phrase, target: target)
+            await reloadLearnedKnowledge()
+            return "Learned user alias: \"\(phrase)\" → \(target)"
+
+        case .learnWorkflow(let trigger, let appContext, let steps):
+            await adaptiveMemory.recordWorkflow(trigger: trigger, appContext: appContext, steps: steps)
+            await reloadLearnedKnowledge()
+            return "Learned workflow for \"\(trigger)\" (\(steps.count) steps)"
         }
     }
 
     // MARK: - Memory & Persistence Helpers
 
+    public func reloadLearnedKnowledge() async {
+        learnedKnowledge = await adaptiveMemory.currentSnapshot()
+    }
+
     public func reloadTasksAndNotes() async {
+        await reloadLearnedKnowledge()
         guard let taskStore else { return }
         let allTasks = await taskStore.listTasks(limit: 50)
         recentTasks = allTasks

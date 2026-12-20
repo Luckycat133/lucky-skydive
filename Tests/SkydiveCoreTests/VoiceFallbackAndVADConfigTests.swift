@@ -371,6 +371,70 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertTrue(decodedCap.enableSetOfMarks)
     }
 
+    func testAdaptiveMemoryStoreAutoLearningPersistenceAndVoiceApprovalCommands() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-adaptive-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = AdaptiveMemoryStore(directory: tmpDir)
+
+        // 1. Auto-harvest domain hotwords & apply phonetic ASR corrections
+        await store.harvestHotwords(from: "帮我看看 Antigravity 和 Gemini Web Studio 里的 GEMINI-4-NEON 日志")
+        let hotwords = await store.topHotwords()
+        XCTAssertTrue(hotwords.contains("Antigravity"))
+        XCTAssertTrue(hotwords.contains("Gemini Web Studio"))
+        XCTAssertTrue(hotwords.contains("GEMINI-4-NEON"))
+
+        await store.learnASRCorrection(misheard: "詹姆斯尼昂", replacement: "GEMINI-4-NEON")
+        let corrected = await store.applyASRCorrections(to: "查一下那个詹姆斯尼昂的失败请求")
+        XCTAssertEqual(corrected, "查一下那个GEMINI-4-NEON的失败请求")
+
+        // 2. Implicit Chinese & English user reference alias learning
+        let cnAliases = await store.learnImplicitAliases(from: "记住，以后我说工作室就是指 Gemini Web Studio")
+        XCTAssertEqual(cnAliases.count, 1)
+        XCTAssertEqual(cnAliases.first?.phrase, "工作室")
+        XCTAssertEqual(cnAliases.first?.target, "Gemini Web Studio")
+
+        let enAliases = await store.learnImplicitAliases(from: "When I say main editor I mean Antigravity")
+        XCTAssertEqual(enAliases.count, 1)
+        XCTAssertEqual(enAliases.first?.phrase, "main editor")
+        XCTAssertEqual(enAliases.first?.target, "Antigravity")
+
+        // 3. Automatic workflow distillation & similarity retrieval
+        await store.recordWorkflow(
+            trigger: "把 Gemini App 退出重进一下",
+            appContext: "Gemini",
+            steps: ["relaunchApp(\"Gemini\")"]
+        )
+        let hint = await store.matchingPromptContext(for: "帮我把工作室打开或者把 Gemini App 重进")
+        XCTAssertTrue(hint.contains("Gemini Web Studio"))
+        XCTAssertTrue(hint.contains("relaunchApp(\"Gemini\")"))
+
+        // 4. Persistence across reloads
+        let reloaded = AdaptiveMemoryStore(directory: tmpDir)
+        let snap = await reloaded.currentSnapshot()
+        XCTAssertEqual(snap.asrCorrections.count, 1)
+        XCTAssertGreaterThanOrEqual(snap.aliases.count, 2)
+        XCTAssertEqual(snap.workflows.count, 1)
+
+        // 5. memory_note self-learning tool parsing
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "memory_note", arguments: ["operation": "learn_alias", "phrase": "工作室", "target": "Gemini Web Studio"]),
+            .vfs(.learnAlias(phrase: "工作室", target: "Gemini Web Studio"))
+        )
+        XCTAssertEqual(
+            DesktopCommandParser.parseToolCall(name: "memory_note", arguments: ["operation": "learn_correction", "misheard": "詹姆斯尼昂", "replacement": "GEMINI-4-NEON"]),
+            .vfs(.learnCorrection(misheard: "詹姆斯尼昂", replacement: "GEMINI-4-NEON"))
+        )
+
+        // 6. Voice approval & denial commands for hands-free Guardian resolution
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceApprovalCommand("确认。"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceApprovalCommand("点允许"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceApprovalCommand("Approve"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceDenialCommand("不要"))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isVoiceDenialCommand("cancel"))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isVoiceApprovalCommand("帮我打开系统设置"))
+    }
+
     func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {
         let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 450)
         let bytesPerMs = 32

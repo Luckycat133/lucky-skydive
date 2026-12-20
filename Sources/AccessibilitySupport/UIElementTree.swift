@@ -40,17 +40,22 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
     /// Map of rendered Accessibility node `[id]` to its bounding rect (in picture pixels when
     /// `pictureMapping` is supplied, or desktop points otherwise) for direct `element_id` clicking.
     public let elementsByID: [Int: CGRect]
+    /// Priority score per `[id]` (2 = labeled interactive button/input, 1 = interactive control, 0 = container)
+    /// so Set-of-Marks badges always label key action buttons before unlabeled chrome.
+    public let elementPrioritiesByID: [Int: Int]
 
     public init(
         text: String,
         focus: FocusedAppSnapshot?,
         nodeCount: Int,
-        elementsByID: [Int: CGRect] = [:]
+        elementsByID: [Int: CGRect] = [:],
+        elementPrioritiesByID: [Int: Int] = [:]
     ) {
         self.text = text
         self.focus = focus
         self.nodeCount = nodeCount
         self.elementsByID = elementsByID
+        self.elementPrioritiesByID = elementPrioritiesByID
     }
 }
 
@@ -465,9 +470,17 @@ public final class UIElementTreeInspector {
         }
 
         var elementsByID: [Int: CGRect] = [:]
+        var elementPrioritiesByID: [Int: Int] = [:]
         if let root = pruned {
             lines.append("Elements:")
-            renderLines(node: root, indent: 0, pictureMapping: pictureMapping, into: &lines, elementsByID: &elementsByID)
+            renderLines(
+                node: root,
+                indent: 0,
+                pictureMapping: pictureMapping,
+                into: &lines,
+                elementsByID: &elementsByID,
+                prioritiesByID: &elementPrioritiesByID
+            )
         }
 
         var full = lines.joined(separator: "\n")
@@ -478,7 +491,8 @@ public final class UIElementTreeInspector {
             text: full,
             focus: focus,
             nodeCount: nextID - 1,
-            elementsByID: elementsByID
+            elementsByID: elementsByID,
+            elementPrioritiesByID: elementPrioritiesByID
         )
         if pictureMapping == nil {
             cache.store(presentation, for: cacheKey)
@@ -580,7 +594,8 @@ public final class UIElementTreeInspector {
         indent: Int,
         pictureMapping: AXPictureMapping?,
         into lines: inout [String],
-        elementsByID: inout [Int: CGRect]
+        elementsByID: inout [Int: CGRect],
+        prioritiesByID: inout [Int: Int]
     ) {
         let pad = String(repeating: "  ", count: min(indent, 6))
         var parts: [String] = ["[\(node.id)] \(node.role.replacingOccurrences(of: "AX", with: ""))"]
@@ -593,6 +608,17 @@ public final class UIElementTreeInspector {
         if let rawFrame = node.frame, rawFrame.width > 1, rawFrame.height > 1 {
             let f = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
             elementsByID[node.id] = f
+            let isActionRole = node.role.contains("Button") || node.role.contains("TextField") ||
+                node.role.contains("TextArea") || node.role.contains("CheckBox") ||
+                node.role.contains("MenuItem") || node.role.contains("Link") ||
+                node.role.contains("Tab") || node.role.contains("PopUp") || node.role.contains("Radio")
+            if isActionRole && (!node.title.isEmpty || node.isFocused) {
+                prioritiesByID[node.id] = 2
+            } else if isActionRole {
+                prioritiesByID[node.id] = 1
+            } else {
+                prioritiesByID[node.id] = 0
+            }
             parts.append("center=(\(Int(f.midX.rounded())),\(Int(f.midY.rounded()))) size=\(Int(f.width.rounded()))x\(Int(f.height.rounded()))")
         }
         if node.isFocused { parts.append("[FOCUSED]") }
@@ -600,7 +626,14 @@ public final class UIElementTreeInspector {
 
         lines.append(pad + parts.joined(separator: " "))
         for child in node.children {
-            renderLines(node: child, indent: indent + 1, pictureMapping: pictureMapping, into: &lines, elementsByID: &elementsByID)
+            renderLines(
+                node: child,
+                indent: indent + 1,
+                pictureMapping: pictureMapping,
+                into: &lines,
+                elementsByID: &elementsByID,
+                prioritiesByID: &prioritiesByID
+            )
         }
     }
 }
