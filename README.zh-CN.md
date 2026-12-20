@@ -49,7 +49,7 @@ swift test
 open ~/Applications/Skydive.app
 ```
 
-> **签名提示**：为避免每次重新打包后 macOS 重复要求授予辅助功能 / 录屏权限，建议在「钥匙串访问」创建一张本地代码签名证书并通过环境变量 `SKYDIVE_SIGN_IDENTITY` 传入 `bundle_app.sh`。
+> **签名提示**：为避免每次重新打包后 macOS 重复要求授予辅助功能 / 录屏权限，建议先运行 `./scripts/setup_local_signing_cert.sh` 创建本地签名证书；`bundle_app.sh` 默认 `auto` 会自动发现该证书，也可通过 `--sign <identity>` 或环境变量 `SKYDIVE_SIGN_IDENTITY` 显式指定。
 
 ### 3. 授予 macOS 权限
 首次运行请在「系统设置 → 隐私与安全性」中开启：

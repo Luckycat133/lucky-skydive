@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-15%2B%20%7C%20Liquid%20Glass%2026%2F27-0A84FF)](docs/ARCHITECTURE.md)
 
-An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal clean-room recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass with automatic macOS 14–15 fallback.
+An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal clean-room recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass with automatic fallback on macOS 15.
 
 > Independent clean-room open-source project — not affiliated with Apple or OpenAI. See [DISCLAIMER.md](DISCLAIMER.md).
 
@@ -73,7 +73,7 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
 | `DesktopControl` | 23 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
-| `Skydive` | Liquid Glass Composer (`GlassComposerView` + `ActivityPlatters`, `Controls`, `GuardianCard`), `GlassMicrophoneWaveform`, `DesktopSession` (+ `Actions`, `GuardedActions`, `MemoryAndCrop`, `VisionLoop`, `Voice` extensions) + `BorrowedFocusController` + `MacAppFocusController`, `ComposerFlightPhysics` (+ `DockArtwork`, `FlightCarrier`, `SubmittedInk`), `OnboardingPracticeLab` (+ `DuplicatesAndPoster`, `ExpenseAndCalendar`, `Flyer`, `PodcastFlyerVideo`, `VideoSearch`), `OnboardingWelcomeDemoStage` (+ `CADViewport`, `Overlays`), `SettingsWindow` (+ `RuntimeDiagnostics`, `Tabs`), `DesktopDrawingOverlay` (+ `DisplayBoard`, `DrawingCanvasView`, `GlassClosePanel`), 5 Metal shaders, Inspector, Notes (verified via `Tests/SkydiveCoreTests`, 113 tests across 13 suites) |
+| `Skydive` | Liquid Glass Composer (`GlassComposerView` + `ActivityPlatters`, `Controls`, `GuardianCard`), `GlassMicrophoneWaveform`, `DesktopSession` (+ `Actions`, `GuardedActions`, `MemoryAndCrop`, `VisionLoop`, `Voice` extensions) + `BorrowedFocusController` + `MacAppFocusController`, `ComposerFlightPhysics` (+ `DockArtwork`, `FlightCarrier`, `SubmittedInk`), `OnboardingPracticeLab` (+ `DuplicatesAndPoster`, `ExpenseAndCalendar`, `Flyer`, `PodcastFlyerVideo`, `VideoSearch`), `OnboardingWelcomeDemoStage` (+ `CADViewport`, `Overlays`), `SettingsWindow` (+ `RuntimeDiagnostics`, `Tabs`), `DesktopDrawingOverlay` (+ `DisplayBoard`, `DrawingCanvasView`, `GlassClosePanel`), 5 Metal shaders, Inspector, Notes (verified via `Tests/SkydiveCoreTests`, 118 tests across 15 test files) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control

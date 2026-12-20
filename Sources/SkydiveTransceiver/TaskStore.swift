@@ -387,29 +387,22 @@ public actor TaskStore {
 
     public func listNotes() -> [NoteFileRecord] {
         let sql = "SELECT task_id, path, content, updated_at FROM note_files ORDER BY task_id ASC, path ASC;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
-        var out: [NoteFileRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(NoteFileRecord(
-                taskID: Int(sqlite3_column_int64(stmt, 0)),
-                path: colText(stmt, 1),
-                content: colText(stmt, 2),
-                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
-            ))
-        }
-        return out
+        return fetchNotes(sql: sql, taskID: nil)
     }
 
     /// Notes scoped to a single task (`task_id = taskID`), ordered by path.
     public func listNotes(taskID: Int) -> [NoteFileRecord] {
         let sql = "SELECT task_id, path, content, updated_at FROM note_files WHERE task_id = ? ORDER BY path ASC;"
+        return fetchNotes(sql: sql, taskID: taskID)
+    }
+
+    private func fetchNotes(sql: String, taskID: Int?) -> [NoteFileRecord] {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(taskID))
+        if let taskID {
+            sqlite3_bind_int64(stmt, 1, Int64(taskID))
+        }
 
         var out: [NoteFileRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {

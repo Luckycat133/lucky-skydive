@@ -10,7 +10,7 @@
 - `Sources/DesktopCapture`: `ScreenCaptureKit` 实时画面采集与多屏缩略图合成、帧节律控制、`AVAudioEngine` 48kHz/16kHz 麦克风采集与语音频谱包络测量、本地 `AVAssetWriter` 会话录制。
 - `Sources/DesktopControl`: Skydive 完整动作模型与行指令/JSON 解析器、`CGEvent` 平滑光标/键盘/系统热键执行引擎、点击前确认 (`ClickPacing`)、全屏透明矢量与 Liquid Glass 标注叠层 (`DesktopDrawingOverlay`)、栅格墨迹播放 (`RasterInkSurface` / `InkMotion`)、独立动态 Agent 光标 (`SkydiveCursorOverlay`)。
 - `Sources/SkydiveTransceiver`: 多后端实时/流式引擎协议（OpenAI Realtime WebSocket、OpenAI 兼容 Vision/Chat、Gemini Live WebSocket、Anthropic Messages）、Skydive 系统提示词、高危操作安全守卫 (`SafetyGuardian`)、SQLite 任务与长期记忆存储 (`TaskStore`: `memory.md` / `preferences.md` / `task<N>/notes.md`)。
-- `Sources/Skydive`: 主应用入口、Blossom Liquid Glass Metal 着色器与视图、三态悬浮玻璃指令栏 (`GlassComposer` / `LauncherPanel`)、活动胶囊栈 (`ActivityPlatter` / `GuardianCard` / `ClickPausePill`)、全局物理输入监控与双击 `Escape` 急停 (`PhysicalInputMonitor`)、菜单栏、五页设置中心、实时通信日志与延迟检视器 (`WebSocketLogWindow`)、记忆笔记浏览器 (`SkydiveNotesWindow`)、引导向导 (`SkydiveOnboardingView` + `OnboardingWelcomeDemoStage+CADViewport` / `Overlays` + `OnboardingPracticeLab+ExpenseAndCalendar` / `DuplicatesAndPoster` / `PodcastFlyerVideo` + `ComposerFlightPhysics+FlightCarrier` / `SubmittedInk` + `DesktopSession+Actions` / `GuardedActions` / `MemoryAndCrop` / `VisionLoop` / `Voice`)。
+- `Sources/Skydive`: 主应用入口、Blossom Liquid Glass Metal 着色器与视图、三态悬浮玻璃指令栏 (`GlassComposer` / `LauncherPanel`)、活动胶囊栈 (`ActivityPlatter` / `GuardianCard` / `ClickPausePill`)、`GlassMicrophoneWaveform`、全局物理输入监控与双击 `Escape` 急停 (`PhysicalInputMonitor`)、焦点归还与切换 (`BorrowedFocusController` / `MacAppFocusController`)、菜单栏、五页设置中心、实时通信日志与延迟检视器 (`WebSocketLogWindow`)、记忆笔记浏览器 (`SkydiveNotesWindow`)、引导向导与扩展模块（详见 `docs/ARCHITECTURE.md`）。
 - `Sources/SkydiveHelper`: 后台常驻 LaunchAgent，通过 XPC 维护全局唤醒快捷键并在主程序未运行时按需拉起。
 
 ## 约定
