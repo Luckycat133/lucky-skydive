@@ -36,14 +36,130 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
     var iconTint: Color {
         switch self {
-        case .general: return .gray
-        case .thisMac: return Color(red: 53/255, green: 102/255, blue: 240/255)
-        case .voice: return .teal
-        case .recordings: return .red
-        case .appearance: return .cyan
-        case .models: return .purple
-        case .developer: return .orange
+        case .general: return Color(red: 0.45, green: 0.49, blue: 0.56)
+        case .thisMac: return Color(red: 0.22, green: 0.45, blue: 0.88)
+        case .voice: return Color(red: 0.14, green: 0.62, blue: 0.64)
+        case .recordings: return Color(red: 0.84, green: 0.30, blue: 0.34)
+        case .appearance: return Color(red: 0.20, green: 0.62, blue: 0.86)
+        case .models: return Color(red: 0.54, green: 0.38, blue: 0.84)
+        case .developer: return Color(red: 0.86, green: 0.50, blue: 0.20)
         }
+    }
+
+    var subtitleKey: String {
+        switch self {
+        case .general: return "sub.general"
+        case .thisMac: return "sub.thisMac"
+        case .voice: return "sub.voice"
+        case .recordings: return "sub.recordings"
+        case .appearance: return "sub.appearance"
+        case .models: return "sub.models"
+        case .developer: return "sub.developer"
+        }
+    }
+}
+
+private struct SettingsBrandHeader: View {
+    let activeModel: String
+    let isWorkingOrVoice: Bool
+
+    private var shortModel: String {
+        let trimmed = activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Default" }
+        let tail = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        return tail.count > 22 ? String(tail.prefix(21)) + "…" : tail
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 32, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .shadow(color: Color.black.opacity(0.12), radius: 3, y: 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Skydive")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isWorkingOrVoice ? Color.blue : Color.green.opacity(0.85))
+                        .frame(width: 6, height: 6)
+                    Text(shortModel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct SettingsPageHeader: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 36)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
+    }
+}
+
+private struct SettingsStatusPill: View {
+    let label: String
+    let value: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.05), in: Capsule())
     }
 }
 
@@ -64,59 +180,84 @@ struct SkydiveSettingsView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            List(selection: Binding<SettingsPage?>(
-                get: { activePage },
-                set: { newValue in
-                    if let newValue {
-                        selectedPage = newValue
+            VStack(spacing: 6) {
+                SettingsBrandHeader(
+                    activeModel: session.preferences.activeProfile.model,
+                    isWorkingOrVoice: session.runState == .working || session.runState == .connecting || session.isVoiceActive
+                )
+                .padding(.horizontal, 6)
+                .padding(.top, 6)
+
+                List(selection: Binding<SettingsPage?>(
+                    get: { activePage },
+                    set: { newValue in
+                        if let newValue {
+                            selectedPage = newValue
+                        }
+                    }
+                )) {
+                    ForEach(SettingsPage.allCases) { page in
+                        HStack(spacing: 10) {
+                            Image(systemName: page.icon)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    LinearGradient(
+                                        colors: [page.iconTint.opacity(0.95), page.iconTint.opacity(0.75)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                            Text(page.title(lang: lang))
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .padding(.vertical, 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel(page.title(lang: lang))
+                        .tag(page)
                     }
                 }
-            )) {
-                ForEach(SettingsPage.allCases) { page in
-                    HStack(spacing: 10) {
-                        Image(systemName: page.icon)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 24, height: 24)
-                            .background(page.iconTint.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        Text(page.title(lang: lang))
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .accessibilityLabel(page.title(lang: lang))
-                    .tag(page)
-                }
+                .listStyle(.sidebar)
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 235)
+            .navigationSplitViewColumnWidth(min: 192, ideal: 214, max: 242)
         } detail: {
-            Group {
-                switch activePage {
-                case .general:
-                    GeneralSettingsTab(
-                        session: session,
-                        onOpenOnboarding: onOpenOnboarding,
-                        showResetMemoryAlert: $showResetMemoryAlert
-                    )
-                case .thisMac:
-                    ThisMacSettingsTab(session: session)
-                case .voice:
-                    VoiceSettingsTab(session: session)
-                case .recordings:
-                    RecordingsSettingsTab(session: session)
-                case .appearance:
-                    AppearanceSettingsTab(session: session)
-                case .models:
-                    ModelsSettingsTab(session: session)
-                case .developer:
-                    DeveloperSettingsTab(session: session)
+            VStack(spacing: 0) {
+                SettingsPageHeader(
+                    icon: activePage.icon,
+                    tint: activePage.iconTint,
+                    title: activePage.title(lang: lang),
+                    subtitle: L10n.t(activePage.subtitleKey, lang: lang)
+                )
+
+                Group {
+                    switch activePage {
+                    case .general:
+                        GeneralSettingsTab(
+                            session: session,
+                            onOpenOnboarding: onOpenOnboarding,
+                            showResetMemoryAlert: $showResetMemoryAlert
+                        )
+                    case .thisMac:
+                        ThisMacSettingsTab(session: session)
+                    case .voice:
+                        VoiceSettingsTab(session: session)
+                    case .recordings:
+                        RecordingsSettingsTab(session: session)
+                    case .appearance:
+                        AppearanceSettingsTab(session: session)
+                    case .models:
+                        ModelsSettingsTab(session: session)
+                    case .developer:
+                        DeveloperSettingsTab(session: session)
+                    }
                 }
             }
             .navigationTitle(activePage.title(lang: lang))
         }
-        .frame(minWidth: 760, minHeight: 560)
+        .frame(minWidth: 780, minHeight: 560)
         .alert(L10n.t("alert.resetMemory.title", lang: lang), isPresented: $showResetMemoryAlert) {
             Button(L10n.t("btn.cancel", lang: lang), role: .cancel) {}
             Button(L10n.t("btn.reset", lang: lang), role: .destructive) {
@@ -140,6 +281,26 @@ private struct GeneralSettingsTab: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 8) {
+                    SettingsStatusPill(
+                        label: t("menu.model"),
+                        value: session.preferences.activeProfile.model,
+                        tint: Color(red: 0.54, green: 0.38, blue: 0.84)
+                    )
+                    SettingsStatusPill(
+                        label: t("pane.voice"),
+                        value: session.isVoiceActive ? t("status.voiceOn") : t("status.voiceOff"),
+                        tint: session.isVoiceActive ? .teal : .green
+                    )
+                    SettingsStatusPill(
+                        label: t("sec.safetySimple"),
+                        value: t("opt.safety.\(session.preferences.safetyStrictness.rawValue)"),
+                        tint: session.preferences.safetyStrictness == .off ? .orange : .blue
+                    )
+                }
+            }
+
             Section {
                 Picker(t("lbl.language"), selection: $session.preferences.appLanguage) {
                     ForEach(AppLanguage.allCases) { option in
@@ -190,6 +351,8 @@ private struct GeneralSettingsTab: View {
                 Label(t("sec.shortcuts"), systemImage: "command")
             } footer: {
                 Text(t("footer.shortcuts"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -204,6 +367,8 @@ private struct GeneralSettingsTab: View {
                 Label(t("sec.safetySimple"), systemImage: "hand.raised")
             } footer: {
                 Text(t("footer.safetySimple"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -424,6 +589,8 @@ private struct VoiceSettingsTab: View {
                 Label(t("sec.voiceMode"), systemImage: "mic.fill")
             } footer: {
                 Text(t("footer.wakeWord"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -682,6 +849,8 @@ private struct AppearanceSettingsTab: View {
                 Label(t("sec.appearance"), systemImage: "sparkles")
             } footer: {
                 Text(t("footer.cursorStyle"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -758,6 +927,29 @@ private struct ModelsSettingsTab: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.preferences.activeProfile.name)
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(session.preferences.activeProfile.model)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    SettingsStatusPill(
+                        label: t("lbl.coordSpace"),
+                        value: ModelCapabilityEmulator.preferredCoordinateSpace(forModel: session.preferences.activeProfile.model) == .norm1000 ? "NORM1000" : "Pixels",
+                        tint: .purple
+                    )
+                    SettingsStatusPill(
+                        label: t("menu.reasoning"),
+                        value: session.preferences.activeProfile.effectiveReasoningEffort.displayName,
+                        tint: .blue
+                    )
+                }
+            }
+
             Section {
                 HStack {
                     Picker(t("lbl.activeProfile"), selection: $session.preferences.selectedProfileID) {
@@ -943,6 +1135,8 @@ private struct ModelsSettingsTab: View {
                 Label(t("sec.customInstructions"), systemImage: "text.alignleft")
             } footer: {
                 Text(t("desc.customInstructions"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

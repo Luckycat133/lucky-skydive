@@ -15,15 +15,16 @@ An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / Swi
 
 ## Highlights
 
-- **Simulated Full-Duplex Voice + Native Realtime APIs**:
-  - Pair **any** non-realtime LLM with 100% free local **Qwen3-ASR** (`--idle-unload-minutes 10`) + automatic CJK/EN/JA/KO `LocalVoiceSpeaker` + echo-guarded `MicrophoneMeter` instant barge-in + live `GlassMicrophoneWaveform` + mid-batch steering interruption.
+- **Zero-Drift Click Grounding (`NORM1000` + `VisualTextSnapper`)**:
+  - Automatically switches Gemini & Qwen-VL families to their native `0..1000` normalized coordinate space (with matching `100..900` edge coordinate rulers) to eliminate 16:9 vertical stretch drift.
+  - Supports semantic label-assisted clicks (`click X Y "label"` / `click_mouse(target_text:)`) with **0 ms** multi-window macOS Accessibility lookup (including Electron `AXManualAccessibility`) + **~125 ms** pre-warmed, off-MainActor local-crop Apple Vision OCR with substring bounding-box snapping.
+- **Fast Line-Command Streaming Harness + Uncapped Autonomous Execution**:
+  - Opt-in Freefall-inspired pipelined SSE line-command mode (`fast_line_stream`) dispatching actions while the stream is still open, plus full OpenAI SSE streaming + live clause-by-clause TTS (`StreamingSpeechClauseBuffer`), local zero-LLM `InstantCommandRouter`, and **no artificial step caps** or silent `max_tokens` / resolution overrides.
+- **Non-Blocking Duplex Voice + Generic OpenAI-Compatible STT**:
+  - Pair **any** non-realtime LLM with any OpenAI-compatible `/v1/audio/transcriptions` speech-to-text endpoint (local **Qwen3-ASR**, `whisper.cpp`, Whisper API, or Apple on-device offline fallback) + Freefall noise-escape VAD + acoustic energy & hallucination gates + echo-guarded `MicrophoneMeter` barge-in + background steering without interrupting spoken replies.
   - Have an OpenAI or Gemini API key? Switch directly to native **OpenAI Realtime GA WebSocket** or **Google Gemini Live WebSocket**.
-- **Model-Agnostic OpenAI-Feature Emulation (`ModelCapabilityEmulator`)**:
-  - Automatic prompt-injected `<tool_call>` fallback for endpoints that reject native JSON `tools`.
-  - Prompt-level reasoning-effort emulation (`<think>` separation) for models without wire `reasoning_effort` / `thinking`.
-  - Automatic unit-normalized `[0..1]` coordinate adaptation, strict `:free`-only OpenRouter failover, and fast daily-quota reset-time diagnostics.
-- **Native macOS 26/27 Liquid Glass & 5 Runtime Metal Shaders**:
-  - 6-petal icy-cyan `BlossomSurface.metal`, `ParachuteCanopy.metal`, `DockMotionBlur.metal`, `ReceiptPaper.metal`, `SubmittedInk.metal`, bright 3-state Dock tile, crisp 6-petal Menu Bar template icon, `BorrowedFocusController` focus return, and native `focus_app` Space switching.
+- **Native macOS 26/27 Liquid Glass, 5 Runtime Metal Shaders & Full Localization**:
+  - 6-petal icy-cyan `BlossomSurface.metal`, `ParachuteCanopy.metal`, `DockMotionBlur.metal`, `ReceiptPaper.metal`, `SubmittedInk.metal`, bright 3-state Dock tile, crisp 6-petal Menu Bar template icon, full multi-language UI & menus (`English`, `简体中文`, `日本語`, `한국어`), calm Sky-style Settings, `BorrowedFocusController` focus return, and native `focus_app` Space switching.
 - **Defense-in-Depth Safety (`SafetyGuardian`)**:
   - Double-press `Escape` instant kill-switch, instant physical mouse/keyboard takeover, 0 ms Layer-1 rules, Smart Risk-Gated Layer-2 AI decision model, and owner-only `0600` credential storage.
 
@@ -73,10 +74,10 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `SkydiveSupport` | Global `CarbonHotKey`, XPC shortcut protocols, AVAS timestamps, `ComposerAttachment` queue, `SessionUsageSummary` |
 | `SkyPermissions` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion, `FolderGuidePanel`, matched-geometry flying transitions |
 | `AccessibilitySupport` | TTL-cached `AXTreeCache`, `AXUIElement` tree pruning, Secure Input detection, `WindowPinResolver` |
-| `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
-| `DesktopControl` | 16 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
-| `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
-| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings (with 1-click `ModelPresetCatalog` & live VAD sliders), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**120/120** unit tests) |
+| `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `SetOfMarksAnnotator` (with `NORM1000` / pixel rulers & `SecureFieldMask`), `VisualTextSnapper` (0 ms AX + pre-warmed local-crop Apple Vision OCR), `.inputRanDry`-safe `DesktopAudioEngine`, generic OpenAI-compatible STT client, `LocalVoiceSpeaker`, `DesktopRecording` |
+| `DesktopControl` | 17 actions (incl. `clickLabel`, `focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
+| `SkydiveTransceiver` | `VisionTurnClient` (true SSE streaming), `FastLineCommandProtocol`, `ConversationHistoryManager`, `ModelCapabilityEmulator` (`NORM1000` / `<tool_call>` / `<think>`), `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, `AdaptiveMemoryStore` |
+| `Skydive` | Liquid Glass Composer & Platters, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `InstantCommandRouter` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, localized Sky-style Settings (`en`/`zh-Hans`/`ja`/`ko`), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**143/143** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control

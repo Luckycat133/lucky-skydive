@@ -41,10 +41,8 @@ swift test
 ## 3. Local Model (Ollama / LM Studio / MLX) Is Slow or Shows "Slow connection"
 
 - Ensure your Base URL uses `http://127.0.0.1:<port>/v1` (or `localhost`).
-- Lucky Skydive automatically detects on-device local models and:
-  1. Scales screenshots to `1024 px / 0.62` JPEG (cutting 35B Apple Silicon MLX turn latency from ~31 s to ~18 s while keeping menu bar text readable).
-  2. Applies `.localModel` connection thresholds (`50 s` degraded / `95 s` slow).
-- If a dense toolbar button is small, the model can invoke `inspect_region` to zoom into that area at full clarity with an indexed `[rN]` Accessibility table.
+- Lucky Skydive respects your configured screenshot resolution in **Settings → Models** (lowering **Max Screenshot Dimension** to `1024 px` speeds up local MLX/Ollama VLMs without hidden overrides) and applies `.localModel` connection thresholds (`50 s` degraded / `95 s` slow).
+- For small sidebar or Electron buttons, Skydive automatically pairs `NORM1000` (`0..1000` native coordinates for Gemini/Qwen-VL) with `VisualTextSnapper` (0 ms AX lookup + ~125 ms local-crop Apple Vision OCR), and models can also invoke `inspect_region` for a 1:1 Retina crop + `[rN]` Accessibility table.
 
 ---
 
@@ -66,7 +64,7 @@ OpenRouter enforces an account-wide daily request cap on `:free` models (`free-m
 
 ## 6. Local Qwen3-ASR Voice Does Not Transcribe or Drops Audio
 
-- Verify `qwen-asr` is installed and reachable (`./scripts/doctor.sh` should show `REACHABLE (HTTP 405)` on `http://127.0.0.1:8990/v1/audio/transcriptions`), or enable **Auto-Start Local Qwen3-ASR Server** in **Settings → Local Mac**.
+- Configure any OpenAI-compatible `/v1/audio/transcriptions` endpoint in **Settings → Voice** (e.g. `qwen-asr`, `whisper.cpp`, or cloud Whisper with optional API key). For local `qwen-asr`, `./scripts/doctor.sh` should show `REACHABLE (HTTP 405)` on `http://127.0.0.1:8990/v1/audio/transcriptions`, or enable **Auto-Start Local Server** in **Settings → Voice**.
 - Grant **Microphone** permission to `~/Applications/Skydive.app` in **System Settings → Privacy & Security → Microphone**.
 - AirPods HFP (24 kHz) and USB mics (44.1 / 48 kHz) are automatically resampled to 16 kHz PCM16 with `.inputRanDry`-safe buffering.
 

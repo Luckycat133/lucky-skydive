@@ -14,7 +14,10 @@ This roadmap tracks our clean-room feature parity, cross-model compatibility goa
 - [x] Simulated Full-Duplex Voice (local `qwen-asr` + `LocalVoiceSpeaker` multi-language TTS + `2.4×` echo-guarded barge-in + mid-run voice steering)
 - [x] Native macOS Desktop Control (`click`, `type_text`, `hotkey`, `scroll`, `focus_app`, `inspect_region` Retina crop + AX ref indexing, on-screen annotations)
 - [x] Borrowed Focus Return (`BorrowedFocusController`), Double-`Escape` Hardware Emergency Stop, and Two-Layer `SafetyGuardian`
-- [x] macOS SwiftPM CI (`macos-15` Xcode 16 + local Xcode 26/27 compatibility, 100+ unit tests)
+- [x] macOS SwiftPM CI (`macos-15` Xcode 16 + local Xcode 26/27 compatibility, **143/143** unit tests)
+- [x] Zero-Drift Click Grounding (`NORM1000` auto-selected for Gemini/Qwen-VL + `VisualTextSnapper` 0 ms AX & ~125 ms pre-warmed local-crop Apple Vision OCR)
+- [x] Fast Line-Command Streaming Harness (`fast_line_stream`) + true OpenAI SSE + live clause-by-clause TTS + uncapped autonomous loop
+- [x] Full Multi-Language UI & Menus (`English`, `简体中文`, `日本語`, `한국어`) + Sky-style Settings + generic OpenAI-compatible STT (`/v1/audio/transcriptions`)
 
 ---
 
@@ -33,8 +36,9 @@ This roadmap tracks our clean-room feature parity, cross-model compatibility goa
 
 ### 3. Voice & Full-Duplex Ergonomics (`voice-duplex`)
 - [x] Apple on-device `SFSpeechRecognizer` offline fallback (`AppleOfflineSpeechRecognizer`) when local Qwen3-ASR is unavailable
-- [x] Configurable VAD sensitivity threshold (`0.005–0.060`) and silence commit window (`350–2500 ms`) sliders in Settings → Local Mac
-- [ ] Additional local ASR/TTS backends (`whisper.cpp` HTTP server, Kokoro / Piper)
+- [x] Configurable VAD sensitivity threshold and silence commit window sliders in **Settings → Voice**, plus acoustic energy & silence-hallucination gates
+- [x] Generic OpenAI-compatible `/v1/audio/transcriptions` STT support (works with `qwen-asr`, `whisper.cpp` HTTP server, Whisper API, etc., with custom model name & optional API key)
+- [ ] Additional local TTS backends (Kokoro / Piper)
 
 ### 4. Safety, Diagnostics & Packaging (`safety-guardian`)
 - [x] `scripts/doctor.sh` secret-free environment & endpoint self-check CLI

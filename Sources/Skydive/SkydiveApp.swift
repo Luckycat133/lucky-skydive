@@ -216,7 +216,16 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
             session: session,
             onOpenOnboarding: { [weak self] in self?.openOnboardingWindow() }
         )
-        let win = makeUtilityWindow(title: "Skydive Settings", rootView: view, size: NSSize(width: 740, height: 540))
+        let win = makeUtilityWindow(
+            title: "Skydive Settings",
+            rootView: view,
+            size: NSSize(width: 820, height: 600),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            titleVisibility: .hidden,
+            titlebarAppearsTransparent: true,
+            toolbarStyle: .unified
+        )
+        win.minSize = NSSize(width: 780, height: 560)
         settingsWindow = win
         bringWindowToActiveSpace(win)
     }
@@ -371,14 +380,25 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     @objc private func menuOpenPracticeLab() { openPracticeLabWindow() }
     @objc private func menuOpenOnboarding() { openOnboardingWindow() }
 
-    private func makeUtilityWindow<V: View>(title: String, rootView: V, size: NSSize) -> NSWindow {
+    private func makeUtilityWindow<V: View>(
+        title: String,
+        rootView: V,
+        size: NSSize,
+        styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable],
+        titleVisibility: NSWindow.TitleVisibility = .visible,
+        titlebarAppearsTransparent: Bool = false,
+        toolbarStyle: NSWindow.ToolbarStyle = .automatic
+    ) -> NSWindow {
         let win = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
         win.title = title
+        win.titleVisibility = titleVisibility
+        win.titlebarAppearsTransparent = titlebarAppearsTransparent
+        win.toolbarStyle = toolbarStyle
         win.isReleasedWhenClosed = false
         win.collectionBehavior.insert(.moveToActiveSpace)
         win.contentView = NSHostingView(rootView: rootView)

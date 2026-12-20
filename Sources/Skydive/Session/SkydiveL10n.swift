@@ -281,6 +281,53 @@ public enum L10n {
         "opt.cursorStyle.cua": ["en": "Agent Pointer", "zh-Hans": "代理指针", "ja": "エージェントポインタ", "ko": "에이전트 포인터"],
         "opt.cursorStyle.clickEffects": ["en": "Click Ripples", "zh-Hans": "点击波纹", "ja": "クリック波紋", "ko": "클릭 파문"],
         "opt.cursorStyle.black": ["en": "High-Contrast Black", "zh-Hans": "高对比黑色", "ja": "ハイコントラスト黒", "ko": "고대비 검정"],
-        "opt.cursorStyle.system": ["en": "System Default", "zh-Hans": "系统默认指针", "ja": "システム標準", "ko": "시스템 기본"]
+        "opt.cursorStyle.system": ["en": "System Default", "zh-Hans": "系统默认指针", "ja": "システム標準", "ko": "시스템 기본"],
+
+        // Settings status badges & page subtitles
+        "lbl.coordSpace": ["en": "Coordinates", "zh-Hans": "坐标系", "ja": "座標系", "ko": "좌표계"],
+        "status.voiceOn": ["en": "Voice On", "zh-Hans": "语音已开", "ja": "音声オン", "ko": "음성 켜짐"],
+        "status.voiceOff": ["en": "Voice Off", "zh-Hans": "语音未开", "ja": "音声オフ", "ko": "음성 꺼짐"],
+        "sub.general": [
+            "en": "Language, global shortcuts, safety confirmation, and data management",
+            "zh-Hans": "界面语言、全局快捷键、操作确认与数据管理",
+            "ja": "言語、ショートカット、操作確認、データ管理",
+            "ko": "언어, 단축키, 작업 확인 및 데이터 관리"
+        ],
+        "sub.thisMac": [
+            "en": "Display capture, pointer pacing, privacy masking, and macOS permissions",
+            "zh-Hans": "屏幕采集、指针速度、密码遮罩与 macOS 权限",
+            "ja": "画面キャプチャ、ポインタ速度、パスワード保護、macOS権限",
+            "ko": "화면 캡처, 포인터 속도, 암호 가리기 및 macOS 권한"
+        ],
+        "sub.voice": [
+            "en": "OpenAI-compatible speech-to-text, duplex wake word, and spoken replies",
+            "zh-Hans": "通用 OpenAI 兼容语音转写、双工唤醒与语音播报",
+            "ja": "OpenAI互換音声認識、デュプレックス起動、音声読み上げ",
+            "ko": "OpenAI 호환 음성 인식, 듀플렉스 호출 및 음성 응답"
+        ],
+        "sub.recordings": [
+            "en": "Optional local session screen recording and output format",
+            "zh-Hans": "可选的本地操作录屏、清晰度与保存目录",
+            "ja": "操作のローカル画面録画、品質、保存先",
+            "ko": "로컬 화면 녹화, 화질 및 저장 경로"
+        ],
+        "sub.appearance": [
+            "en": "Liquid Glass Blossom behavior, cursor style, and live desktop preview",
+            "zh-Hans": "液态玻璃花瓣交互、指针样式与实时桌面预览",
+            "ja": "Liquid Glass ブロッサム動作、カーソル、プレビュー",
+            "ko": "Liquid Glass 블로섬 동작, 커서 스타일 및 미리보기"
+        ],
+        "sub.models": [
+            "en": "Cloud or local vision models, presets, streaming harness, and safety reviewer",
+            "zh-Hans": "云端或本地视觉模型、预设配置、流式引擎与安全复核",
+            "ja": "クラウド/ローカルモデル、プリセット、ストリーミング、安全審査",
+            "ko": "클라우드/로컬 모델, 프리셋, 스트리밍 엔진 및 안전 검토"
+        ],
+        "sub.developer": [
+            "en": "Diagnostics, code signature, background helper, and inspector tools",
+            "zh-Hans": "诊断信息、代码签名状态、后台助手与调试工具",
+            "ja": "診断情報、コード署名、バックグラウンドヘルパー、デバッグ",
+            "ko": "진단 정보, 코드 서명, 백그라운드 헬퍼 및 디버그 도구"
+        ]
     ]
 }

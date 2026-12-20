@@ -532,7 +532,7 @@ struct GlassComposerView: View {
             .allowsHitTesting(false)
         } else if editorFocused {
             Capsule()
-                .strokeBorder(skydiveSkyRing.opacity(0.92), lineWidth: 2.0)
+                .strokeBorder(skydiveSkyRing.opacity(0.55), lineWidth: 1.25)
                 .allowsHitTesting(false)
         }
     }
@@ -716,7 +716,8 @@ struct GlassComposerView: View {
             }
         } label: {
             Image(nsImage: iconImage)
-                .frame(width: 24, height: 24)
+                .frame(width: 28, height: 28)
+                .background(Color.primary.opacity(0.05), in: Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -863,8 +864,8 @@ private struct FloatingTaskTitlePill: View {
             .lineLimit(1)
             .truncationMode(.tail)
             .titleShimmer(active: shimmering)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7.5)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .frame(maxWidth: 320)
             .clipShape(Capsule())
             .skydiveGlassCapsule(style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
@@ -1207,10 +1208,10 @@ struct GuardianCardView: View {
         }
         .padding(14)
         .frame(width: 404)
-        .skydiveGlassRoundedRect(cornerRadius: 20, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1.2)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.50), lineWidth: 1.1)
         )
         .shadow(color: Color.black.opacity(0.22), radius: 18, y: 8)
     }
@@ -1312,9 +1313,9 @@ struct GlassNoticePillView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 11)
         .frame(maxWidth: 440)
-        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.18), radius: 14, y: 5)
     }
 }
@@ -1553,12 +1554,13 @@ struct AssistantReplyPlatter: View {
                 .padding(.top, 2)
             Text(text)
                 .font(.system(size: 13))
+                .lineSpacing(2.5)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineLimit(5)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
@@ -1571,6 +1573,8 @@ struct AssistantReplyPlatter: View {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(copied ? .green : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .help(copied ? "Copied reply" : "Copy reply")
@@ -1579,14 +1583,16 @@ struct AssistantReplyPlatter: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(width: 420, alignment: .leading)
-        .skydiveGlassRoundedRect(cornerRadius: 18, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
+        .skydiveGlassRoundedRect(cornerRadius: 16, style: .regular, tint: Color(nsColor: .windowBackgroundColor).opacity(0.22))
         .shadow(color: Color.black.opacity(0.20), radius: 16, y: 6)
     }
 }
