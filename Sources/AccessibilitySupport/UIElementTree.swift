@@ -45,6 +45,43 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
     }
 }
 
+/// Projects macOS Accessibility frames (in global desktop points) into the active screenshot's
+/// picture pixel space (`0..pictureSize.width`, `0..pictureSize.height`) so models can click
+/// AX `center=(x,y)` coordinates directly without desktop-vs-picture scaling drift.
+public struct AXPictureMapping: Equatable, Hashable, Sendable {
+    public let displayBounds: CGRect
+    public let pictureSize: CGSize
+
+    public init(displayBounds: CGRect, pictureSize: CGSize) {
+        self.displayBounds = displayBounds
+        self.pictureSize = pictureSize
+    }
+
+    public func mapDesktopRect(_ rect: CGRect) -> CGRect {
+        guard displayBounds.width > 0, displayBounds.height > 0,
+              pictureSize.width > 0, pictureSize.height > 0 else {
+            return rect
+        }
+        let scaleX = pictureSize.width / displayBounds.width
+        let scaleY = pictureSize.height / displayBounds.height
+        return CGRect(
+            x: (rect.minX - displayBounds.minX) * scaleX,
+            y: (rect.minY - displayBounds.minY) * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        )
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(Int(displayBounds.minX.rounded()))
+        hasher.combine(Int(displayBounds.minY.rounded()))
+        hasher.combine(Int(displayBounds.width.rounded()))
+        hasher.combine(Int(displayBounds.height.rounded()))
+        hasher.combine(Int(pictureSize.width.rounded()))
+        hasher.combine(Int(pictureSize.height.rounded()))
+    }
+}
+
 // MARK: - AXTreeCache
 
 /// Composite key identifying the frontmost application and focused window for an AX tree snapshot.
@@ -375,7 +412,10 @@ public final class UIElementTreeInspector {
         cache.invalidate()
     }
 
-    public func captureFrontmostPresentation(forceRefresh: Bool = false) -> AccessibilityTreePresentation {
+    public func captureFrontmostPresentation(
+        forceRefresh: Bool = false,
+        pictureMapping: AXPictureMapping? = nil
+    ) -> AccessibilityTreePresentation {
         let focus = FocusTracker.captureCurrentFocus()
         guard let focus, AXIsProcessTrusted() else {
             cache.invalidate()
@@ -387,7 +427,7 @@ public final class UIElementTreeInspector {
         }
 
         let cacheKey = AXTreeCacheKey(focus: focus)
-        if !forceRefresh, let cached = cache.lookup(for: cacheKey) {
+        if !forceRefresh, pictureMapping == nil, let cached = cache.lookup(for: cacheKey) {
             return cached
         }
 
@@ -404,7 +444,8 @@ public final class UIElementTreeInspector {
         if let title = focus.windowTitle, !title.isEmpty {
             lines.append("Window: \(title)")
         }
-        if let frame = focus.windowFrame {
+        if let rawFrame = focus.windowFrame {
+            let frame = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
             lines.append("WindowFrame: \(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.maxX)),\(Int(frame.maxY))")
         }
         if let selected = focus.selectedText, !selected.isEmpty {
@@ -416,7 +457,7 @@ public final class UIElementTreeInspector {
 
         if let root = pruned {
             lines.append("Elements:")
-            renderLines(node: root, indent: 0, into: &lines)
+            renderLines(node: root, indent: 0, pictureMapping: pictureMapping, into: &lines)
         }
 
         var full = lines.joined(separator: "\n")
@@ -424,7 +465,9 @@ public final class UIElementTreeInspector {
             full = String(full.prefix(limits.maxCharacters)) + "\n... [truncated]"
         }
         let presentation = AccessibilityTreePresentation(text: full, focus: focus, nodeCount: nextID - 1)
-        cache.store(presentation, for: cacheKey)
+        if pictureMapping == nil {
+            cache.store(presentation, for: cacheKey)
+        }
         return presentation
     }
 
@@ -509,7 +552,12 @@ public final class UIElementTreeInspector {
         )
     }
 
-    private func renderLines(node: UIElementRenderNode, indent: Int, into lines: inout [String]) {
+    private func renderLines(
+        node: UIElementRenderNode,
+        indent: Int,
+        pictureMapping: AXPictureMapping?,
+        into lines: inout [String]
+    ) {
         let pad = String(repeating: "  ", count: min(indent, 6))
         var parts: [String] = ["[\(node.id)] \(node.role.replacingOccurrences(of: "AX", with: ""))"]
         if !node.title.isEmpty {
@@ -518,15 +566,16 @@ public final class UIElementTreeInspector {
         if let val = node.value, !val.isEmpty, val != node.title {
             parts.append("val=\"\(val.replacingOccurrences(of: "\n", with: " "))\"")
         }
-        if let f = node.frame, f.width > 1, f.height > 1 {
-            parts.append("@(\(Int(f.midX)),\(Int(f.midY)) \(Int(f.width))x\(Int(f.height)))")
+        if let rawFrame = node.frame, rawFrame.width > 1, rawFrame.height > 1 {
+            let f = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
+            parts.append("center=(\(Int(f.midX.rounded())),\(Int(f.midY.rounded()))) size=\(Int(f.width.rounded()))x\(Int(f.height.rounded()))")
         }
         if node.isFocused { parts.append("[FOCUSED]") }
         if !node.isEnabled { parts.append("[disabled]") }
 
         lines.append(pad + parts.joined(separator: " "))
         for child in node.children {
-            renderLines(node: child, indent: indent + 1, into: &lines)
+            renderLines(node: child, indent: indent + 1, pictureMapping: pictureMapping, into: &lines)
         }
     }
 }

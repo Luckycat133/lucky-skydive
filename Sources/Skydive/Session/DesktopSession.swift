@@ -1092,13 +1092,17 @@ public final class DesktopSession {
                     await store?.memoryPromptSummary() ?? ""
                 }()
 
+                let frame = try await capturedFrameTask
+                let axPictureMapping = AXPictureMapping(
+                    displayBounds: frame.displayBounds,
+                    pictureSize: frame.primaryViewportSize
+                )
                 let axPresentation = preferences.includeAccessibilityTree
-                    ? axInspector.captureFrontmostPresentation()
+                    ? axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
                     : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
                 latestAXContext = axPresentation.text
                 let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
 
-                let frame = try await capturedFrameTask
                 let memoryText = await memorySummaryTask
                 desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
                 attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
@@ -1883,11 +1887,17 @@ public final class DesktopSession {
             height: (clampedPictureRect.height / picSize.height) * displayBounds.height
         )
         let axElements = IndexedElementTable.captureForFrontmostApp(inRegion: desktopRegion, maxCount: 24)
-        let axTable = IndexedElementTable.format(elements: axElements, inRegion: desktopRegion, maxCount: 24)
+        let pictureMapping = AXPictureMapping(displayBounds: displayBounds, pictureSize: picSize)
+        let axTable = IndexedElementTable.format(
+            elements: axElements,
+            inRegion: desktopRegion,
+            pictureMapping: pictureMapping,
+            maxCount: 24
+        )
 
         var response = "Attached zoomed crop for picture region x=\(Int(clampedPictureRect.minX)), y=\(Int(clampedPictureRect.minY)), width=\(Int(clampedPictureRect.width)), height=\(Int(clampedPictureRect.height)) (image crop \(Int(clampedCrop.width))x\(Int(clampedCrop.height))px). All click coordinates remain in full-display picture space."
         if !axTable.isEmpty {
-            response += "\nInteractive Accessibility elements in region (desktop points):\n\(axTable)"
+            response += "\nInteractive Accessibility elements in region (picture pixels, click center directly):\n\(axTable)"
         }
         return response
     }

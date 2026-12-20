@@ -76,7 +76,7 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
 | `DesktopControl` | 16 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
-| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings (with 1-click `ModelPresetCatalog` & live VAD sliders), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**119/119** unit tests) |
+| `Skydive` | Liquid Glass Composer, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, Settings (with 1-click `ModelPresetCatalog` & live VAD sliders), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**120/120** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control

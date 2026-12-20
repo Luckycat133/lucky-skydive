@@ -667,7 +667,7 @@ public actor VisionTurnClient {
         }
         textHeader += """
         Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
-        Accessibility context:
+        Accessibility context (all center=(x,y) coordinates are already in picture pixels 0..\(Int(viewportSize.width)), 0..\(Int(viewportSize.height))):
         \(input.accessibilityText)
         """
         let imageDetail = max(viewportSize.width, viewportSize.height) > 1280 ? "high" : "auto"
