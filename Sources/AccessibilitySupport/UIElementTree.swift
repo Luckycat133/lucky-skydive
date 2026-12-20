@@ -294,6 +294,7 @@ public enum WindowPinResolver {
         now: Date = Date()
     ) -> [SkydiveWindowPin] {
         var results: [SkydiveWindowPin] = []
+        var bundleIDCache: [pid_t: String?] = [:]
         for entry in windowInfoList {
             guard let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
                   layer == 0 else {
@@ -318,7 +319,14 @@ public enum WindowPinResolver {
             }
             let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? "Unknown"
             let title = (entry[kCGWindowName as String] as? String) ?? ""
-            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            let bundleID: String?
+            if let cached = bundleIDCache[pid] {
+                bundleID = cached
+            } else {
+                let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                bundleIDCache[pid] = resolved
+                bundleID = resolved
+            }
             results.append(SkydiveWindowPin(
                 windowID: windowID,
                 ownerPID: pid,
@@ -453,11 +461,12 @@ public final class UIElementTreeInspector {
 
         var children: [UIElementRenderNode] = []
         if depth < limits.maxDepth, nextID <= limits.maxNodes {
-            var childrenRef: AnyObject?
+            var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let axChildren = childrenRef as? [AXUIElement] {
                 for child in axChildren.prefix(40) {
                     if nextID > limits.maxNodes { break }
+                    if CFEqual(child, element) { continue }
                     if let childNode = buildNode(element: child, focused: focused, depth: depth + 1, nextID: &nextID) {
                         children.append(childNode)
                     }

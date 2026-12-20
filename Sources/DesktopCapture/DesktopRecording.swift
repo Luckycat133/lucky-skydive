@@ -24,6 +24,12 @@ public final class DesktopRecording: @unchecked Sendable {
         }
     }
 
+    private static let fileNameDateFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
+        return formatter
+    }()
+
     private let queue = DispatchQueue(label: "com.skydive.capture.recording")
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
@@ -37,9 +43,7 @@ public final class DesktopRecording: @unchecked Sendable {
         let dir = URL(fileURLWithPath: configuration.directoryPath, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
-        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = Self.fileNameDateFormatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let url = dir.appendingPathComponent("Skydive-\(stamp).mp4")
 
         let assetWriter = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -75,7 +79,10 @@ public final class DesktopRecording: @unchecked Sendable {
         }
 
         guard assetWriter.startWriting() else {
-            throw assetWriter.error ?? SkydiveError.apple("Cannot open the movie file.")
+            let error = assetWriter.error ?? SkydiveError.apple("Cannot open the movie file.")
+            assetWriter.cancelWriting()
+            removePartialFileIfExists(at: url)
+            throw error
         }
 
         queue.sync {
@@ -90,8 +97,14 @@ public final class DesktopRecording: @unchecked Sendable {
 
     public func appendVideoSample(_ sampleBuffer: CMSampleBuffer) {
         queue.async { [weak self] in
-            guard let self, let writer = self.writer, writer.status == .writing,
-                  let videoInput = self.videoInput, videoInput.isReadyForMoreMediaData else { return }
+            guard let self, let writer = self.writer,
+                  let videoInput = self.videoInput else { return }
+
+            if writer.status == .failed {
+                self.cancelAndCleanupLocked(removeFile: true)
+                return
+            }
+            guard writer.status == .writing, videoInput.isReadyForMoreMediaData else { return }
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard pts.isValid else { return }
@@ -99,7 +112,9 @@ public final class DesktopRecording: @unchecked Sendable {
                 writer.startSession(atSourceTime: pts)
                 self.startedSession = true
             }
-            videoInput.append(sampleBuffer)
+            if !videoInput.append(sampleBuffer) || writer.status == .failed {
+                self.cancelAndCleanupLocked(removeFile: true)
+            }
         }
     }
 
@@ -111,6 +126,11 @@ public final class DesktopRecording: @unchecked Sendable {
                     return
                 }
                 let url = self.currentURL
+                if writer.status == .failed {
+                    self.cancelAndCleanupLocked(removeFile: true)
+                    continuation.resume(returning: nil)
+                    return
+                }
                 self.videoInput?.markAsFinished()
                 self.audioInput?.markAsFinished()
                 self.writer = nil
@@ -119,10 +139,34 @@ public final class DesktopRecording: @unchecked Sendable {
                 self.startedSession = false
                 self.currentURL = nil
 
-                writer.finishWriting {
-                    continuation.resume(returning: url)
+                writer.finishWriting { [weak self] in
+                    if writer.status == .failed {
+                        if let url {
+                            self?.removePartialFileIfExists(at: url)
+                        }
+                        continuation.resume(returning: nil)
+                    } else {
+                        continuation.resume(returning: url)
+                    }
                 }
             }
         }
+    }
+
+    private func cancelAndCleanupLocked(removeFile: Bool) {
+        let url = currentURL
+        writer?.cancelWriting()
+        writer = nil
+        videoInput = nil
+        audioInput = nil
+        startedSession = false
+        currentURL = nil
+        if removeFile, let url {
+            removePartialFileIfExists(at: url)
+        }
+    }
+
+    private func removePartialFileIfExists(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
     }
 }

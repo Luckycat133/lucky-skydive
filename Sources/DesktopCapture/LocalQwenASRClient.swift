@@ -212,9 +212,11 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
 /// enabling 100% local & free voice control paired with any text/vision LLM.
 public actor LocalQwenASRClient {
     private let session: URLSession
+    private let requestTimeoutSeconds: TimeInterval
     private var inFlightStartup: Task<Bool, Never>?
 
     public init(timeoutSeconds: TimeInterval = 45) {
+        self.requestTimeoutSeconds = timeoutSeconds
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = timeoutSeconds
         cfg.timeoutIntervalForResource = timeoutSeconds
@@ -318,6 +320,7 @@ public actor LocalQwenASRClient {
         let boundary = "SkydiveQwenASR-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = requestTimeoutSeconds
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = Self.buildMultipartBody(
             wavData: wavData,

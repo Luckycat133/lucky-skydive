@@ -156,9 +156,9 @@ public enum SessionDiagnosticsExporter {
                 id: entry.id.uuidString,
                 timestamp: entry.timestamp,
                 channel: entry.channel.rawValue,
-                title: SecretRedactor.redact(entry.title),
-                detail: SecretRedactor.redact(entry.detail),
-                rawPayload: entry.rawPayload.map(SecretRedactor.redact),
+                title: scrubDiagnosticsText(entry.title),
+                detail: scrubDiagnosticsText(entry.detail),
+                rawPayload: entry.rawPayload.map(scrubDiagnosticsText),
                 timing: entry.timing,
                 thumbnailBytes: entry.thumbnailJPEG?.count
             )
@@ -169,11 +169,11 @@ public enum SessionDiagnosticsExporter {
                 timestamp: turn.timestamp,
                 completedAt: turn.completedAt,
                 latencyMs: turn.latencyMs,
-                userPrompt: SecretRedactor.redact(turn.userPrompt),
-                assistantReply: SecretRedactor.redact(turn.assistantReply),
+                userPrompt: scrubDiagnosticsText(turn.userPrompt),
+                assistantReply: scrubDiagnosticsText(turn.assistantReply),
                 inputTokens: turn.inputTokens,
                 outputTokens: turn.outputTokens,
-                toolSummaries: turn.toolSummaries.map(SecretRedactor.redact),
+                toolSummaries: turn.toolSummaries.map(scrubDiagnosticsText),
                 thumbnailBytes: turn.thumbnailJPEG?.count
             )
         }
@@ -223,14 +223,27 @@ public enum SessionDiagnosticsExporter {
     public static func write(_ report: SessionDiagnosticsReport, to url: URL, format: Format? = nil) throws {
         let data = try encode(report, format: format ?? Format.inferred(from: url))
         try data.write(to: url, options: .atomic)
+        applyRestrictedPermissions(to: url)
     }
 
-    public static func suggestedFileName(for report: SessionDiagnosticsReport, format: Format = .jsonl) -> String {
+    private static let fileNameDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+
+    public static func suggestedFileName(for report: SessionDiagnosticsReport, format: Format = .jsonl) -> String {
         let short = String(report.sessionID.prefix(8)).uppercased()
-        return "Skydive-Diagnostics-\(short)-\(formatter.string(from: report.generatedAt)).\(format.fileExtension)"
+        return "Skydive-Diagnostics-\(short)-\(fileNameDateFormatter.string(from: report.generatedAt)).\(format.fileExtension)"
+    }
+
+    private static func scrubDiagnosticsText(_ text: String) -> String {
+        SessionLogEntry.scrubSensitiveText(text)
+    }
+
+    private static func applyRestrictedPermissions(to url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: url.path)
     }
 
     /// Presents an `NSSavePanel` (as a sheet when a window is available) and writes the report.
@@ -269,6 +282,7 @@ public enum SessionDiagnosticsExporter {
             let outcome: ExportOutcome
             do {
                 try data.write(to: url, options: .atomic)
+                applyRestrictedPermissions(to: url)
                 outcome = .saved(url)
             } catch {
                 outcome = .failed(error.localizedDescription)

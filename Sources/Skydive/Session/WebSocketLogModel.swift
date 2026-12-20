@@ -46,17 +46,37 @@ public struct SessionLogEntry: Identifiable, Hashable, Sendable {
         self.rawPayload = rawPayload
     }
 
+    private static let rawTimestampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        return formatter
+    }()
+
+    private static let sensitivePatterns: [NSRegularExpression] = [
+        #"Bearer\s+[A-Za-z0-9._~+/=-]+"#,
+        #"(api[_-]?key|x-api-key|authorization|token|password|secret)\s*[:=]\s*['\"]?[^\s,'\"&;]+['\"]?"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    public static func scrubSensitiveText(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var scrubbed = SecretRedactor.redact(text)
+        for regex in sensitivePatterns {
+            let range = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
+            scrubbed = regex.stringByReplacingMatches(in: scrubbed, range: range, withTemplate: "[REDACTED]")
+        }
+        return scrubbed
+    }
+
     /// Compact single-line JSON rendering used by the Inspector's Raw mode when no
     /// wire payload was captured. Thumbnail bytes are summarised, never inlined.
     public var rawRepresentation: String {
-        if let rawPayload, !rawPayload.isEmpty { return rawPayload }
+        if let rawPayload, !rawPayload.isEmpty { return Self.scrubSensitiveText(rawPayload) }
         var object: [String: Any] = [
             "id": id.uuidString,
-            "timestamp": ISO8601DateFormatter().string(from: timestamp),
+            "timestamp": Self.rawTimestampFormatter.string(from: timestamp),
             "channel": channel.rawValue,
-            "title": title
+            "title": Self.scrubSensitiveText(title)
         ]
-        if !detail.isEmpty { object["detail"] = detail }
+        if !detail.isEmpty { object["detail"] = Self.scrubSensitiveText(detail) }
         if let timing {
             object["timing"] = [
                 "id": timing.id,
@@ -227,6 +247,10 @@ public final class WebSocketLogModel {
 
     // MARK: Recording
 
+    public static func scrubSensitiveText(_ text: String) -> String {
+        SessionLogEntry.scrubSensitiveText(text)
+    }
+
     public func append(
         channel: SessionLogChannel,
         title: String,
@@ -237,11 +261,11 @@ public final class WebSocketLogModel {
     ) {
         let entry = SessionLogEntry(
             channel: channel,
-            title: title,
-            detail: detail,
+            title: Self.scrubSensitiveText(title),
+            detail: Self.scrubSensitiveText(detail),
             timing: timing,
             thumbnailJPEG: thumbnailJPEG,
-            rawPayload: rawPayload
+            rawPayload: rawPayload.map(Self.scrubSensitiveText)
         )
         entries.append(entry)
         if entries.count > Self.maxEntries {
