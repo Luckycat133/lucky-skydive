@@ -267,6 +267,10 @@ public final class DesktopSession {
             guard let self else { return }
             self.isAssistantSpeaking = speaking
             self.audioEngine.meter.setAssistantSpeaking(speaking)
+            if !speaking {
+                // Wipe any speaker reverb captured during TTS tail before resuming normal listening
+                self.utteranceAccumulator.reset()
+            }
         }
         audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking in
             guard let self else { return }
@@ -1181,8 +1185,9 @@ public final class DesktopSession {
                 if !cleanAssistantText.isEmpty {
                     lastAssistantReply = cleanAssistantText
                     // In simulated full-duplex local voice mode, speak brief intermediate replies aloud
-                    // while executing actions (interrupted instantly if the user barges in).
-                    if isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies && !plannedSummaries.isEmpty {
+                    // while executing actions (interrupted instantly if the user barges in, and skipped
+                    // if the user already steered while this turn was in flight).
+                    if isLocalVoiceMode && isVoiceActive && preferences.localVoiceASR.speakReplies && !plannedSummaries.isEmpty && !interruptedForLiveSteering && steeringMailbox.isEmpty {
                         localSpeaker.enqueue(cleanAssistantText)
                     }
                     log.append(

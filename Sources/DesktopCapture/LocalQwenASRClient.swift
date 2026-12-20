@@ -3,11 +3,12 @@ import Foundation
 import SkydiveSupport
 
 public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
-    public static let vadSpeechThresholdRange: ClosedRange<Float> = 0.004...0.08
-    public static let silenceCommitMsRange: ClosedRange<Int> = 350...2500
-    public static let defaultVadSpeechThreshold: Float = 0.015
-    public static let defaultSilenceCommitMs: Int = 850
+    public static let vadSpeechThresholdRange: ClosedRange<Float> = 0.03...0.45
+    public static let silenceCommitMsRange: ClosedRange<Int> = 250...2000
+    public static let defaultVadSpeechThreshold: Float = 0.14
+    public static let defaultSilenceCommitMs: Int = 450
     public static let defaultAllowAppleOfflineFallback: Bool = true
+    public static let defaultEnableVoiceProcessing: Bool = true
 
     public var enabled: Bool
     public var baseURL: String
@@ -19,18 +20,22 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
     public var vadSpeechThreshold: Float
     public var silenceCommitMs: Int
     public var allowAppleOfflineFallback: Bool
+    public var enableVoiceProcessing: Bool
+    public var wakeWord: String
 
     public init(
         enabled: Bool = true,
         baseURL: String = "http://127.0.0.1:8990",
         model: String = "0.6b",
         language: String = "auto",
-        silenceCommitMilliseconds: Int = 850,
+        silenceCommitMilliseconds: Int = 450,
         autoStartLocalServer: Bool = true,
         speakReplies: Bool = true,
         vadSpeechThreshold: Float = Self.defaultVadSpeechThreshold,
         silenceCommitMs: Int = Self.defaultSilenceCommitMs,
-        allowAppleOfflineFallback: Bool = Self.defaultAllowAppleOfflineFallback
+        allowAppleOfflineFallback: Bool = Self.defaultAllowAppleOfflineFallback,
+        enableVoiceProcessing: Bool = Self.defaultEnableVoiceProcessing,
+        wakeWord: String = ""
     ) {
         self.enabled = enabled
         self.baseURL = baseURL
@@ -42,6 +47,8 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.vadSpeechThreshold = Self.clampVadSpeechThreshold(vadSpeechThreshold)
         self.silenceCommitMs = Self.clampSilenceCommitMs(silenceCommitMs)
         self.allowAppleOfflineFallback = allowAppleOfflineFallback
+        self.enableVoiceProcessing = enableVoiceProcessing
+        self.wakeWord = wakeWord
     }
 
     public static func clampVadSpeechThreshold(_ value: Float) -> Float {
@@ -64,6 +71,8 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         case vadSpeechThreshold
         case silenceCommitMs
         case allowAppleOfflineFallback
+        case enableVoiceProcessing
+        case wakeWord
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,7 +81,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? "http://127.0.0.1:8990"
         self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? "0.6b"
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "auto"
-        self.silenceCommitMilliseconds = try container.decodeIfPresent(Int.self, forKey: .silenceCommitMilliseconds) ?? 850
+        self.silenceCommitMilliseconds = try container.decodeIfPresent(Int.self, forKey: .silenceCommitMilliseconds) ?? Self.defaultSilenceCommitMs
         self.autoStartLocalServer = try container.decodeIfPresent(Bool.self, forKey: .autoStartLocalServer) ?? true
         self.speakReplies = try container.decodeIfPresent(Bool.self, forKey: .speakReplies) ?? true
         let rawThreshold = try container.decodeIfPresent(Float.self, forKey: .vadSpeechThreshold) ?? Self.defaultVadSpeechThreshold
@@ -80,6 +89,8 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
         let rawSilence = try container.decodeIfPresent(Int.self, forKey: .silenceCommitMs) ?? Self.defaultSilenceCommitMs
         self.silenceCommitMs = Self.clampSilenceCommitMs(rawSilence)
         self.allowAppleOfflineFallback = try container.decodeIfPresent(Bool.self, forKey: .allowAppleOfflineFallback) ?? Self.defaultAllowAppleOfflineFallback
+        self.enableVoiceProcessing = try container.decodeIfPresent(Bool.self, forKey: .enableVoiceProcessing) ?? Self.defaultEnableVoiceProcessing
+        self.wakeWord = try container.decodeIfPresent(String.self, forKey: .wakeWord) ?? ""
     }
 }
 
@@ -122,6 +133,90 @@ public enum LocalVoiceCommitPolicy {
         ]
         return stopPhrases.contains(trimmed)
     }
+
+    /// Detects when the microphone captured Skydive's own recent TTS playback (speaker echo loop)
+    /// by checking normalized substring / bigram overlap within a 5-second window.
+    public static func isLikelySelfEcho(
+        transcript: String,
+        lastAssistantSpokenText: String,
+        secondsSinceAssistantSpoke: TimeInterval
+    ) -> Bool {
+        guard secondsSinceAssistantSpoke >= -0.5, secondsSinceAssistantSpoke <= 5.0 else { return false }
+        let normUser = normalizeForComparison(transcript)
+        let normAssistant = normalizeForComparison(lastAssistantSpokenText)
+        guard normUser.count >= 4, normAssistant.count >= 4 else { return false }
+        // Never suppress an explicit stop command
+        if isVoiceStopCommand(transcript) { return false }
+        if normAssistant.contains(normUser) { return true }
+
+        let userChars = Array(normUser)
+        if userChars.count >= 5 {
+            var matchedBigrams = 0
+            let totalBigrams = userChars.count - 1
+            for i in 0..<totalBigrams {
+                let bigram = String(userChars[i...i + 1])
+                if normAssistant.contains(bigram) {
+                    matchedBigrams += 1
+                }
+            }
+            return Double(matchedBigrams) / Double(totalBigrams) >= 0.58
+        }
+        return false
+    }
+
+    /// Optional wake-word / prefix gate for shared or noisy rooms.
+    /// When `wakeWord` is empty, all transcripts pass through untouched.
+    /// When `wakeWord` is set (comma-separated aliases supported, e.g. `"小天, Sky"`),
+    /// only utterances starting with a wake word (or explicit stop commands while working) pass.
+    public static func applyWakeWordFilter(
+        transcript: String,
+        wakeWord: String,
+        isWorking: Bool
+    ) -> String? {
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTranscript.isEmpty else { return nil }
+
+        let aliases = wakeWord
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == ";" || $0 == "；" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !aliases.isEmpty else { return trimmedTranscript }
+
+        if isWorking && isVoiceStopCommand(trimmedTranscript) {
+            return trimmedTranscript
+        }
+
+        // Strip common leading interjections/punctuation before checking wake word prefix
+        var candidate = trimmedTranscript.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let leadingFillers = ["哎", "诶", "喂", "嗯", "啊", "hey ", "hi ", "ok ", "okay "]
+        let lowerCand = candidate.lowercased()
+        for filler in leadingFillers {
+            if lowerCand.hasPrefix(filler) {
+                let dropped = String(candidate.dropFirst(filler.count))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !dropped.isEmpty {
+                    candidate = dropped
+                    break
+                }
+            }
+        }
+
+        let lowerCandidate = candidate.lowercased()
+        for alias in aliases {
+            let lowerAlias = alias.lowercased()
+            if lowerCandidate.hasPrefix(lowerAlias) {
+                let remainder = String(candidate.dropFirst(alias.count))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                return remainder.isEmpty ? nil : remainder
+            }
+        }
+        return nil
+    }
+
+    private static func normalizeForComparison(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics
+        return String(raw.lowercased().unicodeScalars.filter { allowed.contains($0) })
+    }
 }
 
 /// Encodes mono 16-bit signed little-endian PCM into standard RIFF/WAVE bytes in memory.
@@ -158,33 +253,38 @@ public enum WAVAudioEncoder {
     }
 }
 
-/// Voice Activity Detection utterance accumulator with 350ms pre-roll so leading syllables are preserved.
+/// Voice Activity Detection utterance accumulator with 250ms pre-roll, real voiced-speech gating,
+/// and trailing-silence trimming so Qwen3-ASR receives crisp audio immediately after speech ends.
 public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private let sampleRate: Int
     private let bytesPerMillisecond: Int
     private var silenceCommitMs: Int
     private let preRollLimitBytes: Int
-    private let minSpeechBytes: Int
+    private let minVoicedDurationMs: Double
+    private let trailingKeepBytes: Int
     private let maxUtteranceBytes: Int
 
     private var preRoll = Data()
     private var activeBuffer = Data()
     private var inSpeech = false
     private var silenceAccumulatedMs: Double = 0
+    private var voicedDurationMs: Double = 0
+    private var lastVoicedEndByteOffset: Int = 0
 
-    public init(sampleRate: Int = 16_000, silenceCommitMs: Int = 850) {
+    public init(sampleRate: Int = 16_000, silenceCommitMs: Int = LocalVoiceASRSettings.defaultSilenceCommitMs) {
         self.sampleRate = sampleRate
         self.bytesPerMillisecond = max(1, (sampleRate * 2) / 1000)
-        self.silenceCommitMs = max(300, min(3000, silenceCommitMs))
-        self.preRollLimitBytes = self.bytesPerMillisecond * 350
-        self.minSpeechBytes = self.bytesPerMillisecond * 280
+        self.silenceCommitMs = LocalVoiceASRSettings.clampSilenceCommitMs(silenceCommitMs)
+        self.preRollLimitBytes = self.bytesPerMillisecond * 250
+        self.minVoicedDurationMs = 200
+        self.trailingKeepBytes = self.bytesPerMillisecond * 150
         self.maxUtteranceBytes = self.bytesPerMillisecond * 30_000
     }
 
     public func updateSilenceCommitMs(_ ms: Int) {
         lock.withLock {
-            silenceCommitMs = max(300, min(3000, ms))
+            silenceCommitMs = LocalVoiceASRSettings.clampSilenceCommitMs(ms)
         }
     }
 
@@ -194,6 +294,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
             activeBuffer.removeAll(keepingCapacity: true)
             inSpeech = false
             silenceAccumulatedMs = 0
+            voicedDurationMs = 0
+            lastVoicedEndByteOffset = 0
         }
     }
 
@@ -208,6 +310,7 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 if !inSpeech {
                     inSpeech = true
                     silenceAccumulatedMs = 0
+                    voicedDurationMs = 0
                     activeBuffer.removeAll(keepingCapacity: true)
                     activeBuffer.append(preRoll)
                     preRoll.removeAll(keepingCapacity: true)
@@ -215,11 +318,15 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                     silenceAccumulatedMs = 0
                 }
                 activeBuffer.append(pcm16Chunk)
+                voicedDurationMs += chunkMs
+                lastVoicedEndByteOffset = activeBuffer.count
                 if activeBuffer.count >= maxUtteranceBytes {
                     let completed = activeBuffer
                     activeBuffer.removeAll(keepingCapacity: true)
                     inSpeech = false
                     silenceAccumulatedMs = 0
+                    voicedDurationMs = 0
+                    lastVoicedEndByteOffset = 0
                     return completed
                 }
                 return nil
@@ -229,11 +336,15 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 activeBuffer.append(pcm16Chunk)
                 silenceAccumulatedMs += chunkMs
                 if silenceAccumulatedMs >= Double(silenceCommitMs) {
-                    let completed = activeBuffer
+                    let hadEnoughSpeech = voicedDurationMs >= minVoicedDurationMs
+                    let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
+                    let completed = hadEnoughSpeech ? Data(activeBuffer.prefix(keepEnd)) : nil
                     activeBuffer.removeAll(keepingCapacity: true)
                     inSpeech = false
                     silenceAccumulatedMs = 0
-                    return completed.count >= minSpeechBytes ? completed : nil
+                    voicedDurationMs = 0
+                    lastVoicedEndByteOffset = 0
+                    return completed
                 }
                 return nil
             } else {
@@ -254,9 +365,12 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 preRoll.removeAll(keepingCapacity: true)
                 inSpeech = false
                 silenceAccumulatedMs = 0
+                voicedDurationMs = 0
+                lastVoicedEndByteOffset = 0
             }
-            guard inSpeech, activeBuffer.count >= minSpeechBytes else { return nil }
-            return activeBuffer
+            guard inSpeech, voicedDurationMs >= 160 else { return nil }
+            let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
+            return Data(activeBuffer.prefix(keepEnd))
         }
     }
 }
@@ -528,11 +642,17 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         return AVSpeechSynthesisVoice(language: languageCode)
     }
 
+    /// Tracks recently spoken assistant text and timestamp for speaker-echo rejection.
+    public private(set) var lastSpokenText: String = ""
+    public private(set) var lastSpokeAt: Date = .distantPast
+
     /// Speaks immediately (cancelling any prior utterance).
     public func speak(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
         stop()
+        lastSpokenText = trimmed
+        lastSpokeAt = Date()
         let utterance = makeUtterance(for: trimmed)
         activeUtteranceIDs.insert(ObjectIdentifier(utterance))
         setSpeakingState(true)
@@ -543,6 +663,8 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     public func enqueue(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
+        lastSpokenText = trimmed
+        lastSpokeAt = Date()
         let utterance = makeUtterance(for: trimmed)
         activeUtteranceIDs.insert(ObjectIdentifier(utterance))
         setSpeakingState(true)
@@ -576,6 +698,9 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     private func setSpeakingState(_ speaking: Bool) {
         guard isSpeaking != speaking else { return }
         isSpeaking = speaking
+        if !speaking {
+            lastSpokeAt = Date()
+        }
         onSpeakingStateChanged?(speaking)
     }
 

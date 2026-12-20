@@ -467,7 +467,7 @@ private struct LocalMacSettingsTab: View {
                         Text("English (en)").tag("en")
                     }
 
-                    LabeledContent("Mic VAD Sensitivity Threshold") {
+                    LabeledContent("Near-Field Voice Threshold") {
                         HStack {
                             Slider(
                                 value: Binding(
@@ -477,11 +477,11 @@ private struct LocalMacSettingsTab: View {
                                         session.applyPreferencesToSubsystems()
                                     }
                                 ),
-                                in: 0.005...0.060,
-                                step: 0.001
+                                in: 0.03...0.45,
+                                step: 0.01
                             )
                             .frame(width: 190)
-                            Text(String(format: "%.3f", session.preferences.localVoiceASR.vadSpeechThreshold))
+                            Text(String(format: "%.2f", session.preferences.localVoiceASR.vadSpeechThreshold))
                                 .font(.caption.monospacedDigit())
                                 .frame(width: 48, alignment: .trailing)
                         }
@@ -499,7 +499,7 @@ private struct LocalMacSettingsTab: View {
                                         session.applyPreferencesToSubsystems()
                                     }
                                 ),
-                                in: 350...2500,
+                                in: 250...2000,
                                 step: 50
                             )
                             .frame(width: 190)
@@ -508,6 +508,14 @@ private struct LocalMacSettingsTab: View {
                                 .frame(width: 56, alignment: .trailing)
                         }
                     }
+
+                    Toggle("Apple Voice Isolation & Echo Cancellation (VPIO)", isOn: $session.preferences.localVoiceASR.enableVoiceProcessing)
+
+                    TextField(
+                        "Wake Word Filter (Optional)",
+                        text: $session.preferences.localVoiceASR.wakeWord,
+                        prompt: Text("Blank = hands-free · e.g. 小天, Sky")
+                    )
 
                     Toggle("Fallback to Apple On-Device Speech if Qwen3-ASR is unavailable", isOn: $session.preferences.localVoiceASR.allowAppleOfflineFallback)
 

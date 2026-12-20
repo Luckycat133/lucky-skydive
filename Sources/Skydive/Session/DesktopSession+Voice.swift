@@ -142,7 +142,10 @@ extension DesktopSession {
                     runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary()
                 )
 
-                try self.audioEngine.start(targetSampleRate: profile.provider.audioSampleRate)
+                try self.audioEngine.start(
+                    targetSampleRate: profile.provider.audioSampleRate,
+                    enableVoiceProcessing: self.preferences.localVoiceASR.enableVoiceProcessing
+                )
                 try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
                     Task { @MainActor in
                         self?.handleRealtimeEvent(event)
@@ -176,11 +179,16 @@ extension DesktopSession {
         noticeMessage = nil
 
         do {
-            try audioEngine.start(targetSampleRate: 16_000, enablePlayback: false)
+            try audioEngine.start(
+                targetSampleRate: 16_000,
+                enablePlayback: false,
+                enableVoiceProcessing: preferences.localVoiceASR.enableVoiceProcessing
+            )
+            let vpioLabel = audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
             log.append(
                 channel: .system,
                 title: "Local Qwen3-ASR voice listening",
-                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)"
+                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)\(vpioLabel)"
             )
         } catch {
             stopVoiceMode(playSound: false)
@@ -241,6 +249,57 @@ extension DesktopSession {
         )
     }
 
+    /// Applies speaker-echo rejection and optional wake-word gating before submitting a local voice transcript.
+    func commitFilteredLocalVoiceTranscript(_ rawTranscript: String, priorHeadline: String) {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        func restoreIdleHeadline() {
+            if isVoiceActive && runState != .working {
+                statusHeadline = "Listening (Qwen3-ASR)…"
+            } else if runState == .working {
+                statusHeadline = priorHeadline
+            }
+        }
+        guard !trimmed.isEmpty else {
+            restoreIdleHeadline()
+            return
+        }
+
+        let secondsSinceTTS = localSpeaker.isSpeaking
+            ? 0
+            : Date().timeIntervalSince(localSpeaker.lastSpokeAt)
+        if LocalVoiceCommitPolicy.isLikelySelfEcho(
+            transcript: trimmed,
+            lastAssistantSpokenText: localSpeaker.lastSpokenText,
+            secondsSinceAssistantSpoke: secondsSinceTTS
+        ) {
+            log.append(
+                channel: .system,
+                title: "Ignored speaker echo",
+                detail: "Filtered recent TTS playback: “\(trimmed)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
+        let wakeWord = preferences.localVoiceASR.wakeWord
+        guard let filtered = LocalVoiceCommitPolicy.applyWakeWordFilter(
+            transcript: trimmed,
+            wakeWord: wakeWord,
+            isWorking: runState == .working
+        ) else {
+            log.append(
+                channel: .system,
+                title: "Ignored background voice (wake word required)",
+                detail: "Heard “\(trimmed)” without wake word “\(wakeWord)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
+        log.append(channel: .user, title: "🎙️ \(filtered)")
+        submitPrompt(filtered, source: .voice)
+    }
+
     func handleLocalVoiceUtterance(
         _ pcm16Data: Data,
         sampleRate: Int,
@@ -282,16 +341,7 @@ extension DesktopSession {
             ) else {
                 return
             }
-            guard !transcript.isEmpty else {
-                if isVoiceActive && runState != .working {
-                    statusHeadline = "Listening (Qwen3-ASR)…"
-                } else if runState == .working {
-                    statusHeadline = priorHeadline
-                }
-                return
-            }
-            log.append(channel: .user, title: "🎙️ \(transcript)")
-            submitPrompt(transcript, source: .voice)
+            commitFilteredLocalVoiceTranscript(transcript, priorHeadline: priorHeadline)
         } catch {
             let teardownValid = manualFlushTeardownGeneration.map {
                 teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
@@ -358,16 +408,7 @@ extension DesktopSession {
                         detail: "Primary error: \(error.localizedDescription)"
                     )
                     let trimmed = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else {
-                        if isVoiceActive && runState != .working {
-                            statusHeadline = "Listening (Qwen3-ASR)…"
-                        } else if runState == .working {
-                            statusHeadline = priorHeadline
-                        }
-                        return
-                    }
-                    log.append(channel: .user, title: "🎙️ \(trimmed)")
-                    submitPrompt(trimmed, source: .voice)
+                    commitFilteredLocalVoiceTranscript(trimmed, priorHeadline: priorHeadline)
                     return
                 } catch let fallbackError {
                     let catchTeardownValid = manualFlushTeardownGeneration.map {

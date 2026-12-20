@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SkydiveSupport
 import XCTest
@@ -21,6 +22,8 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.vadSpeechThreshold, LocalVoiceASRSettings.defaultVadSpeechThreshold, accuracy: 0.0001)
         XCTAssertEqual(decodedLegacy.silenceCommitMs, LocalVoiceASRSettings.defaultSilenceCommitMs)
         XCTAssertEqual(decodedLegacy.allowAppleOfflineFallback, LocalVoiceASRSettings.defaultAllowAppleOfflineFallback)
+        XCTAssertEqual(decodedLegacy.enableVoiceProcessing, LocalVoiceASRSettings.defaultEnableVoiceProcessing)
+        XCTAssertEqual(decodedLegacy.wakeWord, "")
 
         let outOfRangeJSON = """
         {
@@ -87,16 +90,142 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
     }
 
     func testVADSliderBoundsAndWAVFallbackPayloadEncoding() {
-        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.005), 0.005, accuracy: 0.0001)
-        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.060), 0.060, accuracy: 0.0001)
-        XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(350), 350)
-        XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(2500), 2500)
+        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.03), 0.03, accuracy: 0.0001)
+        XCTAssertEqual(LocalVoiceASRSettings.clampVadSpeechThreshold(0.45), 0.45, accuracy: 0.0001)
+        XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(250), 250)
+        XCTAssertEqual(LocalVoiceASRSettings.clampSilenceCommitMs(2000), 2000)
 
         let pcm = Data(repeating: 0x01, count: 640)
         let wav = WAVAudioEncoder.encodePCM16Mono(pcm, sampleRate: 16_000)
         XCTAssertEqual(String(data: wav.prefix(4), encoding: .ascii), "RIFF")
         XCTAssertEqual(String(data: wav.subdata(in: 8..<12), encoding: .ascii), "WAVE")
         XCTAssertEqual(wav.count, 44 + pcm.count)
+    }
+
+    func testFastVADReleaseAndNearFieldBackgroundRejection() throws {
+        let meter = MicrophoneMeter(preset: .standard)
+        meter.setSpeechThreshold(LocalVoiceASRSettings.defaultVadSpeechThreshold)
+        let fmt = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+
+        func makeSine(amplitude: Float) throws -> AVAudioPCMBuffer {
+            let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1024))
+            buf.frameLength = 1024
+            if let ch = buf.floatChannelData?[0] {
+                for i in 0..<1024 { ch[i] = sinf(Float(i) * 0.12) * amplitude }
+            }
+            return buf
+        }
+
+        // Distant background chatter (~0.0056 RMS) must NOT trigger near-field VAD
+        let distantVoice = try makeSine(amplitude: 0.008)
+        for _ in 0..<10 {
+            XCTAssertFalse(meter.process(buffer: distantVoice).isSpeaking, "Distant room voice must not trigger near-field VAD")
+        }
+
+        // Near-field user speech (~0.05 RMS) triggers quickly
+        let nearSpeech = try makeSine(amplitude: 0.07)
+        var started = false
+        for _ in 0..<3 {
+            if meter.process(buffer: nearSpeech).isSpeaking {
+                started = true
+                break
+            }
+        }
+        XCTAssertTrue(started, "Near-field speech must trigger VAD immediately")
+
+        // When user stops speaking, VAD must release within <= 6 buffers (~130ms), not > 20 buffers (~1s+)
+        let silence = try makeSine(amplitude: 0.0)
+        var releaseFrames = 0
+        for i in 1...12 {
+            if !meter.process(buffer: silence).isSpeaking {
+                releaseFrames = i
+                break
+            }
+        }
+        XCTAssertGreaterThan(releaseFrames, 0)
+        XCTAssertLessThanOrEqual(releaseFrames, 6, "Fast VAD should release within ~130ms instead of lagging behind visual envelope")
+    }
+
+    func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {
+        let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 450)
+        let bytesPerMs = 32
+        let pre = Data(repeating: 0x01, count: bytesPerMs * 250)
+        let shortGlitch = Data(repeating: 0x20, count: bytesPerMs * 80)
+        let silence500 = Data(repeating: 0x00, count: bytesPerMs * 500)
+
+        // 80ms cough/click + 250ms pre-roll + 500ms silence must be rejected (<200ms real speech)
+        XCTAssertNil(acc.append(pcm16Chunk: pre, isSpeaking: false))
+        XCTAssertNil(acc.append(pcm16Chunk: shortGlitch, isSpeaking: true))
+        XCTAssertNil(acc.append(pcm16Chunk: silence500, isSpeaking: false))
+
+        // Real 300ms speech + 500ms silence emits trimmed buffer (<= 250ms pre + 300ms speech + 150ms tail)
+        let speech300 = Data(repeating: 0x30, count: bytesPerMs * 300)
+        XCTAssertNil(acc.append(pcm16Chunk: pre, isSpeaking: false))
+        XCTAssertNil(acc.append(pcm16Chunk: speech300, isSpeaking: true))
+        let emitted = acc.append(pcm16Chunk: silence500, isSpeaking: false)
+        XCTAssertNotNil(emitted)
+        XCTAssertLessThanOrEqual(emitted?.count ?? Int.max, bytesPerMs * (250 + 300 + 150))
+    }
+
+    func testSelfEchoDetectionAndWakeWordFilter() {
+        let assistantSpoke = "谢啦，有你这句话我就放心接着干活了；要是有啥需要我帮着点开或者继续看屏幕的，随时吱声。"
+        XCTAssertTrue(
+            LocalVoiceCommitPolicy.isLikelySelfEcho(
+                transcript: "哎，进来。有你这句话，我就放心接着。",
+                lastAssistantSpokenText: assistantSpoke,
+                secondsSinceAssistantSpoke: 1.2
+            )
+        )
+        // Genuine user command right after TTS must NOT be flagged as self-echo
+        XCTAssertFalse(
+            LocalVoiceCommitPolicy.isLikelySelfEcho(
+                transcript: "帮我打开系统设置看看",
+                lastAssistantSpokenText: assistantSpoke,
+                secondsSinceAssistantSpoke: 1.2
+            )
+        )
+        // Explicit stop command is never suppressed
+        XCTAssertFalse(
+            LocalVoiceCommitPolicy.isLikelySelfEcho(
+                transcript: "停下",
+                lastAssistantSpokenText: "请先停下看屏幕",
+                secondsSinceAssistantSpoke: 0.5
+            )
+        )
+
+        // Wake word filtering
+        XCTAssertEqual(
+            LocalVoiceCommitPolicy.applyWakeWordFilter(transcript: "帮我打开终端", wakeWord: "", isWorking: false),
+            "帮我打开终端"
+        )
+        XCTAssertNil(
+            LocalVoiceCommitPolicy.applyWakeWordFilter(
+                transcript: "明明说你在学校里穿校服外面披个外套也行",
+                wakeWord: "小天, Sky",
+                isWorking: false
+            )
+        )
+        XCTAssertEqual(
+            LocalVoiceCommitPolicy.applyWakeWordFilter(
+                transcript: "哎，小天，帮我打开系统设置",
+                wakeWord: "小天, Sky",
+                isWorking: false
+            ),
+            "帮我打开系统设置"
+        )
+        XCTAssertEqual(
+            LocalVoiceCommitPolicy.applyWakeWordFilter(
+                transcript: "Hey Sky, open Finder",
+                wakeWord: "小天, Sky",
+                isWorking: false
+            ),
+            "open Finder"
+        )
+        // Stop commands always pass while working even when wake word is active
+        XCTAssertEqual(
+            LocalVoiceCommitPolicy.applyWakeWordFilter(transcript: "停下", wakeWord: "小天", isWorking: true),
+            "停下"
+        )
     }
 
     func testAppleOfflineSpeechRecognizerEmptyWAVThrowsCleanly() async {
