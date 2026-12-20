@@ -32,7 +32,7 @@
 ## 快速开始
 
 ### 环境要求
-- macOS 14+（推荐 Apple Silicon；macOS 26+ 解锁原生 Liquid Glass）
+- macOS 15+（推荐 Apple Silicon；macOS 26+ 解锁原生 Liquid Glass）
 - Xcode 16+ / Swift 6.1+（或 Xcode 26+ / Swift 6.2+）
 
 ### 1. 环境自检（推荐）

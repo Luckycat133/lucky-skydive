@@ -71,7 +71,7 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `SkyPermissions` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion, `FolderGuidePanel`, matched-geometry flying transitions |
 | `AccessibilitySupport` | TTL-cached `AXTreeCache`, `AXUIElement` tree pruning, Secure Input detection, `WindowPinResolver` |
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient`, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
-| `DesktopControl` | 16 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
+| `DesktopControl` | 23 actions (`focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`, etc.), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient`, `ConversationHistoryManager`, `ModelCapabilityEmulator`, `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, transport-aware `SlowConnectionDetector` |
 | `Skydive` | Liquid Glass Composer (`GlassComposerView`), `GlassMicrophoneWaveform`, `DesktopSession` (+ `Actions`, `GuardedActions`, `MemoryAndCrop`, `VisionLoop`, `Voice` extensions) + `BorrowedFocusController` + `MacAppFocusController`, `ComposerFlightPhysics` (+ `FlightCarrier`, `SubmittedInk`), Onboarding/Practice Lab extensions, 5 Metal shaders, Settings, Inspector, Notes (**110+** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
