@@ -98,23 +98,77 @@ public actor TaskStore {
     private let dbURL: URL
 
     public init(directory: URL = SkydiveConstants.applicationSupportURL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        self.dbURL = directory.appendingPathComponent("skydive.sqlite3")
+        try Self.ensureSecureDirectory(directory)
+        let candidateURL = directory.appendingPathComponent("skydive.sqlite3")
+        try Self.rejectSymlinkIfPresent(at: candidateURL)
+        self.dbURL = candidateURL
         var handle: OpaquePointer?
-        if sqlite3_open(dbURL.path, &handle) != SQLITE_OK {
+        if sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) != SQLITE_OK {
             let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
-            sqlite3_close(handle)
+            if let handle { sqlite3_close_v2(handle) }
             throw SkydiveError.storageError("Failed to open skydive.sqlite3: \(msg)")
         }
         self.db = handle
-        try Self.bootstrapSchema(db: handle)
-        try Self.migrateSchema(db: handle)
+        do {
+            try Self.bootstrapSchema(db: handle)
+            try Self.migrateSchema(db: handle)
+            Self.enforceOwnerOnlyMode(path: dbURL.path)
+        } catch {
+            Self.finalizeAllStatements(db: handle)
+            if let handle { sqlite3_close_v2(handle) }
+            self.db = nil
+            throw error
+        }
     }
 
     deinit {
         if let db {
-            sqlite3_close(db)
+            Self.finalizeAllStatements(db: db)
+            sqlite3_close_v2(db)
         }
+    }
+
+    private static func ensureSecureDirectory(_ directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try rejectSymlinkIfPresent(at: directory)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    }
+
+    private static func rejectSymlinkIfPresent(at url: URL) throws {
+        var st = stat()
+        if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            throw SkydiveError.storageError("Refusing symlink at \(url.path)")
+        }
+    }
+
+    private static func enforceOwnerOnlyMode(path: String) {
+        _ = chmod(path, 0o600)
+    }
+
+    private static func finalizeAllStatements(db: OpaquePointer?) {
+        guard let db else { return }
+        while let stmt = sqlite3_next_stmt(db, nil) {
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    public static func validateNotePath(_ path: String) throws -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            throw SkydiveError.invalidConfiguration("Invalid note path")
+        }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        for comp in components {
+            if comp == ".." {
+                throw SkydiveError.invalidConfiguration("Path traversal is not allowed in note path: \(path)")
+            }
+        }
+        let cleaned = components.filter { !$0.isEmpty && $0 != "." }.joined(separator: "/")
+        guard !cleaned.isEmpty else {
+            throw SkydiveError.invalidConfiguration("Invalid note path")
+        }
+        return cleaned
     }
 
     private static func bootstrapSchema(db: OpaquePointer?) throws {

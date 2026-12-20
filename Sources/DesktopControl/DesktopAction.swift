@@ -437,8 +437,11 @@ public enum DesktopCommandParser {
         case "click_mouse", "click":
             let btn = MouseButtonKind(rawValue: (arguments["button"] as? String)?.lowercased() ?? "left") ?? .left
             let cnt = ClickCountKind(rawValue: (arguments["click_type"] as? String)?.lowercased() ?? "single") ?? .single
+            let hasX = arguments["x"] != nil && !(arguments["x"] is NSNull)
+            let hasY = arguments["y"] != nil && !(arguments["y"] is NSNull)
             let pt: CGPoint?
-            if let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) {
+            if hasX || hasY {
+                guard let x = doubleVal(arguments["x"]), let y = doubleVal(arguments["y"]) else { return nil }
                 pt = CGPoint(x: x, y: y)
             } else {
                 pt = nil
@@ -619,11 +622,14 @@ public enum DesktopCommandParser {
     }
 
     private static func doubleVal(_ any: Any?) -> Double? {
-        if let d = any as? Double { return d }
-        if let i = any as? Int { return Double(i) }
-        if let n = any as? NSNumber { return n.doubleValue }
-        if let s = any as? String { return Double(s) }
-        return nil
+        let value: Double?
+        if let d = any as? Double { value = d }
+        else if let i = any as? Int { value = Double(i) }
+        else if let n = any as? NSNumber { value = n.doubleValue }
+        else if let s = any as? String { value = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        else { value = nil }
+        guard let v = value, v.isFinite else { return nil }
+        return v
     }
 
     private static func normalizeCompactCommand(_ line: String) -> String {

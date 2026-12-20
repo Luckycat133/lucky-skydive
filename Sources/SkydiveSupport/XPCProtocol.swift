@@ -35,6 +35,24 @@ public final class ShortcutRegistration: NSObject, NSSecureCoding {
     public var shortcut: GlobalShortcut {
         GlobalShortcut(keyCode: keyCode, modifiers: modifiers, key: keyName)
     }
+
+    public static func isValidMainAppBundlePath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.count <= 1024 else { return false }
+        guard path.hasPrefix("/") else { return false }
+        let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard standardizedPath.hasSuffix(".app") else { return false }
+        let url = URL(fileURLWithPath: standardizedPath, isDirectory: true)
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true,
+              values.isSymbolicLink != true else {
+            return false
+        }
+        guard let bundleIdentifier = Bundle(url: url)?.bundleIdentifier,
+              bundleIdentifier == SkydiveConstants.bundleIdentifier else {
+            return false
+        }
+        return true
+    }
 }
 
 @objc(SkydiveShortcutAgent)
@@ -54,7 +72,7 @@ public protocol SkydiveShortcutClientProtocol {
 public enum SkydiveXPCInterface {
     public static func makeAgentInterface() -> NSXPCInterface {
         let iface = NSXPCInterface(with: SkydiveShortcutAgentProtocol.self)
-        let allowed = NSSet(array: [ShortcutRegistration.self, NSString.self]) as! Set<AnyHashable>
+        let allowed = NSSet(array: [ShortcutRegistration.self, NSString.self]) as? Set<AnyHashable> ?? Set()
         iface.setClasses(allowed, for: #selector(SkydiveShortcutAgentProtocol.registerShortcut(_:reply:)), argumentIndex: 0, ofReply: false)
         return iface
     }

@@ -32,6 +32,9 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
     // MARK: - NSXPCListenerDelegate
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        guard newConnection.effectiveUserIdentifier == geteuid() else {
+            return false
+        }
         newConnection.exportedInterface = SkydiveXPCInterface.makeAgentInterface()
         newConnection.exportedObject = self
         newConnection.remoteObjectInterface = SkydiveXPCInterface.makeClientInterface()
@@ -52,6 +55,10 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
     // MARK: - SkydiveShortcutAgentProtocol
 
     func registerShortcut(_ registration: ShortcutRegistration, reply: @escaping (Bool, String?) -> Void) {
+        guard ShortcutRegistration.isValidMainAppBundlePath(registration.appBundlePath) else {
+            reply(false, "Invalid main app bundle path")
+            return
+        }
         lock.withLock {
             registeredAppPath = registration.appBundlePath
         }
@@ -103,7 +110,7 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
 
     private func launchMainAppIfNeeded() {
         let path = lock.withLock { registeredAppPath }
-        guard let path, !path.isEmpty else { return }
+        guard let path, ShortcutRegistration.isValidMainAppBundlePath(path) else { return }
         let url = URL(fileURLWithPath: path)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true

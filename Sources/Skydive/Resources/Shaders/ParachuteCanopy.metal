@@ -50,7 +50,7 @@ static float3 canopyWing(float s, float a, ParachuteFlight f) {
 }
 
 static float3 projectCanopy(float3 p, ParachuteFlight f) {
-    p.xy *= 490.0f / (490.0f - p.z);
+    p.xy *= 490.0f / max(1.0f, 490.0f - p.z);
     p.y += 34.0f + 132.0f * f.lift;
     return p;
 }
