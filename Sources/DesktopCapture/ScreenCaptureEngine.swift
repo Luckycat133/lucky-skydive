@@ -775,13 +775,14 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     private func encodeJPEG(cgImage: CGImage, quality: Double) -> Data? {
-        autoreleasepool {
+        let clampedQuality = max(0.2, min(0.95, quality))
+        return autoreleasepool {
             let mutableData = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
                 return nil
             }
             let options: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: max(0.2, min(0.95, quality))
+                kCGImageDestinationLossyCompressionQuality: clampedQuality
             ]
             CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return nil }

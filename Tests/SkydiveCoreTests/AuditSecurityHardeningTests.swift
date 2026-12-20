@@ -144,4 +144,41 @@ final class AuditSecurityHardeningTests: XCTestCase {
             XCTAssertEqual(assessment.riskCategory, "destructive_command", "Expected destructive_command for: \(cmd)")
         }
     }
+
+    // MARK: - XPC helper policy & overlay hit-test invariants
+
+    func testXPCHelperInterfacePolicyInvariants() {
+        XCTAssertTrue(ShortcutRegistration.supportsSecureCoding)
+        XCTAssertEqual(SkydiveConstants.bundleIdentifier, "com.skydive.clone")
+        XCTAssertFalse(SkydiveConstants.helperMachServiceName.isEmpty)
+
+        let agentInterface = SkydiveXPCInterface.makeAgentInterface()
+        let allowedClasses = agentInterface.classes(
+            for: #selector(SkydiveShortcutAgentProtocol.registerShortcut(_:reply:)),
+            argumentIndex: 0,
+            ofReply: false
+        )
+        let allowedClassNames = Set(allowedClasses.compactMap { ($0.base as? AnyClass).map(NSStringFromClass) })
+        XCTAssertTrue(allowedClassNames.contains("SkydiveShortcutRegistration"))
+        XCTAssertTrue(allowedClassNames.contains("NSString"))
+
+        let clientInterface = SkydiveXPCInterface.makeClientInterface()
+        XCTAssertEqual(
+            NSStringFromProtocol(clientInterface.protocol),
+            NSStringFromProtocol(SkydiveShortcutClientProtocol.self)
+        )
+    }
+
+    func testOverlayBoundingAndHitTestRegionInvariants() {
+        let region = CGRect(x: 100, y: 200, width: 300, height: 150)
+        XCTAssertTrue(region.contains(CGPoint(x: 100, y: 200)))
+        XCTAssertTrue(region.contains(CGPoint(x: 250, y: 275)))
+        XCTAssertFalse(region.contains(CGPoint(x: 99.9, y: 200)))
+        XCTAssertFalse(region.contains(CGPoint(x: 401, y: 275)))
+
+        let rect = CGRect(x: 50, y: 50, width: 100, height: 80)
+        let padded = rect.insetBy(dx: -10, dy: -10)
+        XCTAssertTrue(padded.contains(CGPoint(x: 42, y: 42)))
+        XCTAssertFalse(rect.contains(CGPoint(x: 42, y: 42)))
+    }
 }
