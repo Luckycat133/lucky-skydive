@@ -26,10 +26,11 @@ public enum SetOfMarksAnnotator {
         jpegData: Data,
         marks: [Mark],
         secureMasks: [CGRect] = [],
+        drawCoordinateGrid: Bool = false,
         jpegQuality: Double = 0.72,
         maxMarks: Int = 48
     ) -> Data {
-        guard (!marks.isEmpty && maxMarks > 0) || !secureMasks.isEmpty else { return jpegData }
+        guard (!marks.isEmpty && maxMarks > 0) || !secureMasks.isEmpty || drawCoordinateGrid else { return jpegData }
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return jpegData
@@ -61,7 +62,7 @@ public enum SetOfMarksAnnotator {
                 return lhs.id < rhs.id
             }
         let validMasks = secureMasks.filter { $0.width >= 4 && $0.height >= 4 }
-        guard !eligible.isEmpty || !validMasks.isEmpty else { return jpegData }
+        guard !eligible.isEmpty || !validMasks.isEmpty || drawCoordinateGrid else { return jpegData }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -94,12 +95,56 @@ public enum SetOfMarksAnnotator {
         let badgeBg = NSColor(calibratedRed: 0.92, green: 0.24, blue: 0.18, alpha: 0.90)
         let boxStroke = NSColor(calibratedRed: 0.95, green: 0.30, blue: 0.22, alpha: 0.55)
 
-        // 1. Privacy first: black out any password / Secure Input fields before drawing badges
+        // 1. Privacy first: black out any password / Secure Input fields before drawing grid or badges
         for mask in validMasks {
             let clamped = mask.insetBy(dx: -2, dy: -2).intersection(CGRect(x: 0, y: 0, width: width, height: height))
             if !clamped.isNull && clamped.width >= 4 && clamped.height >= 4 {
                 NSColor.black.setFill()
                 NSBezierPath(roundedRect: clamped, xRadius: 3, yRadius: 3).fill()
+            }
+        }
+
+        // 2. Subtle 100px coordinate ruler grid (top X + left/right Y ticks) so VLMs never drift vertically
+        // when clicking buttons in Electron/Canvas windows that lack Accessibility coordinates.
+        if drawCoordinateGrid && width >= 400 && height >= 300 {
+            let gridStroke = NSColor(calibratedRed: 0.92, green: 0.22, blue: 0.16, alpha: 0.15)
+            gridStroke.setStroke()
+            let gridPath = NSBezierPath()
+            gridPath.lineWidth = 0.75
+            for x in stride(from: 100, to: width, by: 100) {
+                gridPath.move(to: CGPoint(x: CGFloat(x) + 0.5, y: 0))
+                gridPath.line(to: CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(height)))
+            }
+            for y in stride(from: 100, to: height, by: 100) {
+                gridPath.move(to: CGPoint(x: 0, y: CGFloat(y) + 0.5))
+                gridPath.line(to: CGPoint(x: CGFloat(width), y: CGFloat(y) + 0.5))
+            }
+            gridPath.stroke()
+
+            let rulerFont = NSFont.monospacedSystemFont(ofSize: 9.0, weight: .bold)
+            let rulerAttrs: [NSAttributedString.Key: Any] = [
+                .font: rulerFont,
+                .foregroundColor: NSColor.white
+            ]
+            let rulerBg = NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.14, alpha: 0.78)
+            func drawRulerTag(_ text: String, x: CGFloat, y: CGFloat) {
+                let ns = text as NSString
+                let sz = ns.size(withAttributes: rulerAttrs)
+                let rw = ceil(sz.width) + 4
+                let rh = ceil(sz.height) + 1
+                let rx = min(max(1, x), CGFloat(width) - rw - 1)
+                let ry = min(max(1, y), CGFloat(height) - rh - 1)
+                let r = CGRect(x: rx, y: ry, width: rw, height: rh)
+                rulerBg.setFill()
+                NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
+                ns.draw(at: CGPoint(x: r.minX + 2, y: r.minY + 0.5), withAttributes: rulerAttrs)
+            }
+            for x in stride(from: 100, to: width, by: 100) {
+                drawRulerTag("\(x)", x: CGFloat(x) - 10, y: 1)
+            }
+            for y in stride(from: 100, to: height, by: 100) {
+                drawRulerTag("\(y)", x: 1, y: CGFloat(y) - 6)
+                drawRulerTag("\(y)", x: CGFloat(width) - 24, y: CGFloat(y) - 6)
             }
         }
 
@@ -151,7 +196,7 @@ public enum SetOfMarksAnnotator {
 
         NSGraphicsContext.restoreGraphicsState()
 
-        guard (drawnCount > 0 || !validMasks.isEmpty), let outImage = ctx.makeImage() else {
+        guard (drawnCount > 0 || !validMasks.isEmpty || drawCoordinateGrid), let outImage = ctx.makeImage() else {
             return jpegData
         }
 

@@ -1434,7 +1434,7 @@ public final class DesktopSession {
                 }
                 let modelFrame: CapturedFrame
                 let secureMasks = preferences.captureSettings.maskSecureFields ? axPresentation.secureFieldRects : []
-                let shouldAnnotate = (preferences.captureSettings.enableSetOfMarks && !axPresentation.elementsByID.isEmpty) || !secureMasks.isEmpty
+                let shouldAnnotate = preferences.captureSettings.enableSetOfMarks || !secureMasks.isEmpty
                 if shouldAnnotate {
                     let marks = preferences.captureSettings.enableSetOfMarks
                         ? axPresentation.elementsByID.map {
@@ -1449,6 +1449,7 @@ public final class DesktopSession {
                         jpegData: frame.jpegData,
                         marks: marks,
                         secureMasks: secureMasks,
+                        drawCoordinateGrid: preferences.captureSettings.enableSetOfMarks,
                         jpegQuality: captureConfig.jpegQuality
                     )
                     modelFrame = frame.replacingJPEG(annotatedJPEG)
@@ -1702,7 +1703,36 @@ public final class DesktopSession {
                     }
 
                     let pureTextAnswer = dispatch.executedActions.isEmpty && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
-                    if dispatch.shouldStop || pureTextAnswer {
+                    // Verification guard: if the model performed a blind raw-pixel click AND also emitted
+                    // `done` in the very same turn, verify the screen actually reacted before trusting `done`!
+                    var allowFastDone = dispatch.shouldStop
+                    if allowFastDone && !dispatch.executedActions.isEmpty {
+                        let hadRawPixelClick = dispatch.executedActions.contains { act in
+                            if case .click(_, _, let pt) = act, pt != nil { return true }
+                            return false
+                        }
+                        if hadRawPixelClick {
+                            await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 240)
+                            let postFrame = screenCapture.currentLatestFrame
+                            let postFP = postFrame.flatMap { FrameChangeFingerprint(imageData: $0.jpegData) }
+                            if let preFP = visualFrameFingerprint, let postFP, !postFP.hasMeaningfulChange(comparedTo: preFP) {
+                                allowFastDone = false
+                                lastTurnHadMutatingAction = true
+                                pendingToolFeedback.append((
+                                    "verify_\(step)",
+                                    "post_click_check",
+                                    "Your raw pixel click did not visibly change the screen. Inspect the cursor position in the new screenshot and either click the exact target using the 100px ruler / click #N, or use focus + keyboard shortcut."
+                                ))
+                                log.append(
+                                    channel: .system,
+                                    title: "Deferred premature done after unchanged click",
+                                    detail: "Screen did not visibly change after raw pixel click — running verification turn."
+                                )
+                            }
+                        }
+                    }
+
+                    if allowFastDone || pureTextAnswer {
                         if !steeringMailbox.isEmpty {
                             continue
                         }

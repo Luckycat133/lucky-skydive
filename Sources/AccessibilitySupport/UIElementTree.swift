@@ -411,7 +411,7 @@ public final class UIElementTreeInspector {
         public var maxNodes: Int
         public var maxCharacters: Int
 
-        public init(maxDepth: Int = 7, maxNodes: Int = 180, maxCharacters: Int = 5500) {
+        public init(maxDepth: Int = 14, maxNodes: Int = 240, maxCharacters: Int = 6800) {
             self.maxDepth = maxDepth
             self.maxNodes = maxNodes
             self.maxCharacters = maxCharacters
@@ -451,6 +451,7 @@ public final class UIElementTreeInspector {
         }
 
         let axApp = AXUIElementCreateApplication(focus.pid)
+        Self.enableManualAccessibilityIfSupported(axApp)
         let rootElement = FocusTracker.axElement(axApp, attribute: kAXFocusedWindowAttribute as CFString) ?? axApp
         let focusedElement = FocusTracker.axElement(axApp, attribute: kAXFocusedUIElementAttribute as CFString)
 
@@ -490,6 +491,50 @@ public final class UIElementTreeInspector {
             )
         }
 
+        // Also inspect up to 2 other visible side-by-side GUI app windows on the active display
+        // (e.g. Codex on the left while Antigravity is frontmost on the right) so interactive buttons
+        // in visible companion windows ALSO receive exact `[N]` Set-of-Marks badges & pixel centers.
+        if let mapping = pictureMapping, nextID < limits.maxNodes - 24 {
+            let visiblePeers = WindowPinResolver.listPinnableWindows(excludingOwnProcess: true)
+                .filter { win in
+                    win.ownerPID != focus.pid
+                        && win.bounds.width >= 240
+                        && win.bounds.height >= 180
+                        && win.bounds.intersects(mapping.displayBounds)
+                }
+            var seenPIDs: Set<pid_t> = [focus.pid]
+            var peerCount = 0
+            for peer in visiblePeers {
+                guard peerCount < 2, nextID < limits.maxNodes - 16 else { break }
+                guard !seenPIDs.contains(peer.ownerPID) else { continue }
+                seenPIDs.insert(peer.ownerPID)
+                let peerApp = AXUIElementCreateApplication(peer.ownerPID)
+                Self.enableManualAccessibilityIfSupported(peerApp)
+                let peerWin = FocusTracker.axElement(peerApp, attribute: kAXFocusedWindowAttribute as CFString)
+                    ?? FocusTracker.axElement(peerApp, attribute: kAXMainWindowAttribute as CFString)
+                    ?? peerApp
+                let peerNodeLimit = min(limits.maxNodes, nextID + 55)
+                var peerNextID = nextID
+                let peerTree = buildNode(element: peerWin, focused: nil, depth: 0, nextID: &peerNextID, nodeCap: peerNodeLimit)
+                if let peerPruned = peerTree.flatMap({ pruneAndFlatten($0) }) {
+                    nextID = peerNextID
+                    let mappedWinRect = mapping.mapDesktopRect(peer.bounds)
+                    let bidSuffix = peer.ownerBundleIdentifier.map { " (\($0))" } ?? ""
+                    lines.append("Visible Background Window: \(peer.ownerName)\(bidSuffix) frame=\(Int(mappedWinRect.minX)),\(Int(mappedWinRect.minY)),\(Int(mappedWinRect.maxX)),\(Int(mappedWinRect.maxY))")
+                    renderLines(
+                        node: peerPruned,
+                        indent: 1,
+                        pictureMapping: pictureMapping,
+                        into: &lines,
+                        elementsByID: &elementsByID,
+                        prioritiesByID: &elementPrioritiesByID,
+                        secureFieldRects: &secureFieldRects
+                    )
+                    peerCount += 1
+                }
+            }
+        }
+
         var full = lines.joined(separator: "\n")
         if full.count > limits.maxCharacters {
             full = String(full.prefix(limits.maxCharacters)) + "\n... [truncated]"
@@ -513,13 +558,22 @@ public final class UIElementTreeInspector {
         "AXScrollBar", "AXValueIndicator", "AXIncrementor", "AXSplitter", "AXGrowArea", "AXMatte"
     ]
 
+    /// Enables macOS Accessibility tree generation in Electron / Chromium apps (Codex, Antigravity,
+    /// Chrome, VS Code, Slack, Notion, etc.), which otherwise hide their internal DOM controls.
+    private static func enableManualAccessibilityIfSupported(_ axApp: AXUIElement) {
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
     private func buildNode(
         element: AXUIElement,
         focused: AXUIElement?,
         depth: Int,
-        nextID: inout Int
+        nextID: inout Int,
+        nodeCap: Int? = nil
     ) -> UIElementRenderNode? {
-        guard depth <= limits.maxDepth, nextID <= limits.maxNodes else { return nil }
+        let cap = nodeCap ?? limits.maxNodes
+        guard depth <= limits.maxDepth, nextID <= cap else { return nil }
 
         let role = FocusTracker.axString(element, attribute: kAXRoleAttribute as CFString) ?? "AXUnknown"
         if Self.ignoredChromeRoles.contains(role) {
@@ -540,13 +594,13 @@ public final class UIElementTreeInspector {
         nextID += 1
 
         var children: [UIElementRenderNode] = []
-        if depth < limits.maxDepth, nextID <= limits.maxNodes {
+        if depth < limits.maxDepth, nextID <= cap {
             var childrenRef: AnyObject?
             if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let axChildren = childrenRef as? [AXUIElement] {
                 for child in axChildren.prefix(40) {
-                    if nextID > limits.maxNodes { break }
-                    if let childNode = buildNode(element: child, focused: focused, depth: depth + 1, nextID: &nextID) {
+                    if nextID > cap { break }
+                    if let childNode = buildNode(element: child, focused: focused, depth: depth + 1, nextID: &nextID, nodeCap: cap) {
                         children.append(childNode)
                     }
                 }
