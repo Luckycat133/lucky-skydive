@@ -39,9 +39,7 @@ jobs:
         run: |
           set -e
           plutil -lint Entitlements/*.entitlements
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck scripts/*.sh
-          fi
+          shellcheck scripts/*.sh
 
       - name: Run SwiftPM unit tests
         run: swift test
@@ -50,3 +48,9 @@ jobs:
         run: |
           swift build --product Skydive
           swift build --product SkydiveHelper
+
+      - name: Verify app bundle script syntax and Info.plist linting
+        run: |
+          set -e
+          bash -n scripts/bundle_app.sh
+          swift -e 'import Foundation' >/dev/null

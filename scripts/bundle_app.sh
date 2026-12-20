@@ -167,7 +167,11 @@ sign_target() {
   else
     # Explicit certificate-anchored Designated Requirement (no cdhash) so macOS TCC
     # permissions (Screen Recording, Accessibility, Microphone) persist across rebuilds.
-    local req="designated => identifier \"$bundle_id\" and certificate leaf[subject.CN] = \"$SIGN_IDENTITY\""
+    # Escape backslashes and double quotes in SIGN_IDENTITY for the requirement expression.
+    local escaped_identity="${SIGN_IDENTITY//\\/\\\\}"
+    escaped_identity="${escaped_identity//\"/\\\"}"
+    local req="designated => identifier \"$bundle_id\" and certificate leaf[subject.CN] = \"$escaped_identity\""
+    # Note: --timestamp=none is intentional for local/offline developer signing certs.
     codesign --force --options runtime --timestamp=none \
       --entitlements "$entitlements" \
       --requirements "=$req" \

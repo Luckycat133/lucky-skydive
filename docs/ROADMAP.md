@@ -27,9 +27,9 @@ This roadmap tracks our clean-room feature parity, cross-model compatibility goa
 
 ### 2. Visual Grounding & Desktop Precision (`ui-liquid-glass`)
 - [x] `inspect_region` Retina zoom crop + compact `[rN]` AX element index
-- [ ] Multi-display thumbnail peek & explicit display switching UX
-- [ ] Richer drag-and-drop / clipboard image & file attachment pipeline with text-only model fallback
-- [ ] Optional multi-task queue platter & conversation history drawer
+- [x] Multi-display thumbnail peek & explicit display switching UX
+- [x] Richer drag-and-drop / clipboard image & file attachment pipeline with text-only model fallback
+- [x] Optional multi-task queue platter & conversation history drawer
 
 ### 3. Voice & Full-Duplex Ergonomics (`voice-duplex`)
 - [ ] Additional local ASR backends (e.g., `whisper.cpp` HTTP server, Apple `SFSpeechRecognizer` offline fallback)
@@ -39,7 +39,7 @@ This roadmap tracks our clean-room feature parity, cross-model compatibility goa
 ### 4. Safety, Diagnostics & Packaging (`safety-guardian`)
 - [x] `scripts/doctor.sh` secret-free environment & endpoint self-check CLI
 - [x] Inline `Retry` and `Switch Model & Retry` failure recovery in Composer
-- [ ] Target-region thumbnail preview inside `SafetyGuardian` approval cards
+- [x] Target-region thumbnail preview inside `SafetyGuardian` approval cards
 - [ ] Signed DMG / Homebrew Cask packaging guide for first tagged release (`v0.1.0` → `v0.2.0`)
 
 ---
