@@ -301,7 +301,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
 
         converterLock.withLock {
             self.outputFormat = targetFmt
-            self.converter = AVAudioConverter(from: hwFormat, to: targetFmt)
+            self.converter = Self.makeConverter(from: hwFormat, to: targetFmt)
         }
 
         if enablePlayback {
@@ -489,7 +489,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 converter?.inputFormat.sampleRate != buffer.format.sampleRate ||
                 converter?.inputFormat.channelCount != buffer.format.channelCount ||
                 converter?.inputFormat.commonFormat != buffer.format.commonFormat {
-                converter = AVAudioConverter(from: buffer.format, to: outFmt)
+                converter = Self.makeConverter(from: buffer.format, to: outFmt)
             }
             guard let converter else { return nil }
             return Self.convertToPCM16(buffer: buffer, using: converter, outputFormat: outFmt)
@@ -500,6 +500,19 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         guard stillValid else { return }
         onPCM16Chunk?(chunk, state.rate)
         onPCM16ChunkWithVAD?(chunk, state.rate, reading.isSpeaking)
+    }
+
+    /// Creates an `AVAudioConverter` with explicit mono channel mapping `[0]` whenever the input
+    /// is multi-channel (e.g. macOS Voice Processing I/O on Studio Display exposes 10 channels where
+    /// default channel mixing silently outputs all-zero PCM16 without an explicit channelMap).
+    public static func makeConverter(from inputFormat: AVAudioFormat, to outputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+            return nil
+        }
+        if inputFormat.channelCount > 1 && outputFormat.channelCount == 1 {
+            converter.channelMap = [0]
+        }
+        return converter
     }
 
     /// Converts an incoming hardware PCM buffer into mono interleaved Int16 PCM bytes.
@@ -513,6 +526,9 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         outputFormat outFmt: AVAudioFormat
     ) -> Data? {
         guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return nil }
+        if buffer.format.channelCount > 1 && outFmt.channelCount == 1 && converter.channelMap != [0] {
+            converter.channelMap = [0]
+        }
         let ratio = outFmt.sampleRate / buffer.format.sampleRate
         let outFrames = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
         guard let converted = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: outFrames) else { return nil }

@@ -184,6 +184,32 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertTrue(firstText.contains("<running_apps_untrusted_data>"), "Dynamic context must be appended to user turn")
     }
 
+    func testMultiChannelVPIOToMonoPCM16PreservesNonZeroAudio() throws {
+        // Exact replica of macOS Studio Display VPIO format: 10-channel discrete 48kHz Float32 -> 1ch 16kHz Int16
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 10))
+        let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false, channelLayout: layout)
+        let outFmt = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+        let converter = try XCTUnwrap(DesktopAudioEngine.makeConverter(from: inFmt, to: outFmt))
+        let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: 1024))
+        buf.frameLength = 1024
+        if let chData = buf.floatChannelData {
+            for c in 0..<10 {
+                for i in 0..<1024 {
+                    chData[c][i] = sinf(Float(i) * 0.08) * 0.25
+                }
+            }
+        }
+        let pcm = try XCTUnwrap(DesktopAudioEngine.convertToPCM16(buffer: buf, using: converter, outputFormat: outFmt))
+        XCTAssertGreaterThan(pcm.count, 500)
+        let maxAbs: Int16 = pcm.withUnsafeBytes { raw in
+            raw.bindMemory(to: Int16.self).reduce(Int16(0)) { acc, s in
+                let a = s == Int16.min ? Int16.max : abs(s)
+                return max(acc, a)
+            }
+        }
+        XCTAssertGreaterThan(maxAbs, 1000, "10-channel VPIO downmix must NOT silently zero out PCM16 samples")
+    }
+
     func testVoiceUtteranceAccumulatorRejectsShortGlitchesAndTrimsTrailingSilence() {
         let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 450)
         let bytesPerMs = 32
