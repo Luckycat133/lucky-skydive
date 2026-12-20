@@ -176,6 +176,7 @@ public final class DesktopSession {
 
         self.taskStore = try? TaskStore()
         wireSubsystems()
+        VisualTextSnapper.warmUpAsync()
         Task {
             if let recovered = try? await taskStore?.recoverInterruptedTasks(), recovered > 0 {
                 self.log.append(
@@ -1280,9 +1281,11 @@ public final class DesktopSession {
             var previousFrameFingerprint: FrameChangeFingerprint?
             var previousAXSignature: String = ""
             var lastTurnHadMutatingAction = false
+            var consecutiveDoneDeferrals = 0
 
-            for step in 1...max(1, profile.maxStepsPerTurn) {
-                if Task.isCancelled { break }
+            var step = 0
+            while !Task.isCancelled {
+                step += 1
 
                 if interruptedForLiveSteering {
                     interruptedForLiveSteering = false
@@ -1321,17 +1324,7 @@ public final class DesktopSession {
 
                 statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
                 let captureTs = SessionTimestamp()
-                let captureConfig: ScreenCaptureSettings = {
-                    var cfg = preferences.captureSettings
-                    let tunedCapture = ModelCapabilityEmulator.recommendedLocalCaptureDimension(
-                        baseURL: profile.baseURL,
-                        model: profile.model,
-                        userConfiguredMaxDimension: cfg.maxDimension
-                    )
-                    cfg.maxDimension = tunedCapture.maxDimension
-                    cfg.jpegQuality = min(cfg.jpegQuality, tunedCapture.jpegQuality)
-                    return cfg
-                }()
+                let captureConfig: ScreenCaptureSettings = preferences.captureSettings
                 let store = taskStore
                 async let capturedFrameTask = screenCapture.captureSingleFrame(settings: captureConfig)
                 async let memorySummaryTask: String = {
@@ -1559,6 +1552,9 @@ public final class DesktopSession {
                                     taskID: currentTaskID
                                 )
                                 outcome.executedActions.append(action)
+                                if !actionResult.wasGrounded {
+                                    outcome.hadUngroundedRawClick = true
+                                }
                                 outcome.feedback.append((
                                     "fast_\(outcome.executedActions.count)",
                                     action.humanSummary,
@@ -1672,6 +1668,9 @@ public final class DesktopSession {
                                         taskID: currentTaskID
                                     )
                                     dispatch.executedActions.append(action)
+                                    if !actionResult.wasGrounded {
+                                        dispatch.hadUngroundedRawClick = true
+                                    }
                                     dispatch.feedback.append(("fast_\(dispatch.executedActions.count)", action.humanSummary, actionResult.message))
                                     if actionResult.didStop {
                                         dispatch.shouldStop = true
@@ -1708,33 +1707,40 @@ public final class DesktopSession {
                     }
 
                     let pureTextAnswer = dispatch.executedActions.isEmpty && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
-                    // Verification guard: if the model performed a blind raw-pixel click AND also emitted
-                    // `done` in the very same turn, verify the screen actually reacted before trusting `done`!
+                    // Verification guard: if the model performed a blind, ungrounded raw-pixel click
+                    // (not AX/OCR-snapped) AND also emitted `done` in the very same turn, capture a
+                    // fresh post-click screenshot to verify the screen actually reacted before trusting `done`
+                    // (at most once consecutively so idempotent clicks never loop).
                     var allowFastDone = dispatch.shouldStop
-                    if allowFastDone && !dispatch.executedActions.isEmpty {
-                        let hadRawPixelClick = dispatch.executedActions.contains { act in
-                            if case .click(_, _, let pt) = act, pt != nil { return true }
-                            return false
+                    if allowFastDone && dispatch.hadUngroundedRawClick && consecutiveDoneDeferrals == 0 {
+                        await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 200)
+                        let postFrame: CapturedFrame?
+                        if let cached = screenCapture.currentLatestFrame,
+                           frame.timestamp.elapsedMilliseconds(to: cached.timestamp) > 10 {
+                            postFrame = cached
+                        } else {
+                            postFrame = try? await screenCapture.captureSingleFrame(settings: captureConfig)
                         }
-                        if hadRawPixelClick {
-                            await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 240)
-                            let postFrame = screenCapture.currentLatestFrame
-                            let postFP = postFrame.flatMap { FrameChangeFingerprint(imageData: $0.jpegData) }
-                            if let preFP = visualFrameFingerprint, let postFP, !postFP.hasMeaningfulChange(comparedTo: preFP) {
-                                allowFastDone = false
-                                lastTurnHadMutatingAction = true
-                                pendingToolFeedback.append((
-                                    "verify_\(step)",
-                                    "post_click_check",
-                                    "Your raw pixel click did not visibly change the screen. Inspect the cursor position in the new screenshot and either click the exact target using the 100px ruler / click #N, or use focus + keyboard shortcut."
-                                ))
-                                log.append(
-                                    channel: .system,
-                                    title: "Deferred premature done after unchanged click",
-                                    detail: "Screen did not visibly change after raw pixel click — running verification turn."
-                                )
-                            }
+                        let postFP = postFrame.flatMap { FrameChangeFingerprint(imageData: $0.jpegData) }
+                        if let preFP = visualFrameFingerprint, let postFP, !postFP.hasMeaningfulChange(comparedTo: preFP) {
+                            allowFastDone = false
+                            consecutiveDoneDeferrals += 1
+                            lastTurnHadMutatingAction = true
+                            pendingToolFeedback.append((
+                                "verify_\(step)",
+                                "post_click_check",
+                                "Your raw pixel click did not visibly change the screen. Inspect the cursor position in the new screenshot and either click with the exact visible label (`click X Y \"label\"`) / `click #N`, or use `focus` + shortcut."
+                            ))
+                            log.append(
+                                channel: .system,
+                                title: "Deferred premature done after unchanged click",
+                                detail: "Fresh post-click frame showed no visible change after ungrounded raw click — running one verification turn."
+                            )
+                        } else {
+                            consecutiveDoneDeferrals = 0
                         }
+                    } else if !dispatch.hadUngroundedRawClick {
+                        consecutiveDoneDeferrals = 0
                     }
 
                     if allowFastDone || pureTextAnswer {
@@ -2081,8 +2087,6 @@ public final class DesktopSession {
                     await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
                 }
             }
-
-            await finishTaskSuccessfully(taskRec: taskRec, summary: "Reached step limit (\(profile.maxStepsPerTurn) steps).", executedSteps: executedActionSummaries)
         } catch is CancellationError {
             // Handled by stop/interruption
         } catch let err as SkydiveError where err.localizedDescription == SkydiveError.cancelled.localizedDescription {
@@ -2241,12 +2245,21 @@ public final class DesktopSession {
         var shouldStop = false
         var doneSummary: String?
         var abortedByGuardian = false
+        var hadUngroundedRawClick = false
     }
 
     struct ActionOutcome {
         let message: String
         let didStop: Bool
         let stopSummary: String?
+        let wasGrounded: Bool
+
+        init(message: String, didStop: Bool, stopSummary: String?, wasGrounded: Bool = true) {
+            self.message = message
+            self.didStop = didStop
+            self.stopSummary = stopSummary
+            self.wasGrounded = wasGrounded
+        }
     }
 
     private static func targetPicturePoint(for action: DesktopAction) -> CGPoint? {
@@ -2331,6 +2344,7 @@ public final class DesktopSession {
 
         // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) to exact picture center
         var effectiveAction = action
+        var actionWasGrounded = true
         if case .clickElement(let elementID, let button, let count) = action {
             guard let rect = latestAXElementsByID[elementID] else {
                 let msg = "Element [\(elementID)] was not found in the current Accessibility tree. Check the latest Accessibility context or use (x, y) coordinates."
@@ -2339,13 +2353,15 @@ public final class DesktopSession {
             }
             let center = CGPoint(x: rect.midX.rounded(), y: rect.midY.rounded())
             effectiveAction = .click(button: button, count: count, point: center)
+        } else if case .click(_, _, let pt) = action, pt != nil {
+            actionWasGrounded = false
         } else if case .clickLabel(let targetText, let nearPoint, let button, let count) = action {
             let axLabeled: [AXLabeledRect] = latestAXElementsByID.compactMap { id, rect in
                 guard let label = latestAXLabelsByID[id], !label.isEmpty else { return nil }
                 return AXLabeledRect(id: id, label: label, rect: rect)
             }
             if let frameData = latestFrame?.jpegData,
-               let snapped = VisualTextSnapper.snap(
+               let snapped = await VisualTextSnapper.snapAsync(
                    targetText: targetText,
                    nearPicturePoint: nearPoint,
                    inJPEGData: frameData,
@@ -2357,8 +2373,10 @@ public final class DesktopSession {
                     detail: "Matched \"\(snapped.matchedText)\" via \(snapped.source.rawValue) (\(Int(snapped.latencyMs))ms)"
                 )
                 effectiveAction = .click(button: button, count: count, point: snapped.picturePoint)
+                actionWasGrounded = true
             } else if let fallbackPt = nearPoint {
                 effectiveAction = .click(button: button, count: count, point: fallbackPt)
+                actionWasGrounded = false
             } else {
                 let msg = "Could not find visible target labeled \"\(targetText)\" on screen. Provide approximate coordinates with the label."
                 log.append(channel: .error, title: action.humanSummary, detail: msg)
@@ -2535,7 +2553,7 @@ public final class DesktopSession {
             }
             metadataBuilder.recordCommand(resolvedAction.humanSummary)
             log.append(channel: .command, title: resolvedAction.humanSummary, timing: sample)
-            return ActionOutcome(message: "OK: executed \(resolvedAction.humanSummary)", didStop: false, stopSummary: nil)
+            return ActionOutcome(message: "OK: executed \(resolvedAction.humanSummary)", didStop: false, stopSummary: nil, wasGrounded: actionWasGrounded)
         } catch {
             if Task.isCancelled || error is CancellationError {
                 return ActionOutcome(message: "Cancelled.", didStop: true, stopSummary: nil)

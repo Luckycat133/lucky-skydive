@@ -74,7 +74,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
         reasoningEffort: ReasoningEffort = .medium,
         supportedEffortLevels: [ReasoningEffort]? = nil,
         customInstructions: String = "",
-        maxStepsPerTurn: Int = 25
+        maxStepsPerTurn: Int = 0
     ) {
         self.id = id
         self.name = name

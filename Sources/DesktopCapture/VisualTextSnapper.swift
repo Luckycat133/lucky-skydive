@@ -99,6 +99,59 @@ public enum VisualTextSnapper {
         return String(String.UnicodeScalarView(stripped))
     }
 
+    private static let warmUpLock = NSLock()
+    private static var didWarmUp = false
+
+    /// Pre-warms Apple Vision's CoreML/ANE text recognition pipeline asynchronously on a tiny blank
+    /// image at app startup so the very first real `click X Y "label"` snap runs in ~70–150 ms
+    /// instead of paying a multi-second first-run model compile stall on the user's first click.
+    public static func warmUpAsync() {
+        let shouldRun = warmUpLock.withLock { () -> Bool in
+            guard !didWarmUp else { return false }
+            didWarmUp = true
+            return true
+        }
+        guard shouldRun else { return }
+        Task.detached(priority: .utility) {
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: 64,
+                height: 32,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return }
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+            guard let img = ctx.makeImage() else { return }
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["zh-Hans", "en-US"]
+            req.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: img, options: [:])
+            try? handler.perform([req])
+        }
+    }
+
+    /// Runs `snap(...)` off the calling actor so Vision OCR never blocks `@MainActor`.
+    public static func snapAsync(
+        targetText: String,
+        nearPicturePoint: CGPoint?,
+        inJPEGData jpegData: Data,
+        axElements: [AXLabeledRect] = []
+    ) async -> TextSnapMatch? {
+        await Task.detached(priority: .userInitiated) {
+            snap(
+                targetText: targetText,
+                nearPicturePoint: nearPicturePoint,
+                inJPEGData: jpegData,
+                axElements: axElements
+            )
+        }.value
+    }
+
     /// Snaps `targetText` (optionally near `nearPicturePoint`) to an exact picture-pixel coordinate
     /// using 0 ms AX lookup first, followed by fast local-crop Apple Vision OCR if needed.
     public static func snap(
@@ -153,8 +206,8 @@ public enum VisualTextSnapper {
 
         let cropRect: CGRect
         if let near = nearPicturePoint {
-            let halfW: CGFloat = 150
-            let halfH: CGFloat = 130
+            let halfW: CGFloat = 120
+            let halfH: CGFloat = 90
             let x0 = max(0, min(imgW - 40, floor(near.x - halfW)))
             let y0 = max(0, min(imgH - 40, floor(near.y - halfH)))
             let x1 = min(imgW, ceil(near.x + halfW))

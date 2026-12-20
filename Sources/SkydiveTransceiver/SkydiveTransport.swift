@@ -120,8 +120,8 @@ public actor VisionTurnClient {
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let config = sessionConfiguration ?? URLSessionConfiguration.default
         if sessionConfiguration == nil {
-            config.timeoutIntervalForRequest = 90
-            config.timeoutIntervalForResource = 180
+            config.timeoutIntervalForRequest = 180
+            config.timeoutIntervalForResource = 600
         }
         self.session = URLSession(configuration: config)
     }
@@ -324,7 +324,7 @@ public actor VisionTurnClient {
         // Strip older base64 screenshots before appending the fresh live frame so each turn
         // carries a single current desktop screenshot (cuts Turn 2+ input tokens by ~50–65%).
         pruneOldOpenAIImages()
-        ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 26)
+        ConversationHistoryManager.trimOpenAIHistory(&openAIMessages, maxNonSystemMessages: 80)
 
         let postTrimRollback = openAIMessages.count
         let activeCoordSpace = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: activeModel)
@@ -868,9 +868,9 @@ public actor VisionTurnClient {
             "messages": messages
         ]
         if omitThinking {
-            body["max_tokens"] = 1200
+            body["max_tokens"] = 4096
         } else {
-            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 4096) {
                 body[key] = value
             }
         }
@@ -904,8 +904,7 @@ public actor VisionTurnClient {
         let model = modelOverride ?? profile.model
         var body: [String: Any] = [
             "model": model,
-            "messages": messages,
-            "max_tokens": 1200
+            "messages": messages
         ]
         if !omitTools {
             body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false)
@@ -1113,7 +1112,7 @@ public actor VisionTurnClient {
         let viewportSize = input.frame.primaryViewportSize
 
         pruneOldAnthropicImages()
-        ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
+        ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 80)
 
         let deferredSnapshot = pendingAnthropicToolResults
         let mergedFeedback = ConversationHistoryManager.resolvedAnthropicToolFeedback(

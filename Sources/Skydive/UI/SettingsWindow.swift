@@ -959,12 +959,6 @@ private struct ModelsSettingsTab: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Stepper(
-                        "\(t("lbl.maxSteps")): \(session.preferences.activeProfile.maxStepsPerTurn)",
-                        value: activeProfileBinding.maxStepsPerTurn,
-                        in: 1...60
-                    )
-
                     Toggle(t("lbl.setOfMarks"), isOn: $session.preferences.captureSettings.enableSetOfMarks)
 
                     LabeledContent(t("lbl.maxDim")) {
