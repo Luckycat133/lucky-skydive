@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import CoreGraphics
 import DesktopControl
 import Foundation
 import SkydiveSupport
@@ -531,5 +533,166 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error type: \(error)")
         }
+    }
+
+    func testInstantCommandRouterHandlesBilingualZeroLLMShortcutsAndRejectsCompoundTasks() {
+        let viewport = CGSize(width: 1280, height: 720)
+        let runningApps = ["Safari", "Google Chrome", "Antigravity", "Gemini Web Studio"]
+
+        // 1. Scroll & page commands (CN + EN)
+        let scrollDown = InstantCommandRouter.route(prompt: "往下滑一点", viewportSize: viewport)
+        XCTAssertNotNil(scrollDown)
+        XCTAssertEqual(scrollDown?.actions.count, 1)
+        if case .scroll(let dy, let dx, _) = scrollDown?.actions.first {
+            XCTAssertEqual(dx, 0)
+            XCTAssertLessThan(dy, 0)
+        } else {
+            XCTFail("Expected scroll action")
+        }
+
+        let scrollUp = InstantCommandRouter.route(prompt: "scroll up", viewportSize: viewport)
+        XCTAssertNotNil(scrollUp)
+        if case .scroll(let dy, _, _) = scrollUp?.actions.first {
+            XCTAssertGreaterThan(dy, 0)
+        } else {
+            XCTFail("Expected upward scroll action")
+        }
+
+        // 2. Window tiling
+        let tileLeft = InstantCommandRouter.route(prompt: "窗口放左边", viewportSize: viewport)
+        XCTAssertEqual(tileLeft?.actions, [.manageWindow(.leftHalf)])
+        let maximize = InstantCommandRouter.route(prompt: "maximize window", viewportSize: viewport)
+        XCTAssertEqual(maximize?.actions, [.manageWindow(.maximize)])
+
+        // 3. Clear focused input (Cmd+A + Backspace) — never clicks New Chat
+        let clearCN = InstantCommandRouter.route(prompt: "帮我清空输入框", viewportSize: viewport)
+        XCTAssertEqual(clearCN?.actions, [.hotkey(keys: ["cmd", "a"]), .press(key: "backspace")])
+
+        // 4. Browser-only shortcuts respect frontmost app bundle
+        let reloadInSafari = InstantCommandRouter.route(
+            prompt: "刷新页面",
+            frontmostBundleID: "com.apple.Safari",
+            frontmostAppName: "Safari",
+            runningAppNames: runningApps,
+            viewportSize: viewport
+        )
+        XCTAssertEqual(reloadInSafari?.actions, [.hotkey(keys: ["cmd", "r"])])
+
+        let reloadInFinder = InstantCommandRouter.route(
+            prompt: "刷新页面",
+            frontmostBundleID: "com.apple.finder",
+            frontmostAppName: "Finder",
+            runningAppNames: runningApps,
+            viewportSize: viewport
+        )
+        XCTAssertNil(reloadInFinder, "Browser-only shortcuts must NOT fire when a non-browser app is frontmost")
+
+        // 5. Known running app focus & relaunch
+        let switchStudio = InstantCommandRouter.route(
+            prompt: "切到 Gemini Web Studio",
+            runningAppNames: runningApps,
+            viewportSize: viewport
+        )
+        XCTAssertEqual(switchStudio?.actions, [.focusApp(name: "Gemini Web Studio")])
+
+        let relaunchAG = InstantCommandRouter.route(
+            prompt: "重启 Antigravity",
+            runningAppNames: runningApps,
+            viewportSize: viewport
+        )
+        XCTAssertEqual(relaunchAG?.actions, [.manageApp(name: "Antigravity", operation: .relaunch)])
+
+        // 6. Compound/multi-step prompts MUST NOT be hijacked by the instant router
+        XCTAssertNil(InstantCommandRouter.route(prompt: "打开 Safari 然后搜索今天的天气", runningAppNames: runningApps, viewportSize: viewport))
+        XCTAssertNil(InstantCommandRouter.route(prompt: "scroll down and click submit", runningAppNames: runningApps, viewportSize: viewport))
+    }
+
+    func testMidRunVoiceIntentClassificationSupportsNonBlockingDuplex() {
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("停一下"), .hardStop)
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("stop"), .hardStop)
+
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("做到哪了？"), .statusQuestion)
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("what are you doing?"), .statusQuestion)
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("现在怎么样了"), .statusQuestion)
+
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("别点那个，换成左边那个"), .redirectCorrection)
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("no, open Settings instead"), .redirectCorrection)
+
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("顺便帮我把结果复制到剪贴板"), .additiveFollowUp)
+        XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("and also scroll to the bottom"), .additiveFollowUp)
+    }
+
+    @MainActor
+    func testLocalVoiceSpeakerNeverInterruptsWhileUserIsSpeaking() {
+        let speaker = LocalVoiceSpeaker()
+        var userIsTalking = true
+        speaker.shouldDeferSpeaking = { userIsTalking }
+
+        speaker.speak("我正在后台帮你点击按钮。")
+        XCTAssertFalse(speaker.isSpeaking, "Speaker must NOT start speaking while shouldDeferSpeaking returns true")
+
+        speaker.enqueue("马上完成。")
+        XCTAssertFalse(speaker.isSpeaking, "Enqueued narration must also defer while user is speaking")
+
+        // When the user submits a new command, stale deferred speech is cleanly dropped
+        speaker.clearDeferredSpeech()
+        userIsTalking = false
+        speaker.flushDeferredIfUserSilent()
+        XCTAssertFalse(speaker.isSpeaking, "Cleared deferred speech must stay silent after user stops speaking")
+    }
+
+    func testSetOfMarksAnnotatorBlacksOutSecureFieldMasksInOutputPixels() throws {
+        // Create a 200x100 pure white JPEG
+        let width = 200
+        let height = 100
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate test CGContext")
+            return
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let whiteImage = ctx.makeImage() else {
+            XCTFail("Failed to create white test image")
+            return
+        }
+        let rep = NSBitmapImageRep(cgImage: whiteImage)
+        guard let whiteJPEG = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.95]) else {
+            XCTFail("Failed to encode white JPEG")
+            return
+        }
+
+        // Mask top-left password rect (x: 10..90, y: 10..40 in top-left picture coords)
+        let maskedJPEG = SetOfMarksAnnotator.annotate(
+            jpegData: whiteJPEG,
+            marks: [],
+            secureMasks: [CGRect(x: 10, y: 10, width: 80, height: 30)],
+            jpegQuality: 0.95
+        )
+        guard let decoded = NSBitmapImageRep(data: maskedJPEG) else {
+            XCTFail("Failed to decode masked JPEG")
+            return
+        }
+        // Inside masked region (50, 25) -> pure black
+        let maskedColor = decoded.colorAt(x: 50, y: 25)?.usingColorSpace(.sRGB)
+        XCTAssertNotNil(maskedColor)
+        XCTAssertLessThan(maskedColor?.redComponent ?? 1.0, 0.05)
+        XCTAssertLessThan(maskedColor?.greenComponent ?? 1.0, 0.05)
+        XCTAssertLessThan(maskedColor?.blueComponent ?? 1.0, 0.05)
+
+        // Outside masked region (150, 75) -> still pure white
+        let clearColor = decoded.colorAt(x: 150, y: 75)?.usingColorSpace(.sRGB)
+        XCTAssertNotNil(clearColor)
+        XCTAssertGreaterThan(clearColor?.redComponent ?? 0.0, 0.95)
+        XCTAssertGreaterThan(clearColor?.greenComponent ?? 0.0, 0.95)
+        XCTAssertGreaterThan(clearColor?.blueComponent ?? 0.0, 0.95)
     }
 }

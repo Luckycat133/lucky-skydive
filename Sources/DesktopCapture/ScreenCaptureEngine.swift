@@ -37,6 +37,9 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
     /// Composites Set-of-Marks `[N]` badges onto the screenshot sent to the vision model
     /// (never drawn onto the user's real screen) to boost click accuracy on dense UIs.
     public var enableSetOfMarks: Bool
+    /// Automatically blacks out password / macOS Secure Input fields in screenshots before
+    /// sending frames to any model (inspired by Freefall's SecureFieldMask).
+    public var maskSecureFields: Bool
 
     public static let defaultExceptingWindowTitles = ["Skydive Practice Lab", "Welcome to Skydive"]
 
@@ -52,7 +55,8 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         exceptingWindowTitles: [String] = ScreenCaptureSettings.defaultExceptingWindowTitles,
         pinnedWindowID: CGWindowID? = nil,
         pinnedWindowTitle: String? = nil,
-        enableSetOfMarks: Bool = true
+        enableSetOfMarks: Bool = true,
+        maskSecureFields: Bool = true
     ) {
         self.preferredDisplayUUID = preferredDisplayUUID
         self.fps = fps
@@ -66,6 +70,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         self.pinnedWindowID = pinnedWindowID
         self.pinnedWindowTitle = pinnedWindowTitle
         self.enableSetOfMarks = enableSetOfMarks
+        self.maskSecureFields = maskSecureFields
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -81,6 +86,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         case pinnedWindowID
         case pinnedWindowTitle
         case enableSetOfMarks
+        case maskSecureFields
     }
 
     /// Tolerant decoding so previously persisted settings (missing newer keys) keep loading.
@@ -99,6 +105,7 @@ public struct ScreenCaptureSettings: Codable, Hashable, Sendable {
         pinnedWindowID = try c.decodeIfPresent(CGWindowID.self, forKey: .pinnedWindowID)
         pinnedWindowTitle = try c.decodeIfPresent(String.self, forKey: .pinnedWindowTitle)
         enableSetOfMarks = try c.decodeIfPresent(Bool.self, forKey: .enableSetOfMarks) ?? defaults.enableSetOfMarks
+        maskSecureFields = try c.decodeIfPresent(Bool.self, forKey: .maskSecureFields) ?? defaults.maskSecureFields
     }
 }
 

@@ -20,16 +20,16 @@ public enum SetOfMarksAnnotator {
         }
     }
 
-    /// Annotates `jpegData` with up to `maxMarks` numbered `[id]` pill badges positioned at the
-    /// top-left corner of each control without overlapping existing badges.
-    /// Prioritizes high-priority labeled action controls (buttons/inputs) before unlabeled small icons.
+    /// Annotates `jpegData` with up to `maxMarks` numbered `[id]` pill badges and optional blacked-out
+    /// `secureMasks` (password / macOS Secure Input rectangles) before sending frames to any model.
     public static func annotate(
         jpegData: Data,
         marks: [Mark],
+        secureMasks: [CGRect] = [],
         jpegQuality: Double = 0.72,
         maxMarks: Int = 48
     ) -> Data {
-        guard !marks.isEmpty, maxMarks > 0 else { return jpegData }
+        guard (!marks.isEmpty && maxMarks > 0) || !secureMasks.isEmpty else { return jpegData }
         guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return jpegData
@@ -60,7 +60,8 @@ public enum SetOfMarksAnnotator {
                 }
                 return lhs.id < rhs.id
             }
-        guard !eligible.isEmpty else { return jpegData }
+        let validMasks = secureMasks.filter { $0.width >= 4 && $0.height >= 4 }
+        guard !eligible.isEmpty || !validMasks.isEmpty else { return jpegData }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -92,6 +93,15 @@ public enum SetOfMarksAnnotator {
         ]
         let badgeBg = NSColor(calibratedRed: 0.92, green: 0.24, blue: 0.18, alpha: 0.90)
         let boxStroke = NSColor(calibratedRed: 0.95, green: 0.30, blue: 0.22, alpha: 0.55)
+
+        // 1. Privacy first: black out any password / Secure Input fields before drawing badges
+        for mask in validMasks {
+            let clamped = mask.insetBy(dx: -2, dy: -2).intersection(CGRect(x: 0, y: 0, width: width, height: height))
+            if !clamped.isNull && clamped.width >= 4 && clamped.height >= 4 {
+                NSColor.black.setFill()
+                NSBezierPath(roundedRect: clamped, xRadius: 3, yRadius: 3).fill()
+            }
+        }
 
         var placedBadges: [CGRect] = []
         var drawnCount = 0
@@ -141,7 +151,7 @@ public enum SetOfMarksAnnotator {
 
         NSGraphicsContext.restoreGraphicsState()
 
-        guard drawnCount > 0, let outImage = ctx.makeImage() else {
+        guard (drawnCount > 0 || !validMasks.isEmpty), let outImage = ctx.makeImage() else {
             return jpegData
         }
 

@@ -258,6 +258,8 @@ extension DesktopSession {
             } else if runState == .working {
                 statusHeadline = priorHeadline
             }
+            // No new command was accepted (noise/echo/filler) -> flush any deferred reply once user is silent
+            localSpeaker.flushDeferredIfUserSilent()
         }
         guard !trimmed.isEmpty else {
             restoreIdleHeadline()
@@ -359,6 +361,9 @@ extension DesktopSession {
             ) else {
                 return
             }
+            if localVoiceGeneration == activeTranscriptionGen {
+                isTranscribingLocalVoice = false
+            }
             commitFilteredLocalVoiceTranscript(transcript, priorHeadline: priorHeadline)
         } catch {
             let teardownValid = manualFlushTeardownGeneration.map {
@@ -427,6 +432,9 @@ extension DesktopSession {
                     )
                     let rawFallback = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                     let trimmed = await adaptiveMemory.applyASRCorrections(to: rawFallback)
+                    if localVoiceGeneration == activeTranscriptionGen {
+                        isTranscribingLocalVoice = false
+                    }
                     commitFilteredLocalVoiceTranscript(trimmed, priorHeadline: priorHeadline)
                     return
                 } catch let fallbackError {

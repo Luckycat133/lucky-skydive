@@ -150,7 +150,7 @@ public enum LocalVoiceCommitPolicy {
             .lowercased()
         guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
         let stopPhrases: Set<String> = [
-            "停", "停下", "停止", "先停", "先停下", "暂停", "别动", "取消", "算了",
+            "停", "停下", "停一下", "停止", "先停", "先停下", "先停一下", "暂停", "暂停一下", "别动", "取消", "算了",
             "stop", "stop it", "halt", "pause", "cancel", "never mind"
         ]
         return stopPhrases.contains(trimmed)
@@ -251,6 +251,42 @@ public enum LocalVoiceCommitPolicy {
     }
 
     /// Recognizes explicit spoken approval/denial phrases when a Safety Guardian card is waiting.
+    /// Classifies mid-run voice utterances while a desktop task is actively executing so Skydive can
+    /// listen and talk concurrently WITHOUT blindly killing background work on every spoken word.
+    public enum MidRunVoiceIntent: Equatable, Sendable {
+        case hardStop
+        case statusQuestion
+        case redirectCorrection
+        case additiveFollowUp
+    }
+
+    public static func classifyMidRunVoiceIntent(_ raw: String) -> MidRunVoiceIntent {
+        let trimmed = raw
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        if isVoiceStopCommand(trimmed) {
+            return .hardStop
+        }
+        let statusMarkers = [
+            "你在干嘛", "在干嘛", "在做什么", "好了吗", "弄好了吗", "完了吗", "完成了吗",
+            "进度怎么样", "到哪一步了", "做到哪了", "到哪了", "现在怎么样", "怎么样了",
+            "看到了吗", "能看到吗", "听得到吗", "还在听吗",
+            "what are you doing", "are you done", "how is it going", "can you see", "status"
+        ]
+        if statusMarkers.contains(where: { trimmed.contains($0) }) && trimmed.count <= 24 {
+            return .statusQuestion
+        }
+        let redirectMarkers = [
+            "别点", "不要点", "点错了", "错了", "不是这个", "不是那个", "你在点什么", "点什么",
+            "先别", "别这么", "不要这样", "刚才都点完了", "已经点完了", "不用点", "改成", "换成",
+            "wrong", "not that", "don't click", "dont click", "stop clicking", "instead"
+        ]
+        if redirectMarkers.contains(where: { trimmed.contains($0) }) {
+            return .redirectCorrection
+        }
+        return .additiveFollowUp
+    }
+
     public static func isVoiceApprovalCommand(_ raw: String) -> Bool {
         let trimmed = raw
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
@@ -384,6 +420,10 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
         lock.withLock {
             silenceCommitMs = LocalVoiceASRSettings.clampSilenceCommitMs(ms)
         }
+    }
+
+    public var isCurrentlyInSpeech: Bool {
+        lock.withLock { inSpeech }
     }
 
     public func reset() {
@@ -697,10 +737,25 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVA
 
     public private(set) var isSpeaking: Bool = false
     public var onSpeakingStateChanged: ((Bool) -> Void)?
+    /// Return `true` while the user is actively speaking so Skydive NEVER talks over the user.
+    public var shouldDeferSpeaking: (() -> Bool)?
+    private var deferredSpeechText: String?
 
     public override init() {
         super.init()
         synthesizer.delegate = self
+    }
+
+    /// Cancels any deferred spoken reply (e.g. when the user submits a newer utterance).
+    public func clearDeferredSpeech() {
+        deferredSpeechText = nil
+    }
+
+    /// Flushes a deferred reply once the user has gone silent (if it was not superseded).
+    public func flushDeferredIfUserSilent() {
+        guard shouldDeferSpeaking?() != true, let pending = deferredSpeechText else { return }
+        deferredSpeechText = nil
+        enqueue(pending)
     }
 
     public func configureNeuralTTS(baseURL: String, model: String, voice: String) {
@@ -809,17 +864,28 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVA
     public private(set) var lastSpokeAt: Date = .distantPast
 
     /// Speaks immediately (cancelling any prior utterance) with sentence-level streaming.
+    /// Never interrupts the user if `shouldDeferSpeaking?() == true`.
     public func speak(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
+        if shouldDeferSpeaking?() == true {
+            deferredSpeechText = trimmed
+            return
+        }
+        deferredSpeechText = nil
         stop()
         enqueue(trimmed)
     }
 
     /// Queues sentence-split reply clauses without cutting off an in-progress phrase.
+    /// Defers cleanly if the user is currently speaking so Skydive never talks over them.
     public func enqueue(_ text: String) {
         let trimmed = sanitizeForSpeech(text)
         guard !trimmed.isEmpty else { return }
+        if shouldDeferSpeaking?() == true {
+            deferredSpeechText = trimmed
+            return
+        }
         let clauses = Self.splitIntoSpeakableSentences(trimmed)
         guard !clauses.isEmpty else { return }
         lastSpokenText = trimmed
@@ -840,6 +906,7 @@ public final class LocalVoiceSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVA
     }
 
     public func stop() {
+        deferredSpeechText = nil
         neuralGeneration &+= 1
         neuralQueueTask?.cancel()
         neuralQueueTask = nil

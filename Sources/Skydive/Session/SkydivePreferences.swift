@@ -92,6 +92,16 @@ public final class SkydivePreferences {
         didSet { defaults.set(showInDock, forKey: "skydive.showInDock") }
     }
 
+    /// UI display language (`system` follows macOS preferred language; switches live without restart).
+    public var appLanguage: AppLanguage {
+        didSet { defaults.set(appLanguage.rawValue, forKey: "skydive.appLanguage") }
+    }
+
+    /// Enables Freefall-inspired zero-LLM instant local shortcuts (scroll, tabs, tile window, clear input, switch/relaunch app).
+    public var enableInstantCommands: Bool {
+        didSet { defaults.set(enableInstantCommands, forKey: "skydive.enableInstantCommands") }
+    }
+
     /// Live runtime model catalog cache keyed by profile ID (not persisted to UserDefaults).
     public var discoveredModelsByProfile: [UUID: [DiscoveredCatalogModel]] = [:]
     public var isRefreshingModels: Bool = false
@@ -134,6 +144,8 @@ public final class SkydivePreferences {
         self.hasCompletedOnboarding = defaults.bool(forKey: "skydive.hasCompletedOnboarding")
         self.showsDeveloperSettings = defaults.object(forKey: "skydive.showsDeveloperSettings") as? Bool ?? true
         self.showInDock = defaults.object(forKey: "skydive.showInDock") as? Bool ?? true
+        self.appLanguage = defaults.string(forKey: "skydive.appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .system
+        self.enableInstantCommands = defaults.object(forKey: "skydive.enableInstantCommands") as? Bool ?? true
     }
 
     public var activeProfile: EngineProfile {

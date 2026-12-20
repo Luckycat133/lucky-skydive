@@ -43,19 +43,24 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
     /// Priority score per `[id]` (2 = labeled interactive button/input, 1 = interactive control, 0 = container)
     /// so Set-of-Marks badges always label key action buttons before unlabeled chrome.
     public let elementPrioritiesByID: [Int: Int]
+    /// Bounding rects (in picture pixels when `pictureMapping` is set) of password / SecureTextField controls
+    /// so `SetOfMarksAnnotator` can automatically mask them before frames leave the Mac.
+    public let secureFieldRects: [CGRect]
 
     public init(
         text: String,
         focus: FocusedAppSnapshot?,
         nodeCount: Int,
         elementsByID: [Int: CGRect] = [:],
-        elementPrioritiesByID: [Int: Int] = [:]
+        elementPrioritiesByID: [Int: Int] = [:],
+        secureFieldRects: [CGRect] = []
     ) {
         self.text = text
         self.focus = focus
         self.nodeCount = nodeCount
         self.elementsByID = elementsByID
         self.elementPrioritiesByID = elementPrioritiesByID
+        self.secureFieldRects = secureFieldRects
     }
 }
 
@@ -471,6 +476,7 @@ public final class UIElementTreeInspector {
 
         var elementsByID: [Int: CGRect] = [:]
         var elementPrioritiesByID: [Int: Int] = [:]
+        var secureFieldRects: [CGRect] = []
         if let root = pruned {
             lines.append("Elements:")
             renderLines(
@@ -479,7 +485,8 @@ public final class UIElementTreeInspector {
                 pictureMapping: pictureMapping,
                 into: &lines,
                 elementsByID: &elementsByID,
-                prioritiesByID: &elementPrioritiesByID
+                prioritiesByID: &elementPrioritiesByID,
+                secureFieldRects: &secureFieldRects
             )
         }
 
@@ -492,7 +499,8 @@ public final class UIElementTreeInspector {
             focus: focus,
             nodeCount: nextID - 1,
             elementsByID: elementsByID,
-            elementPrioritiesByID: elementPrioritiesByID
+            elementPrioritiesByID: elementPrioritiesByID,
+            secureFieldRects: secureFieldRects
         )
         if pictureMapping == nil {
             cache.store(presentation, for: cacheKey)
@@ -595,19 +603,23 @@ public final class UIElementTreeInspector {
         pictureMapping: AXPictureMapping?,
         into lines: inout [String],
         elementsByID: inout [Int: CGRect],
-        prioritiesByID: inout [Int: Int]
+        prioritiesByID: inout [Int: Int],
+        secureFieldRects: inout [CGRect]
     ) {
         let pad = String(repeating: "  ", count: min(indent, 6))
         var parts: [String] = ["[\(node.id)] \(node.role.replacingOccurrences(of: "AX", with: ""))"]
         if !node.title.isEmpty {
             parts.append("\"\(node.title.replacingOccurrences(of: "\n", with: " "))\"")
         }
-        if let val = node.value, !val.isEmpty, val != node.title {
+        if let val = node.value, !val.isEmpty, val != node.title, !node.role.contains("SecureTextField") {
             parts.append("val=\"\(val.replacingOccurrences(of: "\n", with: " "))\"")
         }
         if let rawFrame = node.frame, rawFrame.width > 1, rawFrame.height > 1 {
             let f = pictureMapping?.mapDesktopRect(rawFrame) ?? rawFrame
             elementsByID[node.id] = f
+            if node.role.contains("SecureTextField") {
+                secureFieldRects.append(f)
+            }
             let isActionRole = node.role.contains("Button") || node.role.contains("TextField") ||
                 node.role.contains("TextArea") || node.role.contains("CheckBox") ||
                 node.role.contains("MenuItem") || node.role.contains("Link") ||
@@ -632,7 +644,8 @@ public final class UIElementTreeInspector {
                 pictureMapping: pictureMapping,
                 into: &lines,
                 elementsByID: &elementsByID,
-                prioritiesByID: &prioritiesByID
+                prioritiesByID: &prioritiesByID,
+                secureFieldRects: &secureFieldRects
             )
         }
     }

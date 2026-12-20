@@ -337,9 +337,17 @@ public final class DesktopSession {
                 let wasSpeaking = self.isUserSpeaking
                 self.isUserSpeaking = reading.isSpeaking
                 if !wasSpeaking && reading.isSpeaking {
+                    // Instant barge-in: user started speaking -> silence Skydive immediately and never talk over them
                     self.localSpeaker.stop()
                 }
             }
+        }
+        localSpeaker.shouldDeferSpeaking = { [weak self] in
+            guard let self else { return false }
+            return self.isUserSpeaking
+                || self.utteranceAccumulator.isCurrentlyInSpeech
+                || self.isPushToTalkKeyHeld
+                || self.isTranscribingLocalVoice
         }
         localSpeaker.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
@@ -361,8 +369,12 @@ public final class DesktopSession {
                     } else {
                         effectiveSpeaking = isSpeaking
                     }
+                    let wasInSpeech = self.utteranceAccumulator.isCurrentlyInSpeech
                     if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: effectiveSpeaking) {
                         self.enqueueLocalVoiceUtterance(pcm: completedPCM, sampleRate: rate, generation: capturedGen)
+                    } else if wasInSpeech && !self.utteranceAccumulator.isCurrentlyInSpeech && !effectiveSpeaking {
+                        // Brief noise/non-speech ended without producing an utterance -> safe to flush deferred assistant reply
+                        self.localSpeaker.flushDeferredIfUserSilent()
                     }
                 } else {
                     await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
@@ -669,6 +681,7 @@ public final class DesktopSession {
         draftText = ""
         pendingAttachments.removeAll()
         noticeMessage = nil
+        localSpeaker.clearDeferredSpeech()
         if promptHistory.last != text {
             promptHistory.append(text)
         }
@@ -726,30 +739,63 @@ public final class DesktopSession {
             return
         }
 
-        // Live mid-run conversation & steering: while a task is working, spoken or typed follow-ups
-        // steer the active agent directly on the next step instead of waiting in a separate contextless queue.
+        // True dual-track non-blocking mid-run voice interaction:
+        // Background desktop execution continues uninterrupted unless the user explicitly stops or corrects course.
         if runState == .working {
-            if source == .voice && Self.isVoiceStopCommand(text) {
+            let intent = (source == .voice)
+                ? LocalVoiceCommitPolicy.classifyMidRunVoiceIntent(text)
+                : .redirectCorrection
+
+            switch intent {
+            case .hardStop:
                 stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
                 noticeMessage = "Stopped — still listening."
                 return
+
+            case .statusQuestion:
+                // Answer live status in voice immediately WITHOUT cancelling or stalling background desktop work!
+                let liveReply = statusHeadline.isEmpty
+                    ? "我正在后台继续操作，随时可以给我补充指令。"
+                    : "我正在处理：\(statusHeadline)，后台操作还在继续。"
+                lastAssistantReply = liveReply
+                if isLocalVoiceMode && preferences.localVoiceASR.speakReplies {
+                    localSpeaker.speak(liveReply)
+                }
+                log.append(channel: .assistant, title: liveReply, detail: "Non-blocking voice status reply while background worker continues")
+                return
+
+            case .redirectCorrection:
+                let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
+                steeringMailbox.enqueue(text, source: steerSource, attachments: attachmentsSnapshot)
+                // User explicitly corrected/redirected the active action -> preempt obsolete turn & batch immediately
+                interruptedForLiveSteering = true
+                desktopInput.cancelAndReleaseAll()
+                activeTurnTask?.cancel()
+                localSpeaker.stop()
+                sounds.play(.voiceStart)
+                if currentGoalPrompt.isEmpty {
+                    currentGoalPrompt = text
+                } else {
+                    currentGoalPrompt += "\nLive user correction: \(text)"
+                }
+                statusHeadline = "Steering: \(String(text.prefix(48)))"
+                noticeMessage = steeringMailbox.queueReminderText() ?? "Redirecting immediately…"
+
+            case .additiveFollowUp:
+                // Non-blocking background listening: let the current action/turn finish cleanly, then
+                // seamlessly apply the user's added instruction on the very next step!
+                steeringMailbox.enqueue(text, source: .voice, attachments: attachmentsSnapshot)
+                if currentGoalPrompt.isEmpty {
+                    currentGoalPrompt = text
+                } else {
+                    currentGoalPrompt += "\nAdditional user instruction: \(text)"
+                }
+                noticeMessage = "Queued next step while working: \(String(text.prefix(40)))"
+                if isLocalVoiceMode && preferences.localVoiceASR.speakReplies {
+                    localSpeaker.enqueue("收到，这一步做完马上接着处理。")
+                }
             }
-            let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
-            steeringMailbox.enqueue(text, source: steerSource, attachments: attachmentsSnapshot)
-            // Preempt BOTH remaining actions AND any slow in-flight HTTP model turn immediately
-            // so the user never waits 15-30s for an obsolete turn after speaking a correction!
-            interruptedForLiveSteering = true
-            desktopInput.cancelAndReleaseAll()
-            activeTurnTask?.cancel()
-            localSpeaker.stop()
-            sounds.play(.voiceStart)
-            if currentGoalPrompt.isEmpty {
-                currentGoalPrompt = text
-            } else {
-                currentGoalPrompt += "\nLive user follow-up: \(text)"
-            }
-            statusHeadline = "Steering: \(String(text.prefix(48)))"
-            noticeMessage = steeringMailbox.queueReminderText() ?? "Received live update — steering immediately…"
+
             if source != .voice {
                 log.append(
                     channel: .user,
@@ -770,7 +816,70 @@ public final class DesktopSession {
             return
         }
 
+        // Zero-LLM instant local shortcut fast-path (Freefall-inspired < 20ms execution)
+        if preferences.enableInstantCommands && attachmentsSnapshot.isEmpty {
+            let focusSnap = FocusTracker.captureCurrentFocus()
+            let runningNames = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }
+                .compactMap(\.localizedName)
+            let viewport = screenCapture.currentLatestFrame?.primaryViewportSize ?? CGSize(width: 1280, height: 720)
+            if let instant = InstantCommandRouter.route(
+                prompt: text,
+                frontmostBundleID: focusSnap?.bundleIdentifier,
+                frontmostAppName: focusSnap?.applicationName,
+                runningAppNames: runningNames,
+                viewportSize: viewport
+            ) {
+                executeInstantCommandMatch(instant, rawPrompt: text, focus: focusSnap)
+                return
+            }
+        }
+
         startTextVisionTask(prompt: text, existingTask: nil, attachments: attachmentsSnapshot)
+    }
+
+    /// Executes a zero-LLM instant local command match through SafetyGuardian & DesktopInput in <20ms.
+    private func executeInstantCommandMatch(
+        _ match: InstantCommandRouter.Match,
+        rawPrompt: String,
+        focus: FocusedAppSnapshot?
+    ) {
+        log.append(channel: .user, title: rawPrompt, detail: "⚡ \(match.description) (0 LLM calls)")
+        statusHeadline = match.description
+        desktopInput.resetCancellation()
+        if let returnedTo = borrowedFocus.returnFocusIfAppropriate() {
+            log.append(channel: .system, title: "Returned focus to \(returnedTo)")
+        }
+        activeRunTask?.cancel()
+        activeRunTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ts = SessionTimestamp()
+            for action in match.actions {
+                if Task.isCancelled { return }
+                let outcome = await self.executeGuardedAction(
+                    action,
+                    callID: UUID().uuidString,
+                    captureTs: ts,
+                    readyTs: ts,
+                    focus: focus,
+                    latestFrame: self.screenCapture.currentLatestFrame,
+                    taskID: nil
+                )
+                if outcome.didStop { break }
+            }
+            self.lastAssistantReply = match.spokenReply
+            if self.isLocalVoiceMode && self.isVoiceActive {
+                self.runState = .listening
+                self.statusHeadline = "Listening (Qwen3-ASR)…"
+                if self.preferences.localVoiceASR.speakReplies {
+                    self.localSpeaker.speak(match.spokenReply)
+                }
+            } else {
+                self.runState = .idle
+                self.statusHeadline = match.spokenReply
+            }
+            self.sounds.play(.confirm)
+        }
     }
 
     /// Explicitly enqueues a prompt to run after the current task finishes (preserving multi-task queue UX
@@ -1306,17 +1415,22 @@ public final class DesktopSession {
                     promptForRecord += "\n[\(Self.attachmentLogSummary(stepAttachments))]"
                 }
                 let modelFrame: CapturedFrame
-                if preferences.captureSettings.enableSetOfMarks && !axPresentation.elementsByID.isEmpty {
-                    let marks = axPresentation.elementsByID.map {
-                        SetOfMarksAnnotator.Mark(
-                            id: $0.key,
-                            rect: $0.value,
-                            priority: axPresentation.elementPrioritiesByID[$0.key] ?? 0
-                        )
-                    }
+                let secureMasks = preferences.captureSettings.maskSecureFields ? axPresentation.secureFieldRects : []
+                let shouldAnnotate = (preferences.captureSettings.enableSetOfMarks && !axPresentation.elementsByID.isEmpty) || !secureMasks.isEmpty
+                if shouldAnnotate {
+                    let marks = preferences.captureSettings.enableSetOfMarks
+                        ? axPresentation.elementsByID.map {
+                            SetOfMarksAnnotator.Mark(
+                                id: $0.key,
+                                rect: $0.value,
+                                priority: axPresentation.elementPrioritiesByID[$0.key] ?? 0
+                            )
+                        }
+                        : []
                     let annotatedJPEG = SetOfMarksAnnotator.annotate(
                         jpegData: frame.jpegData,
                         marks: marks,
+                        secureMasks: secureMasks,
                         jpegQuality: captureConfig.jpegQuality
                     )
                     modelFrame = frame.replacingJPEG(annotatedJPEG)
