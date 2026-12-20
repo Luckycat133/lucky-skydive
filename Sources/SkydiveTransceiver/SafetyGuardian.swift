@@ -422,6 +422,7 @@ public actor GuardianDecisionClient {
     private let session: URLSession
     private var allowCache: [String: CachedVerdict] = [:]
     private let cacheTTLSeconds: TimeInterval = 20
+    private let maxCacheEntries: Int = 256
 
     public init() {
         let cfg = URLSessionConfiguration.default
@@ -432,6 +433,14 @@ public actor GuardianDecisionClient {
 
     public func clearCache() {
         allowCache.removeAll()
+    }
+
+    private func storeCachedVerdict(_ verdict: GuardianAssessment, forKey key: String, now: Date) {
+        allowCache = allowCache.filter { $0.value.expiresAt > now }
+        if allowCache.count >= maxCacheEntries, let oldestKey = allowCache.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+            allowCache.removeValue(forKey: oldestKey)
+        }
+        allowCache[key] = CachedVerdict(assessment: verdict, expiresAt: now.addingTimeInterval(cacheTTLSeconds))
     }
 
     /// Evaluates an action using Layer 1 (deterministic) followed by Layer 2 (semantic LLM decision model) when enabled.
@@ -582,7 +591,7 @@ public actor GuardianDecisionClient {
             }
             let parsed = Self.parseVerdictJSON(content, actionSummary: action.humanSummary, latencyMs: latencyMs)
             if parsed.verdict == .allowed {
-                allowCache[cacheKey] = CachedVerdict(assessment: parsed, expiresAt: Date().addingTimeInterval(cacheTTLSeconds))
+                storeCachedVerdict(parsed, forKey: cacheKey, now: Date())
             }
             return parsed
         } catch {
