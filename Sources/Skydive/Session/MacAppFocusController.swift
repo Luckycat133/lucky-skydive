@@ -77,7 +77,19 @@ public enum MacAppFocusController {
                 _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
             }
             best.activate(options: [.activateAllWindows])
-            try? await Task.sleep(for: .milliseconds(180))
+            // Wait up to 480ms until macOS actually reports the target app as frontmost so
+            // subsequent AX tree captures & keystrokes never race with the previous app (e.g. Finder).
+            let targetPID = best.processIdentifier
+            for attempt in 0..<12 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+                    break
+                }
+                if attempt == 4 {
+                    best.activate(options: [.activateAllWindows])
+                    unminimizeAndRaiseWindows(for: targetPID)
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
 
             let displayName = best.localizedName ?? raw
             let bundleInfo = best.bundleIdentifier.map { " (\($0))" } ?? ""

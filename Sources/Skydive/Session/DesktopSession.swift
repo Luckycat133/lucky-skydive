@@ -126,6 +126,7 @@ public final class DesktopSession {
     private var visionClient: VisionTurnClient?
     var realtimeTransceiver: RealtimeVoiceTransceiver?
     private var activeRunTask: Task<Void, Never>?
+    private var activeTurnTask: Task<ModelTurnResponse, Error>?
     private let guardianGate = GuardianApprovalGate()
     private var activeVisionRunToken: UUID?
     var teardownGuard = SessionTeardownGuard()
@@ -620,6 +621,8 @@ public final class DesktopSession {
         localSpeaker.stop()
         steeringMailbox.clear()
         pendingRegionCropAttachments.removeAll()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
         activeRunTask?.cancel()
         activeRunTask = nil
         resolveGuardianApproval(false)
@@ -733,11 +736,13 @@ public final class DesktopSession {
             }
             let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
             steeringMailbox.enqueue(text, source: steerSource, attachments: attachmentsSnapshot)
-            // Interrupt any remaining actions in the current multi-action batch immediately so the model
-            // re-observes and steers right away (simulated full-duplex barge-in / REA steering parity).
+            // Preempt BOTH remaining actions AND any slow in-flight HTTP model turn immediately
+            // so the user never waits 15-30s for an obsolete turn after speaking a correction!
             interruptedForLiveSteering = true
             desktopInput.cancelAndReleaseAll()
+            activeTurnTask?.cancel()
             localSpeaker.stop()
+            sounds.play(.voiceStart)
             if currentGoalPrompt.isEmpty {
                 currentGoalPrompt = text
             } else {
@@ -945,6 +950,8 @@ public final class DesktopSession {
         // Never leave an approval prompt (and its awaiting task) dangling.
         resolveGuardianApproval(false)
 
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
         activeRunTask?.cancel()
         activeRunTask = nil
         activeVisionRunToken = nil
@@ -974,6 +981,8 @@ public final class DesktopSession {
         pendingIssueRecovery = nil
         pendingStateSyncNotes.removeAll()
         interruptedForLiveSteering = false
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
         activeRunTask?.cancel()
         activeRunTask = nil
 
@@ -1315,17 +1324,55 @@ public final class DesktopSession {
                     modelFrame = frame
                 }
 
-                let turn = try await client.sendTurn(
-                    systemPrompt: systemPrompt,
-                    input: ConversationStepInput(
-                        userPrompt: stepPrompt,
-                        frame: modelFrame,
-                        accessibilityText: axPresentation.text,
-                        toolFeedback: pendingToolFeedback,
-                        attachments: stepAttachments,
-                        dynamicContext: perTurnDynamicContext
-                    )
+                let turnInput = ConversationStepInput(
+                    userPrompt: stepPrompt,
+                    frame: modelFrame,
+                    accessibilityText: axPresentation.text,
+                    toolFeedback: pendingToolFeedback,
+                    attachments: stepAttachments,
+                    dynamicContext: perTurnDynamicContext
                 )
+                let turnTask = Task {
+                    try await client.sendTurn(
+                        systemPrompt: systemPrompt,
+                        input: turnInput
+                    )
+                }
+                activeTurnTask = turnTask
+                let turn: ModelTurnResponse
+                do {
+                    turn = try await turnTask.value
+                    activeTurnTask = nil
+                } catch is CancellationError {
+                    activeTurnTask = nil
+                    activeTurnStartedAt = nil
+                    if interruptedForLiveSteering && !Task.isCancelled {
+                        // Stale HTTP turn was cleanly rolled back inside `VisionTurnClient`;
+                        // keep `pendingToolFeedback` intact and immediately re-observe with the user's new speech!
+                        interruptedForLiveSteering = false
+                        desktopInput.resetCancellation()
+                        log.append(
+                            channel: .system,
+                            title: "Preempted stale model turn for live steering",
+                            detail: "Aborted in-flight request immediately to follow user's live voice/text update."
+                        )
+                        continue
+                    }
+                    throw CancellationError()
+                } catch {
+                    activeTurnTask = nil
+                    if interruptedForLiveSteering && !Task.isCancelled {
+                        interruptedForLiveSteering = false
+                        desktopInput.resetCancellation()
+                        log.append(
+                            channel: .system,
+                            title: "Preempted stale model turn for live steering",
+                            detail: "Recovered cleanly from cancelled network request."
+                        )
+                        continue
+                    }
+                    throw error
+                }
                 stepPrompt = nil
                 stepAttachments.removeAll()
                 pendingToolFeedback.removeAll()

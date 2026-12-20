@@ -281,7 +281,11 @@ public actor VisionTurnClient {
             }
             pendingEmulatedToolResults.removeAll()
         } else {
-            for fb in input.toolFeedback {
+            let existingToolCallIDs = Set(openAIMessages.compactMap { msg -> String? in
+                guard (msg["role"] as? String) == "tool" else { return nil }
+                return msg["tool_call_id"] as? String
+            })
+            for fb in input.toolFeedback where !existingToolCallIDs.contains(fb.callID) {
                 openAIMessages.append([
                     "role": "tool",
                     "tool_call_id": fb.callID,
