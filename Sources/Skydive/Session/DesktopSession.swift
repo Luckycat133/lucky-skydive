@@ -153,7 +153,7 @@ public final class DesktopSession {
     private var lastFrameSentAt: Date = .distantPast
     private var currentGoalPrompt: String = ""
     private var lastCompletedGoalPrompt: String = ""
-    private var lastAssistantAskedQuestionAt: Date = .distantPast
+    var lastAssistantAskedQuestionAt: Date = .distantPast
     private var latestAXContext: String = ""
     private var latestAXElementsByID: [Int: CGRect] = [:]
     private var latestAXAppContext: String = ""
@@ -596,7 +596,7 @@ public final class DesktopSession {
         noticeMessage = nil
         pendingIssueRecovery = nil
         if runState != .working {
-            statusHeadline = isVoiceActive ? (isLocalVoiceMode ? "Listening (Qwen3-ASR)…" : "Listening…") : "Ready"
+            statusHeadline = isVoiceActive ? L10n.t("status.listening", lang: preferences.appLanguage) : L10n.t("status.ready", lang: preferences.appLanguage)
         }
         log.append(channel: .system, title: "Started new conversation", detail: "Cleared multi-turn chat history.")
     }
@@ -657,7 +657,7 @@ public final class DesktopSession {
 
         if isVoiceActive {
             runState = .listening
-            statusHeadline = isLocalVoiceMode ? "Listening (Qwen3-ASR)…" : "Listening…"
+            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
         } else {
             runState = .idle
             statusHeadline = reason
@@ -753,16 +753,10 @@ public final class DesktopSession {
                 return
 
             case .statusQuestion:
-                // Answer live status in voice immediately WITHOUT cancelling or stalling background desktop work!
-                let liveReply = statusHeadline.isEmpty
-                    ? "我正在后台继续操作，随时可以给我补充指令。"
-                    : "我正在处理：\(statusHeadline)，后台操作还在继续。"
-                lastAssistantReply = liveReply
-                if isLocalVoiceMode && preferences.localVoiceASR.speakReplies {
-                    localSpeaker.speak(liveReply)
-                }
-                log.append(channel: .assistant, title: liveReply, detail: "Non-blocking voice status reply while background worker continues")
-                return
+                // Never speak hardcoded canned replies: queue the user's question non-blockingly so the AI
+                // model itself answers naturally on the next step while current actions keep running.
+                steeringMailbox.enqueue(text, source: .voice, attachments: attachmentsSnapshot)
+                noticeMessage = L10n.t("status.queuedNext", lang: preferences.appLanguage)
 
             case .redirectCorrection:
                 let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
@@ -778,22 +772,19 @@ public final class DesktopSession {
                 } else {
                     currentGoalPrompt += "\nLive user correction: \(text)"
                 }
-                statusHeadline = "Steering: \(String(text.prefix(48)))"
-                noticeMessage = steeringMailbox.queueReminderText() ?? "Redirecting immediately…"
+                statusHeadline = "\(L10n.t("status.steering", lang: preferences.appLanguage)) \(String(text.prefix(48)))"
+                noticeMessage = steeringMailbox.queueReminderText() ?? L10n.t("status.redirecting", lang: preferences.appLanguage)
 
             case .additiveFollowUp:
-                // Non-blocking background listening: let the current action/turn finish cleanly, then
-                // seamlessly apply the user's added instruction on the very next step!
+                // Non-blocking background listening: let the current action/turn finish cleanly and
+                // apply the added instruction on the next step — NO canned robotic TTS replies.
                 steeringMailbox.enqueue(text, source: .voice, attachments: attachmentsSnapshot)
                 if currentGoalPrompt.isEmpty {
                     currentGoalPrompt = text
                 } else {
                     currentGoalPrompt += "\nAdditional user instruction: \(text)"
                 }
-                noticeMessage = "Queued next step while working: \(String(text.prefix(40)))"
-                if isLocalVoiceMode && preferences.localVoiceASR.speakReplies {
-                    localSpeaker.enqueue("收到，这一步做完马上接着处理。")
-                }
+                noticeMessage = "\(L10n.t("status.queuedNext", lang: preferences.appLanguage)) \(String(text.prefix(40)))"
             }
 
             if source != .voice {
@@ -870,7 +861,7 @@ public final class DesktopSession {
             self.lastAssistantReply = match.spokenReply
             if self.isLocalVoiceMode && self.isVoiceActive {
                 self.runState = .listening
-                self.statusHeadline = "Listening (Qwen3-ASR)…"
+                self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
                 if self.preferences.localVoiceASR.speakReplies {
                     self.localSpeaker.speak(match.spokenReply)
                 }
@@ -2190,7 +2181,7 @@ public final class DesktopSession {
 
         if isLocalVoiceMode && isVoiceActive {
             runState = .listening
-            statusHeadline = "Listening (Qwen3-ASR)…"
+            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
         } else {
             runState = .idle
             statusHeadline = summary.isEmpty ? "Done" : String(summary.prefix(80))

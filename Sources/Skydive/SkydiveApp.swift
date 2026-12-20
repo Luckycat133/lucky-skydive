@@ -60,6 +60,7 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
 
         session.bootstrap()
         observeComposerVisibility()
+        observeAppLanguage()
 
         let swipeMonitor = ComposerDockSwipeMonitor(
             isComposerVisible: { [weak self] in self?.launcherController?.isVisible ?? false },
@@ -151,6 +152,18 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     private func activeTargetScreen() -> NSScreen? {
         let mouseLoc = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func observeAppLanguage() {
+        _ = withObservationTracking {
+            session.preferences.appLanguage
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.installMainMenu()
+                self?.menuBarController?.rebuildMenu()
+                self?.observeAppLanguage()
+            }
+        }
     }
 
     private func observeComposerVisibility() {
@@ -315,30 +328,33 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
     // MARK: - Native App & Edit Menu (Cmd+C/V/X/A, Cmd+, Settings)
 
     private func installMainMenu() {
+        let lang = session.preferences.appLanguage
+        func t(_ key: String) -> String { L10n.t(key, lang: lang) }
+
         let mainMenu = NSMenu()
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Skydive")
-        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
-        appMenu.addItem(withTitle: "History & Queue…", action: #selector(menuOpenHistory), keyEquivalent: "y")
-        appMenu.addItem(withTitle: "Memory & Notes…", action: #selector(menuOpenNotes), keyEquivalent: "m")
-        appMenu.addItem(withTitle: "Session Inspector…", action: #selector(menuOpenInspector), keyEquivalent: "i")
-        appMenu.addItem(withTitle: "Practice Lab…", action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
-        appMenu.addItem(withTitle: "Setup & Permissions Guide…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
+        appMenu.addItem(withTitle: t("menu.settings"), action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: t("menu.history"), action: #selector(menuOpenHistory), keyEquivalent: "y")
+        appMenu.addItem(withTitle: t("menu.notes"), action: #selector(menuOpenNotes), keyEquivalent: "m")
+        appMenu.addItem(withTitle: t("menu.inspector"), action: #selector(menuOpenInspector), keyEquivalent: "i")
+        appMenu.addItem(withTitle: t("menu.practiceLab"), action: #selector(menuOpenPracticeLab), keyEquivalent: "p")
+        appMenu.addItem(withTitle: t("menu.onboarding"), action: #selector(menuOpenOnboarding), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: t("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: t("menu.edit"))
+        editMenu.addItem(withTitle: t("menu.undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: t("menu.redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: t("menu.cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: t("menu.copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: t("menu.paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: t("menu.selectAll"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 

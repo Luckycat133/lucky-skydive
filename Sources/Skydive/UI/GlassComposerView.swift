@@ -642,8 +642,9 @@ struct GlassComposerView: View {
         let availableEfforts = active.availableEffortLevels
         let models = quickModelChoices
         return Menu {
+            let lang = session.preferences.appLanguage
             if availableEfforts.count > 1 || availableEfforts != [.none] {
-                Section("Reasoning Effort") {
+                Section(L10n.t("menu.reasoning", lang: lang)) {
                     ForEach(availableEfforts) { effort in
                         Button {
                             setReasoningEffort(effort)
@@ -659,7 +660,7 @@ struct GlassComposerView: View {
                 Divider()
             }
 
-            Section("Provider Profile") {
+            Section(L10n.t("menu.provider", lang: lang)) {
                 ForEach(session.preferences.profiles) { profile in
                     let label = profile.name.hasSuffix(profile.model)
                         ? profile.name
@@ -670,7 +671,7 @@ struct GlassComposerView: View {
                             session.log.resetConnectionHealth()
                             if session.runState == .error {
                                 session.runState = .idle
-                                session.statusHeadline = "Ready"
+                                session.statusHeadline = L10n.t("status.ready", lang: lang)
                                 session.noticeMessage = nil
                             }
                         }
@@ -687,7 +688,7 @@ struct GlassComposerView: View {
 
             Divider()
 
-            Section("Model (\(active.name))") {
+            Section("\(L10n.t("menu.model", lang: lang)) (\(active.name))") {
                 ForEach(models) { item in
                     Button {
                         if item.id != active.model {
@@ -695,7 +696,7 @@ struct GlassComposerView: View {
                             session.log.resetConnectionHealth()
                             if session.runState == .error {
                                 session.runState = .idle
-                                session.statusHeadline = "Ready"
+                                session.statusHeadline = L10n.t("status.ready", lang: lang)
                                 session.noticeMessage = nil
                             }
                         }
@@ -710,7 +711,7 @@ struct GlassComposerView: View {
                 Button {
                     Task { await session.preferences.refreshModelsForActiveProfile() }
                 } label: {
-                    Label("Refresh Models…", systemImage: "arrow.clockwise")
+                    Label(L10n.t("btn.refreshModels", lang: lang), systemImage: "arrow.clockwise")
                 }
             }
         } label: {
@@ -720,15 +721,16 @@ struct GlassComposerView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("\(active.name) · \(active.model) · Effort: \(currentReasoningEffort.displayName)")
-        .accessibilityLabel("Reasoning Effort: \(currentReasoningEffort.displayName)")
+        .help("\(active.name) · \(active.model) · \(currentReasoningEffort.displayName)")
+        .accessibilityLabel("\(L10n.t("menu.reasoning", lang: session.preferences.appLanguage)): \(currentReasoningEffort.displayName)")
     }
 
     // MARK: - Context Menu (keeps main capsule 100% uncluttered)
 
     @ViewBuilder
     private var composerContextMenu: some View {
-        Menu("Model: \(session.preferences.activeProfile.name)") {
+        let lang = session.preferences.appLanguage
+        Menu("\(L10n.t("menu.model", lang: lang)): \(session.preferences.activeProfile.name)") {
             ForEach(session.preferences.profiles) { profile in
                 Button {
                     session.preferences.selectedProfileID = profile.id
@@ -742,7 +744,7 @@ struct GlassComposerView: View {
             }
         }
 
-        Menu("Reasoning: \(currentReasoningEffort.displayName)") {
+        Menu("\(L10n.t("menu.reasoning", lang: lang)): \(currentReasoningEffort.displayName)") {
             ForEach(session.preferences.activeProfile.availableEffortLevels) { effort in
                 Button {
                     setReasoningEffort(effort)
@@ -756,15 +758,15 @@ struct GlassComposerView: View {
             }
         }
 
-        Menu("Safety: \(session.preferences.safetyStrictness.rawValue.capitalized)") {
+        Menu("\(L10n.t("menu.safety", lang: lang)): \(L10n.t("opt.safety.\(session.preferences.safetyStrictness.rawValue)", lang: lang))") {
             ForEach(SafetyStrictness.allCases) { level in
                 Button {
                     session.preferences.safetyStrictness = level
                 } label: {
                     if level == session.preferences.safetyStrictness {
-                        Label(level.displayName, systemImage: "checkmark")
+                        Label(L10n.t("opt.safety.\(level.rawValue)", lang: lang), systemImage: "checkmark")
                     } else {
-                        Text(level.displayName)
+                        Text(L10n.t("opt.safety.\(level.rawValue)", lang: lang))
                     }
                 }
             }
@@ -772,16 +774,16 @@ struct GlassComposerView: View {
 
         Divider()
 
-        Button("Attach File…") {
+        Button(L10n.t("menu.attachFile", lang: lang)) {
             presentFileAttachmentPicker()
         }
-        Button("Paste Image") {
+        Button(L10n.t("menu.pasteImage", lang: lang)) {
             if !session.pasteAttachmentFromClipboard() {
                 session.noticeMessage = "No image or file found on the clipboard."
             }
         }
         if !session.pendingAttachments.isEmpty {
-            Button("Clear Attachments (\(session.pendingAttachments.count))") {
+            Button("\(L10n.t("menu.clearAttachments", lang: lang)) (\(session.pendingAttachments.count))") {
                 session.clearAttachments()
             }
         }
@@ -789,32 +791,34 @@ struct GlassComposerView: View {
         Divider()
 
         if session.isVoiceActive {
-            Button(session.isMicrophoneMuted ? "Unmute Microphone" : "Mute Microphone") {
+            Button(session.isMicrophoneMuted ? L10n.t("menu.unmuteMic", lang: lang) : L10n.t("menu.muteMic", lang: lang)) {
                 session.toggleMicrophoneMute()
             }
         }
         if session.runState == .working && canSubmit {
-            Button("Queue Draft as Next Task") {
+            Button(L10n.t("menu.queueDraft", lang: lang)) {
                 session.queuePromptForNextTask()
             }
         }
-        Button("New Conversation") {
+        Button(L10n.t("menu.newConversation", lang: lang)) {
             session.startNewConversation()
         }
-        Button(session.showsUsagePlatter ? "Hide Session Usage Pill" : "Show Session Usage Pill") {
+        Button(session.showsUsagePlatter ? L10n.t("menu.hideUsage", lang: lang) : L10n.t("menu.showUsage", lang: lang)) {
             session.showsUsagePlatter.toggle()
         }
-        Button("Collapse to Blossom") { session.glassForm = .collapsed }
+        Button(L10n.t("menu.collapseBlossom", lang: lang)) { session.glassForm = .collapsed }
         if session.annotationCount > 0 {
-            Button("Clear Screen Annotations") { session.clearAnnotations() }
+            Button(L10n.t("menu.clearAnnotations", lang: lang)) { session.clearAnnotations() }
         }
 
         Divider()
 
-        Button("History & Queue…", action: onOpenHistory)
-        Button("Memory & Notes…", action: onOpenNotes)
-        Button("Session Inspector…", action: onOpenInspector)
-        Button("Settings…", action: onOpenSettings)
+        Button(L10n.t("menu.history", lang: lang), action: onOpenHistory)
+        Button(L10n.t("menu.notes", lang: lang), action: onOpenNotes)
+        if session.preferences.showsDeveloperSettings {
+            Button(L10n.t("menu.inspector", lang: lang), action: onOpenInspector)
+        }
+        Button(L10n.t("menu.settings", lang: lang), action: onOpenSettings)
     }
 }
 

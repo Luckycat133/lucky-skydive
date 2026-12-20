@@ -172,7 +172,7 @@ extension DesktopSession {
         isTranscribingLocalVoice = false
         if !wasWorking {
             runState = .listening
-            statusHeadline = "Listening (Qwen3-ASR)…"
+            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
             glassForm = .collapsed
             desktopInput.resetCancellation()
         }
@@ -216,7 +216,7 @@ extension DesktopSession {
                 guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
                 if warmed.isReachable {
                     if self.runState != .working && !self.isTranscribingLocalVoice {
-                        self.statusHeadline = "Listening (Qwen3-ASR)…"
+                        self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
                     }
                     self.log.append(channel: .system, title: "Qwen3-ASR ready", detail: warmed.detail)
                 } else {
@@ -254,7 +254,7 @@ extension DesktopSession {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         func restoreIdleHeadline() {
             if isVoiceActive && runState != .working {
-                statusHeadline = "Listening (Qwen3-ASR)…"
+                statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
             } else if runState == .working {
                 statusHeadline = priorHeadline
             }
@@ -283,11 +283,13 @@ extension DesktopSession {
             return
         }
 
-        if LocalVoiceCommitPolicy.isMeaninglessVoiceFiller(trimmed) {
+        let expectingConfirmation = pendingGuardianAssessment != nil
+            || Date().timeIntervalSince(lastAssistantAskedQuestionAt) < 20
+        if LocalVoiceCommitPolicy.isMeaninglessVoiceFiller(trimmed, expectingConfirmation: expectingConfirmation) {
             log.append(
                 channel: .system,
-                title: "Ignored short voice filler",
-                detail: "Filtered non-command filler: “\(trimmed)”"
+                title: "Ignored short voice filler / silence hallucination",
+                detail: "Filtered non-command utterance: “\(trimmed)”"
             )
             restoreIdleHeadline()
             return
@@ -325,7 +327,7 @@ extension DesktopSession {
         let priorHeadline = statusHeadline
         isTranscribingLocalVoice = true
         if runState != .working {
-            statusHeadline = "Transcribing voice (Qwen3-ASR)…"
+            statusHeadline = L10n.t("status.transcribing", lang: preferences.appLanguage)
         }
         // Speculative parallel screen-capture warmup: start capture while Qwen3-ASR transcribes (~200ms)
         // so the live screenshot is already hot in memory the millisecond ASR returns.
@@ -354,7 +356,8 @@ extension DesktopSession {
                 pcm16Data: pcm16Data,
                 sampleRate: sampleRate,
                 settings: preferences.localVoiceASR,
-                contextPrompt: asrContextPrompt
+                contextPrompt: asrContextPrompt,
+                apiKey: preferences.sttAPIKey()
             )
             let transcript = await adaptiveMemory.applyASRCorrections(to: rawTranscript)
             let teardownValid = manualFlushTeardownGeneration.map {
@@ -413,7 +416,7 @@ extension DesktopSession {
 
             if preferences.localVoiceASR.allowAppleOfflineFallback && appleSpeechAuthorized {
                 if runState != .working {
-                    statusHeadline = "Transcribing voice (Apple Speech)…"
+                    statusHeadline = L10n.t("status.transcribing", lang: preferences.appLanguage)
                 }
                 let wavData = WAVAudioEncoder.encodePCM16Mono(pcm16Data, sampleRate: sampleRate)
                 do {
@@ -469,7 +472,7 @@ extension DesktopSession {
                         )
                     }
                     if isVoiceActive && runState != .working {
-                        statusHeadline = "Listening (Qwen3-ASR)…"
+                        statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
                     } else if runState == .working {
                         statusHeadline = priorHeadline
                     }
@@ -480,7 +483,7 @@ extension DesktopSession {
             noticeMessage = error.localizedDescription
             log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
             if isVoiceActive && runState != .working {
-                statusHeadline = "Listening (Qwen3-ASR)…"
+                statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
             } else if runState == .working {
                 statusHeadline = priorHeadline
             }

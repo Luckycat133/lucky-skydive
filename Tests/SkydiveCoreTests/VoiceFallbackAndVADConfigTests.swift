@@ -868,4 +868,47 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         let dialogFrame = FrameChangeFingerprint(values: dialogVals)
         XCTAssertTrue(dialogFrame.hasMeaningfulChange(comparedTo: baseline))
     }
+
+    func testSilenceHallucinationFilterLowEnergyGateAndGenericSTTEndpointURLs() {
+        // 1. Common Whisper/Qwen-ASR silence hallucinations ("Okay.", "Thank you.", "谢谢观看") are filtered when idle/working
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("Okay.", expectingConfirmation: false))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("ok", expectingConfirmation: false))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("Thank you.", expectingConfirmation: false))
+        XCTAssertTrue(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("谢谢观看。", expectingConfirmation: false))
+        // But when Skydive explicitly asked for confirmation, "Okay." / "好的" is accepted!
+        XCTAssertFalse(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("Okay.", expectingConfirmation: true))
+        XCTAssertFalse(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("好的。", expectingConfirmation: true))
+        // Real commands always pass
+        XCTAssertFalse(LocalVoiceCommitPolicy.isMeaninglessVoiceFiller("打开系统设置", expectingConfirmation: false))
+
+        // 2. Low-energy ambient room rustle (< 0.018 peak RMS) is dropped BEFORE ever hitting STT
+        let acc = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 400)
+        func makePCM(amplitude: Int16, durationMs: Int) -> Data {
+            let count = 16 * durationMs
+            var data = Data(capacity: count * 2)
+            for i in 0..<count {
+                let sample: Int16 = (i % 2 == 0) ? amplitude : -amplitude
+                var le = sample.littleEndian
+                withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+            }
+            return data
+        }
+        XCTAssertNil(acc.append(pcm16Chunk: makePCM(amplitude: 180, durationMs: 300), isSpeaking: true))
+        XCTAssertNil(acc.append(pcm16Chunk: makePCM(amplitude: 0, durationMs: 450), isSpeaking: false),
+                     "Very quiet ambient noise must be rejected before transcription")
+
+        // 3. Generic OpenAI-compatible STT URL normalization supports local and cloud endpoints without double /v1
+        XCTAssertEqual(
+            LocalQwenASRClient.transcriptionEndpointURL(from: "http://127.0.0.1:8990")?.absoluteString,
+            "http://127.0.0.1:8990/v1/audio/transcriptions"
+        )
+        XCTAssertEqual(
+            LocalQwenASRClient.transcriptionEndpointURL(from: "https://api.openai.com/v1")?.absoluteString,
+            "https://api.openai.com/v1/audio/transcriptions"
+        )
+        XCTAssertEqual(
+            LocalQwenASRClient.transcriptionEndpointURL(from: "https://api.groq.com/openai/v1/audio/transcriptions")?.absoluteString,
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        )
+    }
 }

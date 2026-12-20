@@ -9,6 +9,7 @@ public struct LocalVoiceASRSettings: Codable, Hashable, Sendable {
     public static let defaultSilenceCommitMs: Int = 450
     public static let defaultAllowAppleOfflineFallback: Bool = true
     public static let defaultEnableVoiceProcessing: Bool = true
+    public static let keychainCredentialID = UUID(uuidString: "A4D53E19-6E0C-4A9F-B2A1-57D8F30E1122")!
 
     public var enabled: Bool
     public var baseURL: String
@@ -235,9 +236,10 @@ public enum LocalVoiceCommitPolicy {
         return nil
     }
 
-    /// Rejects meaningless 1-2 character noise hallucinations (e.g. "一", "嗯", "啊", "uh")
-    /// that often occur on ambient clicks or breaths, while ALWAYS preserving explicit stop commands ("停").
-    public static func isMeaninglessVoiceFiller(_ raw: String) -> Bool {
+    /// Rejects meaningless 1-2 character noise hallucinations AND common Whisper/Qwen-ASR silence
+    /// hallucinations ("Okay.", "Thank you.", "谢谢观看", etc.), while ALWAYS preserving explicit
+    /// stop commands ("停") and short confirmation replies when `expectingConfirmation == true`.
+    public static func isMeaninglessVoiceFiller(_ raw: String, expectingConfirmation: Bool = false) -> Bool {
         let trimmed = raw
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
             .lowercased()
@@ -247,7 +249,18 @@ public enum LocalVoiceCommitPolicy {
             "一", "嗯", "啊", "哦", "呃", "哎", "诶", "唔", "嘿", "喂", "呵", "哈",
             "嗯嗯", "啊啊", "哦哦", "uh", "um", "ah", "oh", "eh", "hm", "hmm", "mm", "mhm"
         ]
-        return fillers.contains(trimmed)
+        if fillers.contains(trimmed) { return true }
+        if !expectingConfirmation {
+            let silenceHallucinations: Set<String> = [
+                "ok", "okay", "thank you", "thanks", "thanks for watching", "thank you for watching",
+                "bye", "bye bye", "you're welcome", "subtitles by", "amara.org",
+                "好", "好的", "谢谢", "谢谢大家", "谢谢观看", "感谢观看", "请订阅", "字幕", "再见"
+            ]
+            if silenceHallucinations.contains(trimmed) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Recognizes explicit spoken approval/denial phrases when a Safety Guardian card is waiting.
@@ -396,6 +409,7 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private var silenceCommitMs: Int
     private let preRollLimitBytes: Int
     private let minVoicedDurationMs: Double
+    private let minPeakSpeechRMS: Float
     private let trailingKeepBytes: Int
     private let maxUtteranceBytes: Int
 
@@ -416,6 +430,7 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
         self.silenceCommitMs = LocalVoiceASRSettings.clampSilenceCommitMs(silenceCommitMs)
         self.preRollLimitBytes = self.bytesPerMillisecond * 250
         self.minVoicedDurationMs = 200
+        self.minPeakSpeechRMS = 0.018
         self.trailingKeepBytes = self.bytesPerMillisecond * 150
         self.maxUtteranceBytes = self.bytesPerMillisecond * 30_000
     }
@@ -530,7 +545,7 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 activeBuffer.append(pcm16Chunk)
                 silenceAccumulatedMs += chunkMs
                 if silenceAccumulatedMs >= Double(silenceCommitMs) {
-                    let hadEnoughSpeech = voicedDurationMs >= minVoicedDurationMs
+                    let hadEnoughSpeech = voicedDurationMs >= minVoicedDurationMs && peakSpeechRMS >= minPeakSpeechRMS
                     let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
                     let completed = hadEnoughSpeech ? Data(activeBuffer.prefix(keepEnd)) : nil
                     activeBuffer.removeAll(keepingCapacity: true)
@@ -566,7 +581,7 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 peakSpeechRMS = 0
                 noiseEscapeAccumulatedMs = 0
             }
-            guard inSpeech, voicedDurationMs >= 160 else { return nil }
+            guard inSpeech, voicedDurationMs >= 160, peakSpeechRMS >= minPeakSpeechRMS else { return nil }
             let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
             return Data(activeBuffer.prefix(keepEnd))
         }
@@ -617,27 +632,33 @@ public actor LocalQwenASRClient {
 
     public func checkHealth(baseURL: String) async -> LocalQwenASRHealth {
         let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let probePaths = ["/api/dictation/status", "/health", "/v1/models"]
+        let baseRoot = trimmed.hasSuffix("/v1") ? String(trimmed.dropLast(3)) : trimmed
+        let probePaths = [
+            "\(baseRoot)/api/dictation/status",
+            "\(baseRoot)/health",
+            "\(baseRoot)/v1/models",
+            "\(trimmed)/models"
+        ]
         var validURL = false
-        for path in probePaths {
-            guard let url = URL(string: "\(trimmed)\(path)") else { continue }
+        for candidate in probePaths {
+            guard let url = URL(string: candidate) else { continue }
             validURL = true
             var req = URLRequest(url: url)
             req.timeoutInterval = 1.8
             if let (_, resp) = try? await session.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode) {
-                return LocalQwenASRHealth(isReachable: true, detail: "Qwen3-ASR online (\(trimmed))")
+                return LocalQwenASRHealth(isReachable: true, detail: "Speech service online (\(trimmed))")
             }
         }
         guard validURL else {
-            return LocalQwenASRHealth(isReachable: false, detail: "Invalid Qwen ASR URL")
+            return LocalQwenASRHealth(isReachable: false, detail: "Invalid Speech-to-Text URL")
         }
-        return LocalQwenASRHealth(isReachable: false, detail: "Qwen3-ASR offline at \(trimmed)")
+        return LocalQwenASRHealth(isReachable: false, detail: "Speech service offline at \(trimmed)")
     }
 
-    /// Checks whether the local Qwen3-ASR server is online, and if offline + `autoStartLocalServer`
-    /// is enabled, launches `qwen-asr serve --port <port> --idle-unload-minutes 10` on demand.
+    /// Checks whether the speech server is online, and if a local loopback server is offline +
+    /// `autoStartLocalServer` is enabled, attempts to launch a local STT server on demand.
     public func ensureServerReady(settings: LocalVoiceASRSettings) async -> LocalQwenASRHealth {
         let initial = await checkHealth(baseURL: settings.baseURL)
         if initial.isReachable || !settings.autoStartLocalServer {
@@ -649,22 +670,37 @@ public actor LocalQwenASRClient {
         }
         return LocalQwenASRHealth(
             isReachable: false,
-            detail: "Could not start local qwen-asr server at \(settings.baseURL). Run `qwen-asr serve --port 8990`."
+            detail: "Speech server offline at \(settings.baseURL)."
         )
+    }
+
+    public static func transcriptionEndpointURL(from baseURL: String) -> URL? {
+        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty else { return nil }
+        let endpoint: String
+        if trimmed.hasSuffix("/audio/transcriptions") {
+            endpoint = trimmed
+        } else if trimmed.hasSuffix("/v1") {
+            endpoint = "\(trimmed)/audio/transcriptions"
+        } else {
+            endpoint = "\(trimmed)/v1/audio/transcriptions"
+        }
+        return URL(string: endpoint)
     }
 
     public func transcribe(
         pcm16Data: Data,
         sampleRate: Int = 16_000,
         settings: LocalVoiceASRSettings,
-        contextPrompt: String = ""
+        contextPrompt: String = "",
+        apiKey: String = ""
     ) async throws -> String {
         let wavData = WAVAudioEncoder.encodePCM16Mono(pcm16Data, sampleRate: sampleRate)
         do {
-            return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt)
+            return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt, apiKey: apiKey)
         } catch {
             if settings.autoStartLocalServer, await tryStartLocalServer(baseURL: settings.baseURL) {
-                return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt)
+                return try await uploadWAV(wavData: wavData, settings: settings, contextPrompt: contextPrompt, apiKey: apiKey)
             }
             throw error
         }
@@ -673,17 +709,22 @@ public actor LocalQwenASRClient {
     private func uploadWAV(
         wavData: Data,
         settings: LocalVoiceASRSettings,
-        contextPrompt: String
+        contextPrompt: String,
+        apiKey: String
     ) async throws -> String {
         let trimmed = settings.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: "\(trimmed)/v1/audio/transcriptions") else {
-            throw SkydiveError.invalidCommand("Invalid Qwen ASR URL: \(settings.baseURL)")
+        guard let url = Self.transcriptionEndpointURL(from: trimmed) else {
+            throw SkydiveError.invalidCommand("Invalid Speech-to-Text URL: \(settings.baseURL)")
         }
 
-        let boundary = "SkydiveQwenASR-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let boundary = "SkydiveSTT-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
         req.httpBody = Self.buildMultipartBody(
             wavData: wavData,
             model: settings.model,
@@ -697,17 +738,15 @@ public actor LocalQwenASRClient {
         do {
             (data, response) = try await session.data(for: req)
         } catch {
-            throw SkydiveError.providerError(
-                "Local Qwen3-ASR is not reachable at \(trimmed). Start it with `qwen-asr serve --port 8990` or enable Auto-Start in Settings → Local Mac."
-            )
+            throw SkydiveError.providerError("Speech-to-Text endpoint is not reachable at \(trimmed).")
         }
 
         guard let http = response as? HTTPURLResponse else {
-            throw SkydiveError.providerError("Non-HTTP response from Qwen3-ASR")
+            throw SkydiveError.providerError("Non-HTTP response from Speech-to-Text endpoint")
         }
         guard (200..<300).contains(http.statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
-            throw SkydiveError.providerError("Qwen3-ASR HTTP \(http.statusCode): \(body.prefix(240))")
+            throw SkydiveError.providerError("Speech-to-Text HTTP \(http.statusCode): \(body.prefix(240))")
         }
 
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

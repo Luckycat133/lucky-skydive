@@ -258,6 +258,18 @@ public final class SkydivePreferences {
         )
     }
 
+    /// Optional Keychain credential for a remote OpenAI-compatible Speech-to-Text endpoint.
+    public func sttAPIKey() -> String {
+        KeychainCredentialStore.loadAPIKey(for: LocalVoiceASRSettings.keychainCredentialID) ?? ""
+    }
+
+    public func setSTTAPIKey(_ key: String) {
+        try? KeychainCredentialStore.saveAPIKey(
+            key.trimmingCharacters(in: .whitespacesAndNewlines),
+            for: LocalVoiceASRSettings.keychainCredentialID
+        )
+    }
+
     private func saveCodable<T: Encodable>(_ value: T, key: String) {
         if let data = try? JSONEncoder().encode(value) {
             defaults.set(data, forKey: key)
