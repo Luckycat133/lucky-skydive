@@ -16,7 +16,8 @@ public enum SkydiveSystemPrompt {
         multiDisplaySummary: String = "",
         runningAppsSummary: String = "",
         turnMetadata: PromptMetadata? = nil,
-        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels,
+        includeVolatileGeometry: Bool = true
     ) -> String {
         var sections: [String] = []
 
@@ -26,15 +27,17 @@ public enum SkydiveSystemPrompt {
         """)
 
         if coordinateSpace == .norm1000 {
+            let sizePart = includeVolatileGeometry ? "; screenshot \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px" : " (exact active frame dimensions are given in each turn)"
             sections.append("""
             ## Screen Geometry
-            Coordinates: normalized 0–1000 grid (0,0 = top-left, 1000,1000 = bottom-right; screenshot \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px). Cursor speed: \(cursorSpeed.rawValue). Symbolic hotkeys: \(symbolicHotKeysEnabled ? "yes" : "no").
+            Coordinates: normalized 0–1000 grid (0,0 = top-left, 1000,1000 = bottom-right\(sizePart)). Cursor speed: \(cursorSpeed.rawValue). Symbolic hotkeys: \(symbolicHotKeysEnabled ? "yes" : "no").
             Faint red 100-unit grid lines and edge ruler numbers (100..900) mark exact X (top) and Y (left/right) in 0–1000 space. Red `[N]` badges match `click_mouse(element_id: N)`.
             """)
         } else {
+            let sizePart = includeVolatileGeometry ? "\(Int(pictureSize.width)) × \(Int(pictureSize.height)) px" : "exact per-turn frame pixels"
             sections.append("""
             ## Screen Geometry
-            Picture: \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px (top-left origin). Cursor speed: \(cursorSpeed.rawValue). Symbolic hotkeys: \(symbolicHotKeysEnabled ? "yes" : "no").
+            Picture: \(sizePart) (top-left origin). Cursor speed: \(cursorSpeed.rawValue). Symbolic hotkeys: \(symbolicHotKeysEnabled ? "yes" : "no").
             Accessibility `center=(x,y)`, red `[N]` badges, and the faint red 100px coordinate ruler (`X` along top, `Y` along left/right edges) are ALREADY in exact picture pixels.
             """)
         }
@@ -97,12 +100,18 @@ public enum SkydiveSystemPrompt {
         symbolicHotKeysEnabled: Bool,
         customInstructions: String,
         memorySummary: String,
-        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCapabilityEmulator.ModelCoordinateSpace = .pixels,
+        includeVolatileGeometry: Bool = true
     ) -> String {
         var sections: [String] = []
-        let coordLine: String = (coordinateSpace == .norm1000)
-            ? "Coordinates: normalized 0–1000 grid (0,0 = top-left, 1000,1000 = bottom-right; picture \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px). Red 100-unit ruler ticks mark X (top) and Y (left/right); red [N] badges match `click #N`."
-            : "Picture: \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px (top-left origin). Faint red 100px ruler ticks mark exact X (top) and Y (left/right) picture pixels; red [N] badges match `click #N`."
+        let coordLine: String
+        if coordinateSpace == .norm1000 {
+            let sizePart = includeVolatileGeometry ? "; picture \(Int(pictureSize.width)) × \(Int(pictureSize.height)) px" : ""
+            coordLine = "Coordinates: normalized 0–1000 grid (0,0 = top-left, 1000,1000 = bottom-right\(sizePart)). Red 100-unit ruler ticks mark X (top) and Y (left/right); red [N] badges match `click #N`."
+        } else {
+            let sizePart = includeVolatileGeometry ? "\(Int(pictureSize.width)) × \(Int(pictureSize.height)) px" : "active frame pixels"
+            coordLine = "Picture: \(sizePart) (top-left origin). Faint red 100px ruler ticks mark exact X (top) and Y (left/right) picture pixels; red [N] badges match `click #N`."
+        }
         sections.append("""
         You are Skydive, a fast macOS desktop agent. Output concise single-line commands (no Markdown, no JSON, no tool calls). Each line runs immediately as you write it.
         \(coordLine)

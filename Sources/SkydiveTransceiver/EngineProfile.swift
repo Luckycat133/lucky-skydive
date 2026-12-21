@@ -39,7 +39,7 @@ public enum EngineProviderKind: String, Codable, CaseIterable, Sendable, Identif
         case .openAIRealtime: return "gpt-4o-realtime-preview"
         case .openAICompatible: return "gpt-4o"
         case .geminiLive: return "models/gemini-2.0-flash-exp"
-        case .anthropic: return "claude-sonnet-4-20250514"
+        case .anthropic: return "claude-sonnet-5-5"
         }
     }
 
@@ -128,10 +128,10 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 supportedEffortLevels: [.none]
             ),
             EngineProfile(
-                name: "anthropic/claude-sonnet-4-20250514",
+                name: "anthropic/claude-sonnet-5-5",
                 provider: .anthropic,
                 baseURL: "https://api.anthropic.com/v1",
-                model: "claude-sonnet-4-20250514",
+                model: "claude-sonnet-5-5",
                 reasoningEffort: .medium,
                 supportedEffortLevels: [.none, .low, .medium, .high]
             ),

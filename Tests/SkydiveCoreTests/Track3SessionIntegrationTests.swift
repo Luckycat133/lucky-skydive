@@ -103,4 +103,82 @@ final class Track3SessionIntegrationTests: XCTestCase {
         )
         XCTAssertNil(resized)
     }
+
+    func testPromptCacheStabilityBreakpointsSortedKeysAndClaude55Default() throws {
+        // 1. Default Anthropic model is claude-sonnet-5-5
+        XCTAssertEqual(EngineProviderKind.anthropic.defaultModel, "claude-sonnet-5-5")
+
+        // 2. Byte-static system prompt does NOT change when window resizes (230x408 -> 674x408)
+        let pSmall = SkydiveSystemPrompt.buildFastLinePrompt(
+            pictureSize: CGSize(width: 230, height: 408),
+            displayBounds: CGRect(x: 100, y: 100, width: 230, height: 408),
+            cursorSpeed: .fast,
+            symbolicHotKeysEnabled: true,
+            customInstructions: "",
+            memorySummary: "",
+            coordinateSpace: .norm1000,
+            includeVolatileGeometry: false
+        )
+        let pLarge = SkydiveSystemPrompt.buildFastLinePrompt(
+            pictureSize: CGSize(width: 674, height: 408),
+            displayBounds: CGRect(x: 100, y: 100, width: 674, height: 408),
+            cursorSpeed: .fast,
+            symbolicHotKeysEnabled: true,
+            customInstructions: "",
+            memorySummary: "",
+            coordinateSpace: .norm1000,
+            includeVolatileGeometry: false
+        )
+        XCTAssertEqual(pSmall, pLarge, "System prompt must stay byte-identical across window resizes for KV-cache reuse")
+
+        // 3. Anthropic request emits 3 ephemeral cache_control breakpoints + deterministic sorted JSON bytes
+        let anthProfile = EngineProfile(
+            name: "Claude 5.5",
+            provider: .anthropic,
+            baseURL: "https://api.anthropic.com/v1",
+            model: "claude-sonnet-5-5"
+        )
+        let anthMsgs: [[String: Any]] = [
+            ["role": "user", "content": [["type": "text", "text": "Turn 1"]]],
+            ["role": "assistant", "content": [["type": "text", "text": "OK"]]],
+            ["role": "user", "content": [["type": "text", "text": "Turn 2"]]]
+        ]
+        let req1 = try VisionTurnClient.buildAnthropicMessagesRequest(
+            profile: anthProfile,
+            apiKey: "test-key",
+            systemPrompt: "Static system prompt",
+            messages: anthMsgs
+        )
+        let req2 = try VisionTurnClient.buildAnthropicMessagesRequest(
+            profile: anthProfile,
+            apiKey: "test-key",
+            systemPrompt: "Static system prompt",
+            messages: anthMsgs
+        )
+        XCTAssertEqual(req1.httpBody, req2.httpBody, "Sorted JSON serialization must yield byte-identical request bodies")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req1.httpBody)) as? [String: Any])
+        let sysBlocks = try XCTUnwrap(body["system"] as? [[String: Any]])
+        XCTAssertEqual((sysBlocks.first?["cache_control"] as? [String: String])?["type"], "ephemeral")
+        let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        XCTAssertEqual((tools.last?["cache_control"] as? [String: String])?["type"], "ephemeral")
+        let wireMsgs = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        let prevUserBlocks = try XCTUnwrap(wireMsgs[0]["content"] as? [[String: Any]])
+        XCTAssertEqual((prevUserBlocks.last?["cache_control"] as? [String: String])?["type"], "ephemeral")
+
+        // 4. OpenAI native API attaches sticky prompt_cache_key
+        let oaiProfile = EngineProfile(
+            name: "OpenAI",
+            provider: .openAICompatible,
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o"
+        )
+        let oaiReq = try VisionTurnClient.buildOpenAIChatRequest(
+            profile: oaiProfile,
+            apiKey: "test-key",
+            messages: [["role": "system", "content": "sys"]],
+            promptCacheKey: "session-cache-123"
+        )
+        let oaiBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(oaiReq.httpBody)) as? [String: Any])
+        XCTAssertEqual(oaiBody["prompt_cache_key"] as? String, "session-cache-123")
+    }
 }

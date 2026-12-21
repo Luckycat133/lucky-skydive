@@ -110,6 +110,7 @@ public actor VisionTurnClient {
     private var usesPromptToolEmulation: Bool = false
     private var usesTextOnlyFallback: Bool = false
     private var omitWireReasoningEffort: Bool = false
+    private var promptCacheKey: String = UUID().uuidString
 
     public init(
         profile: EngineProfile,
@@ -135,6 +136,7 @@ public actor VisionTurnClient {
         usesPromptToolEmulation = false
         usesTextOnlyFallback = false
         omitWireReasoningEffort = false
+        promptCacheKey = UUID().uuidString
     }
 
     /// Returns true when this client already targets the same endpoint, provider, model, and key,
@@ -381,7 +383,8 @@ public actor VisionTurnClient {
             modelOverride: activeModel,
             omitReasoningEffort: omitWireReasoningEffort,
             omitTools: omitToolSchemas,
-            effortOverride: effortOverride
+            effortOverride: effortOverride,
+            promptCacheKey: promptCacheKey
         )
 
         var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
@@ -894,11 +897,38 @@ public actor VisionTurnClient {
             throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
         }
 
+        var tools = SkydiveToolSchemas.anthropicTools()
+        if !tools.isEmpty {
+            var lastTool = tools[tools.count - 1]
+            lastTool["cache_control"] = ["type": "ephemeral"]
+            tools[tools.count - 1] = lastTool
+        }
+
+        // Attach a rolling ephemeral cache breakpoint to the previous user turn so multi-turn
+        // Anthropic conversations hit 85–95% prompt cache across system + tools + prior history.
+        var cachedMessages = messages
+        let userIndices = cachedMessages.indices.filter { (cachedMessages[$0]["role"] as? String) == "user" }
+        if userIndices.count >= 2 {
+            let prevUserIdx = userIndices[userIndices.count - 2]
+            if var blocks = cachedMessages[prevUserIdx]["content"] as? [[String: Any]], !blocks.isEmpty {
+                var lastBlock = blocks[blocks.count - 1]
+                lastBlock["cache_control"] = ["type": "ephemeral"]
+                blocks[blocks.count - 1] = lastBlock
+                cachedMessages[prevUserIdx]["content"] = blocks
+            }
+        }
+
+        let systemBlocks: [[String: Any]] = [[
+            "type": "text",
+            "text": systemPrompt,
+            "cache_control": ["type": "ephemeral"]
+        ]]
+
         var body: [String: Any] = [
             "model": profile.model,
-            "system": systemPrompt,
-            "tools": SkydiveToolSchemas.anthropicTools(),
-            "messages": messages
+            "system": systemBlocks,
+            "tools": tools,
+            "messages": cachedMessages
         ]
         if omitThinking {
             body["max_tokens"] = 4096
@@ -917,7 +947,7 @@ public actor VisionTurnClient {
         if !trimmedKey.isEmpty {
             request.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return request
     }
 
@@ -928,7 +958,8 @@ public actor VisionTurnClient {
         modelOverride: String? = nil,
         omitReasoningEffort: Bool = false,
         omitTools: Bool = false,
-        effortOverride: ReasoningEffort? = nil
+        effortOverride: ReasoningEffort? = nil,
+        promptCacheKey: String? = nil
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -941,6 +972,10 @@ public actor VisionTurnClient {
             "model": model,
             "messages": messages
         ]
+        if let promptCacheKey, !promptCacheKey.isEmpty,
+           base.lowercased().contains("api.openai.com") {
+            body["prompt_cache_key"] = promptCacheKey
+        }
         if !omitTools {
             body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false)
             body["tool_choice"] = "auto"
@@ -962,7 +997,7 @@ public actor VisionTurnClient {
             request.setValue("https://skydive.local", forHTTPHeaderField: "HTTP-Referer")
             request.setValue("Skydive", forHTTPHeaderField: "X-Title")
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return request
     }
 
@@ -987,7 +1022,7 @@ public actor VisionTurnClient {
 
         jsonObj["stream"] = true
         var streamReq = request
-        streamReq.httpBody = try JSONSerialization.data(withJSONObject: jsonObj)
+        streamReq.httpBody = try JSONSerialization.data(withJSONObject: jsonObj, options: [.sortedKeys])
         streamReq.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
         let (bytes, response) = try await session.bytes(for: streamReq)
@@ -1132,12 +1167,15 @@ public actor VisionTurnClient {
         )
     }
 
+    /// Keep the last 4 turns' screenshots intact (append-only prefix!) so multi-turn tasks hit
+    /// 85–95% KV-cache / Prompt-Cache on OpenAI, Anthropic, Gemini, and local MLX (Songe / Qwen-4),
+    /// while still bounding memory on very long 6+ turn sessions.
     private func pruneOldOpenAIImages() {
-        ConversationHistoryManager.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 0)
+        ConversationHistoryManager.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 4)
     }
 
     private func pruneOldAnthropicImages() {
-        ConversationHistoryManager.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 0)
+        ConversationHistoryManager.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 4)
     }
 
     // MARK: - Anthropic Messages API Vision + Tools

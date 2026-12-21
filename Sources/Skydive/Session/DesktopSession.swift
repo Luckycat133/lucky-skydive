@@ -1500,8 +1500,9 @@ public final class DesktopSession {
                 previousClickROIFingerprint = lastClickPicturePoint.flatMap { LocalROIFingerprint(imageData: frame.jpegData, center: $0) }
                 lastTurnHadMutatingAction = false
 
-                // Keep `systemPrompt` byte-identical across steps so local MLX (Songe) and cloud
-                // KV-cache prefix caching stay hot; place volatile apps/tasks/timing in `dynamicContext`.
+                // Keep `systemPrompt` 100% byte-identical across steps AND window resizes/switches so
+                // OpenAI/Anthropic/Gemini prompt caches and local MLX (Songe/Qwen-4) KV-cache prefix
+                // reuse stay hot; place volatile frame size/apps/tasks/timing in `perTurnDynamicContext`.
                 let effectiveFastLineMode = (preferences.harnessMode == .fastLineStream && profile.provider != .anthropic)
                 let coordSpace = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: profile.model)
                 let systemPrompt: String = effectiveFastLineMode
@@ -1512,7 +1513,8 @@ public final class DesktopSession {
                         symbolicHotKeysEnabled: preferences.inputSettings.symbolicHotKeysEnabled,
                         customInstructions: profile.customInstructions,
                         memorySummary: memoryText,
-                        coordinateSpace: coordSpace
+                        coordinateSpace: coordSpace,
+                        includeVolatileGeometry: false
                     )
                     : SkydiveSystemPrompt.build(
                         pictureSize: frame.primaryViewportSize,
@@ -1525,15 +1527,17 @@ public final class DesktopSession {
                         multiDisplaySummary: frame.multiDisplayLayout?.promptDescription() ?? "",
                         runningAppsSummary: "",
                         turnMetadata: nil,
-                        coordinateSpace: coordSpace
+                        coordinateSpace: coordSpace,
+                        includeVolatileGeometry: false
                     )
+                let frameGeometryLine = "Active screenshot: \(Int(frame.primaryViewportSize.width)) × \(Int(frame.primaryViewportSize.height)) px"
                 let learnedHint = await adaptiveMemory.matchingPromptContext(for: currentGoalPrompt)
                 let baseDynamicContext = SkydiveSystemPrompt.buildPerTurnDynamicContext(
                     runningAppsSummary: runningAppsSummary,
                     activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
-                let perTurnDynamicContext = [visibleWindowsSummary, axDeltaNote, baseDynamicContext, learnedHint, visualNoChangeNote]
+                let perTurnDynamicContext = [frameGeometryLine, visibleWindowsSummary, axDeltaNote, baseDynamicContext, learnedHint, visualNoChangeNote]
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
 
@@ -1899,8 +1903,10 @@ public final class DesktopSession {
 
                     let needsFastSettle = dispatch.executedActions.contains { action in
                         switch action {
-                        case .draw, .ink, .clearAnnotations, .vfs, .stop: return false
-                        default: return true
+                        case .draw, .ink, .clearAnnotations, .vfs, .stop, .listWindows, .listMenus, .captureScope:
+                            return false
+                        default:
+                            return true
                         }
                     }
                     if needsFastSettle {
@@ -1908,7 +1914,10 @@ public final class DesktopSession {
                             stallDetector.recordAction(summary: lastMutating.humanSummary, preState: currentFingerprint)
                             lastTurnHadMutatingAction = true
                         }
-                        await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
+                        let allFeedbackBackgroundAX = !dispatch.feedback.isEmpty
+                            && dispatch.feedback.allSatisfy { $0.result.contains("(background AX)") || $0.result.contains("(background PID)") }
+                        let settleMs = allFeedbackBackgroundAX ? 55 : 180
+                        await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: settleMs)
                     }
                     continue
                 }
@@ -2535,8 +2544,7 @@ public final class DesktopSession {
             activeCaptureScopeIsDesktop = false
             activeZoomDesktopRect = nil
             activeZoomImageSize = nil
-            let focusMsg = await MacAppFocusController.focusApplication(named: target.ownerBundleIdentifier ?? target.ownerName)
-            let msg = "OK: selected window wid=\(target.windowID) \(target.ownerName) \"\(target.windowTitle)\". \(focusMsg)"
+            let msg = "OK: selected window wid=\(target.windowID) \(target.ownerName) \"\(target.windowTitle)\" in background (use focus_app only if foreground focus is required)."
             log.append(channel: .command, title: action.humanSummary, detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
@@ -2645,12 +2653,11 @@ public final class DesktopSession {
             cursorOverlay.triggerElementHighlight(
                 rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
                 label: nil,
-                isBackground: false
+                isBackground: true
             )
-            cursorOverlay.updatePosition(desktopPt)
             do {
-                try await desktopInput.executeAtDesktopPoint(desktopPt, button: button, count: count)
-                let msg = "OK: zoomed \(button.rawValue) click at exact desktop (\(Int(desktopPt.x)), \(Int(desktopPt.y)))."
+                try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
+                let msg = "OK: zoomed \(button.rawValue) click at exact desktop (\(Int(desktopPt.x)), \(Int(desktopPt.y))) without moving user cursor."
                 log.append(channel: .command, title: action.humanSummary, detail: msg)
                 return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
             } catch {
@@ -2743,17 +2750,42 @@ public final class DesktopSession {
                     }
                 }
 
-                // Rung 2: Live desktop-coordinate click (0.0 px drift) with Skydive comet trail + ripple + highlight
+                // Rung 2: True background PID click (`CGEvent.postToPid`) for non-Chromium backgrounded windows
+                // (zero cursor hijack, zero focus steal!) with Skydive icy-cyan highlight pulse.
                 if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
                     let liveCenter = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
+                    if isTargetBackgrounded, !isChromium, let targetPID {
+                        do {
+                            if try await desktopInput.executeClickToPID(at: liveCenter, button: button, count: count, pid: targetPID) {
+                                cursorOverlay.triggerElementHighlight(
+                                    rect: liveFrame,
+                                    label: latestAXLabelsByID[elementID],
+                                    isBackground: true
+                                )
+                                let msg = "OK (background PID): clicked live AX element [\(elementID)] at (\(Int(liveCenter.x)), \(Int(liveCenter.y)))."
+                                log.append(channel: .command, title: action.humanSummary, detail: msg)
+                                return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                            }
+                        } catch {
+                            return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
+                        }
+                    }
+
+                    // Rung 3: Live desktop-coordinate click (0.0 px drift). When target is backgrounded or cursor speed
+                    // is `.instant`, use non-stealing click (saves & immediately restores the user's physical cursor);
+                    // otherwise fly Skydive's comet dart cursor + double ripple + highlight.
                     cursorOverlay.triggerElementHighlight(
                         rect: liveFrame,
                         label: latestAXLabelsByID[elementID],
-                        isBackground: false
+                        isBackground: isTargetBackgrounded
                     )
-                    cursorOverlay.updatePosition(liveCenter)
                     do {
-                        try await desktopInput.executeAtDesktopPoint(liveCenter, button: button, count: count)
+                        if isTargetBackgrounded || !preferences.inputSettings.cursorSpeed.pointsPerSecond.isFinite {
+                            try await desktopInput.executeNonStealingDesktopClick(at: liveCenter, button: button, count: count)
+                        } else {
+                            cursorOverlay.updatePosition(liveCenter)
+                            try await desktopInput.executeAtDesktopPoint(liveCenter, button: button, count: count)
+                        }
                         let msg = "OK: clicked live AX element [\(elementID)] at exact desktop (\(Int(liveCenter.x)), \(Int(liveCenter.y)))."
                         log.append(channel: .command, title: action.humanSummary, detail: msg)
                         return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
@@ -2976,15 +3008,27 @@ public final class DesktopSession {
                 }
             }
             if !executedInBackground {
-                if case .click(_, _, let maybePt) = resolvedAction, let pt = maybePt {
+                if case .click(let button, let count, let maybePt) = resolvedAction, let pt = maybePt {
                     let desktopPt = desktopInput.desktopPoint(from: pt)
+                    let targetPID = activeTargetWindowPin?.ownerPID
+                    let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    let isTargetBackgrounded = (!activeCaptureScopeIsDesktop && targetPID != nil && targetPID != frontPID)
+                    let isChromium = Self.isChromiumOrElectronBundle(activeTargetWindowPin?.ownerBundleIdentifier)
                     cursorOverlay.triggerElementHighlight(
                         rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
                         label: nil,
-                        isBackground: false
+                        isBackground: true
                     )
+                    if isTargetBackgrounded, !isChromium, let targetPID,
+                       try await desktopInput.executeClickToPID(at: desktopPt, button: button, count: count, pid: targetPID) {
+                        executedInBackground = true
+                    } else {
+                        // Save & immediately restore the user's real mouse position so raw clicks never hijack the pointer
+                        try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
+                    }
+                } else {
+                    try await desktopInput.execute(resolvedAction)
                 }
-                try await desktopInput.execute(resolvedAction)
             }
             let endTs = SessionTimestamp()
             let sample = CommandTimingSample(

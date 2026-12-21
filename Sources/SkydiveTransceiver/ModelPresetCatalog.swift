@@ -105,7 +105,7 @@ public struct ModelPreset: Identifiable, Equatable, Sendable {
             category: .byokCloud,
             provider: .anthropic,
             baseURL: "https://api.anthropic.com/v1",
-            model: "claude-sonnet-4-20250514",
+            model: "claude-sonnet-5-5",
             recommendedMaxCaptureDimension: 1280,
             recommendedJPEGQuality: 0.68
         ),

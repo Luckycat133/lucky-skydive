@@ -144,6 +144,85 @@ public final class DesktopInput: @unchecked Sendable {
         try await performClick(at: desktopPt, button: button, count: count)
     }
 
+    /// True background click via `CGEvent.postToPid(pid)` — zero cursor movement, zero focus steal.
+    @discardableResult
+    public func executeClickToPID(
+        at desktopPoint: CGPoint,
+        button: MouseButtonKind,
+        count: ClickCountKind,
+        pid: pid_t
+    ) async throws -> Bool {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard pid > 0 else { return false }
+        let desktopPt = desktopPoint
+        let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
+            switch button {
+            case .left: return (.leftMouseDown, .leftMouseUp, .left)
+            case .right: return (.rightMouseDown, .rightMouseUp, .right)
+            case .middle: return (.otherMouseDown, .otherMouseUp, .center)
+            }
+        }()
+        let totalClicks = Int(count.numericCount)
+        for clickIndex in 1...totalClicks {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            guard let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: desktopPt, mouseButton: cgButton),
+                  let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: desktopPt, mouseButton: cgButton) else {
+                return false
+            }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            down.postToPid(pid)
+            onSyntheticEventMarker?(false)
+            try await Task.sleep(for: .milliseconds(max(16, settings.pressMilliseconds)))
+            onSyntheticEventMarker?(true)
+            up.postToPid(pid)
+            onSyntheticEventMarker?(false)
+            if clickIndex < totalClicks {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        return true
+    }
+
+    /// Instant desktop click that saves the user's current physical mouse position, clicks at `desktopPoint`,
+    /// and immediately restores the user's physical cursor so background/non-intrusive tasks never drag
+    /// the user's pointer away across the screen.
+    public func executeNonStealingDesktopClick(
+        at desktopPoint: CGPoint,
+        button: MouseButtonKind,
+        count: ClickCountKind
+    ) async throws {
+        if checkCancelled() { throw SkydiveError.cancelled }
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        let savedUserPoint = CGEvent(source: nil)?.location
+        let desktopPt = desktopPoint
+        onCursorClick?(desktopPt, button)
+        let totalClicks = Int(count.numericCount)
+        for clickIndex in 1...totalClicks {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            postMouseButton(button: button, down: true, at: desktopPt, clickCount: Int64(clickIndex))
+            try await Task.sleep(for: .milliseconds(max(18, settings.pressMilliseconds)))
+            postMouseButton(button: button, down: false, at: desktopPt, clickCount: Int64(clickIndex))
+            if clickIndex < totalClicks {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        if let savedUserPoint {
+            onSyntheticEventMarker?(true)
+            CGWarpMouseCursorPosition(savedUserPoint)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            onSyntheticEventMarker?(false)
+            lock.withLock { currentLocation = savedUserPoint }
+        }
+    }
+
     public func execute(_ action: DesktopAction) async throws {
         if checkCancelled() { throw SkydiveError.cancelled }
 
