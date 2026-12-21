@@ -60,4 +60,47 @@ final class Track3SessionIntegrationTests: XCTestCase {
         XCTAssertTrue(SafetyGuardian.isMutatingAction(.setValue(elementID: 1, value: "x")))
         XCTAssertTrue(SafetyGuardian.isMutatingAction(.clickZoom(button: .left, count: .single, point: .zero)))
     }
+
+    func testAXStateDeltaCompactTreeUpdateSavesTokensOnStableWindowAndRefreshesOnResize() {
+        let baseLines = [
+            "[1] Window \"Calculator\"",
+            "  [2] StaticText val=\"0\"",
+            "  [3] Button \"1\" center=(40,200) size=48x48",
+            "  [4] Button \"2\" center=(96,200) size=48x48",
+            "  [5] Button \"3\" center=(152,200) size=48x48",
+            "  [6] Button \"=\" center=(208,260) size=48x48",
+            "  [7] Button \"+\" center=(208,200) size=48x48"
+        ]
+        // Identical tree on same window -> ultra-compact unchanged notice
+        let unchanged = AXStateDelta.compactTreeUpdate(
+            previousWindowKey: "wid1_230x408",
+            previousLines: baseLines,
+            currentWindowKey: "wid1_230x408",
+            currentLines: baseLines
+        )
+        XCTAssertNotNil(unchanged)
+        XCTAssertTrue(unchanged?.contains("unchanged") == true)
+
+        // Small single-value edit on same window -> compact delta only (much smaller than full tree)
+        var edited = baseLines
+        edited[1] = "  [2] StaticText val=\"123\""
+        let delta = AXStateDelta.compactTreeUpdate(
+            previousWindowKey: "wid1_230x408",
+            previousLines: baseLines,
+            currentWindowKey: "wid1_230x408",
+            currentLines: edited
+        )
+        XCTAssertNotNil(delta)
+        XCTAssertTrue(delta?.contains("val=\"123\"") == true)
+        XCTAssertLessThan(delta?.count ?? 999, baseLines.joined(separator: "\n").count)
+
+        // Window resized (e.g. Basic 230x408 -> Scientific 674x408) -> must return nil to force full refresh!
+        let resized = AXStateDelta.compactTreeUpdate(
+            previousWindowKey: "wid1_230x408",
+            previousLines: baseLines,
+            currentWindowKey: "wid1_674x408",
+            currentLines: edited
+        )
+        XCTAssertNil(resized)
+    }
 }

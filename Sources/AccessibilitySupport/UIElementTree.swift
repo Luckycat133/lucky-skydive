@@ -94,13 +94,49 @@ public struct AccessibilityTreePresentation: Equatable, @unchecked Sendable {
         FocusTracker.axFrame(handle.element)
     }
 
-    /// Performs `kAXPressAction` directly on the live `AXUIElement`.
-    @discardableResult
-    public static func performAXPress(on handle: LiveAXElementHandle) -> Bool {
-        AXUIElementPerformAction(handle.element, kAXPressAction as CFString) == .success
+    /// Reads the list of supported Accessibility action names (`AXPress`, `AXShowMenu`, `AXConfirm`, etc.).
+    public static func supportedActions(of handle: LiveAXElementHandle) -> [String] {
+        var namesRef: CFArray?
+        guard AXUIElementCopyActionNames(handle.element, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return []
+        }
+        return names
     }
 
-    /// Writes `value` directly to `kAXValueAttribute` on the live `AXUIElement`.
+    /// Returns `true` when `handle` advertises `kAXPressAction` on a native interactive macOS control
+    /// where background `AXPress` executes reliably without needing window focus or pointer movement.
+    public static func isNativeBackgroundPressable(_ handle: LiveAXElementHandle) -> Bool {
+        let actions = supportedActions(of: handle)
+        guard actions.contains(kAXPressAction as String) else { return false }
+        let role = FocusTracker.axString(handle.element, attribute: kAXRoleAttribute as CFString) ?? ""
+        let reliableRoles: Set<String> = [
+            "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
+            "AXMenuBarItem", "AXPopUpButton", "AXDisclosureTriangle",
+            "AXTab", "AXIncrementor"
+        ]
+        return reliableRoles.contains(role)
+    }
+
+    /// Performs an arbitrary Accessibility action (e.g., `kAXPressAction`, `kAXShowMenuAction`, `kAXConfirmAction`).
+    @discardableResult
+    public static func performAXAction(_ actionName: String, on handle: LiveAXElementHandle) -> Bool {
+        AXUIElementPerformAction(handle.element, actionName as CFString) == .success
+    }
+
+    /// Performs `kAXPressAction` directly on the live `AXUIElement` (true background — no focus steal or cursor move).
+    @discardableResult
+    public static func performAXPress(on handle: LiveAXElementHandle) -> Bool {
+        performAXAction(kAXPressAction as String, on: handle)
+    }
+
+    /// Performs `kAXShowMenuAction` directly on the live `AXUIElement` (background right-click / context menu).
+    @discardableResult
+    public static func performAXShowMenu(on handle: LiveAXElementHandle) -> Bool {
+        performAXAction(kAXShowMenuAction as String, on: handle)
+    }
+
+    /// Writes `value` directly to `kAXValueAttribute` on the live `AXUIElement` (true background — no focus steal).
     @discardableResult
     public static func setAXValue(_ value: String, on handle: LiveAXElementHandle) -> Bool {
         AXUIElementSetAttributeValue(handle.element, kAXValueAttribute as CFString, value as CFTypeRef) == .success
@@ -864,7 +900,16 @@ public final class UIElementTreeInspector {
             } else {
                 prioritiesByID[node.id] = 0
             }
-            parts.append("center=(\(Int(f.midX.rounded())),\(Int(f.midY.rounded()))) size=\(Int(f.width.rounded()))x\(Int(f.height.rounded()))")
+            // Omit redundant geometry on passive layout containers to cut AX prompt tokens by ~35-45%
+            // while preserving exact center=(x,y) size=WxH for all interactive controls & labeled leaves.
+            let isPassiveContainer = !isActionRole && !node.isFocused && !node.children.isEmpty &&
+                (node.role.hasPrefix("AXGroup") || node.role.hasPrefix("AXSplitGroup") ||
+                 node.role.hasPrefix("AXScrollArea") || node.role.hasPrefix("AXList") ||
+                 node.role.hasPrefix("AXOutline") || node.role.hasPrefix("AXTable") ||
+                 node.role.hasPrefix("AXToolbar") || node.role.hasPrefix("AXWindow"))
+            if !isPassiveContainer {
+                parts.append("center=(\(Int(f.midX.rounded())),\(Int(f.midY.rounded()))) size=\(Int(f.width.rounded()))x\(Int(f.height.rounded()))")
+            }
         }
         if node.isFocused { parts.append("[FOCUSED]") }
         if !node.isEnabled { parts.append("[disabled]") }

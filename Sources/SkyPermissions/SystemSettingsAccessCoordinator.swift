@@ -210,7 +210,12 @@ public enum SystemSettingsApp {
             let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
             let ownerName = info[kCGWindowOwnerName as String] as? String ?? ""
             let matchesPID = settingsPID != nil && ownerPID == settingsPID
-            let matchesName = ownerName == "System Settings" || ownerName == "System Preferences"
+            let matchesName = ownerName == "System Settings"
+                || ownerName == "System Preferences"
+                || ownerName == "系统设置"
+                || ownerName == "系统偏好设置"
+                || ownerName == "システム設定"
+                || ownerName == "시스템 설정"
             guard matchesPID || matchesName else { continue }
 
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
@@ -369,6 +374,101 @@ public struct PermissionSidebarGuide: Equatable, Sendable {
         "Select the old Skydive row, click – to clear the previous signature, then drag Skydive in again."
     }
 
+    /// Resolves whether the live permission companion UI should render Simplified Chinese copy
+    /// (respecting Skydive's `skydive.appLanguage` setting first, then macOS system language).
+    public static func prefersChineseUI() -> Bool {
+        if let stored = UserDefaults.standard.string(forKey: "skydive.appLanguage") {
+            if stored == "zh-Hans" { return true }
+            if stored == "en" || stored == "ja" || stored == "ko" { return false }
+        }
+        return (Locale.preferredLanguages.first ?? "en").lowercased().hasPrefix("zh")
+    }
+
+    public var localizedHeadlineTitle: String {
+        guard Self.prefersChineseUI() else { return headlineTitle }
+        switch permission {
+        case .screenRecording: return "开启录屏与系统录音"
+        case .accessibility: return "开启辅助功能控制"
+        case .microphone: return "开启麦克风权限"
+        }
+    }
+
+    public var localizedStatusSummary: String {
+        guard Self.prefersChineseUI() else { return statusSummary }
+        switch stage {
+        case .openingSettings:
+            return "正在打开「系统设置 → 隐私与安全性」…"
+        case .awaitingDragOrToggle:
+            return "将下方 Skydive 拖入系统设置列表，或直接打开开关。"
+        case .authentication:
+            return offersTouchID
+                ? "请按触控 ID 完成授权确认。"
+                : "请输入管理员密码完成授权确认。"
+        case .granted:
+            switch permission {
+            case .screenRecording: return "录屏与系统录音已开启。"
+            case .accessibility: return "辅助功能控制已开启。"
+            case .microphone: return "麦克风权限已开启。"
+            }
+        }
+    }
+
+    public var localizedSteps: [InstructionStep] {
+        guard Self.prefersChineseUI() else { return steps }
+        let step1Completed = stage == .authentication || stage == .granted
+        let step1Active = stage == .openingSettings || stage == .awaitingDragOrToggle
+        let step2Completed = stage == .granted
+        let step2Active = stage == .authentication
+        let step3Completed = stage == .granted
+        let step3Active = stage == .granted
+
+        let step1Title: String
+        let step1Detail: String
+        switch permission {
+        case .screenRecording:
+            step1Title = "将 Skydive 拖入「录屏与系统录音」列表"
+            step1Detail = "若列表中已有 Skydive，直接打开右侧开关即可。"
+        case .accessibility:
+            step1Title = "将 Skydive 拖入「辅助功能」列表"
+            step1Detail = "若列表中已有 Skydive，直接打开右侧开关即可。"
+        case .microphone:
+            step1Title = "在「麦克风」列表中开启 Skydive"
+            step1Detail = "打开 Skydive 对应的开关即可启用语音对话。"
+        }
+
+        let step3Detail = permission == .screenRecording
+            ? "如系统弹出「退出并重新打开」，点击后会自动回到 Skydive 继续。"
+            : "确认后无需重启，Skydive 会自动继续下一步。"
+
+        return [
+            InstructionStep(id: 1, title: step1Title, detail: step1Detail, isActive: step1Active, isCompleted: step1Completed),
+            InstructionStep(
+                id: 2,
+                title: offersTouchID ? "用触控 ID 确认修改" : "输入 Mac 密码确认",
+                detail: offersTouchID ? "系统弹出验证窗口时轻触指纹即可。" : "系统弹出验证窗口时输入管理员密码。",
+                isActive: step2Active,
+                isCompleted: step2Completed
+            ),
+            InstructionStep(
+                id: 3,
+                title: "完成 — 自动切回 Skydive",
+                detail: step3Detail,
+                isActive: step3Active,
+                isCompleted: step3Completed
+            )
+        ]
+    }
+
+    public var localizedExistingEntryRecoveryTitle: String {
+        Self.prefersChineseUI() ? "已在列表里但仍然无效？" : existingEntryRecoveryTitle
+    }
+
+    public var localizedExistingEntryRecoveryMessage: String {
+        Self.prefersChineseUI()
+            ? "点击下方「清除旧签名记录」或在列表中选中旧项点「–」删除后，再重新拖入 Skydive。"
+            : existingEntryRecoveryMessage
+    }
+
     public var steps: [InstructionStep] {
         let step1Completed = stage == .authentication || stage == .granted
         let step1Active = stage == .openingSettings || stage == .awaitingDragOrToggle
@@ -439,6 +539,7 @@ public final class SystemSettingsAccessCoordinator {
     private var arrowWindow: PermissionGuideArrowWindow?
     private var suspendedWindows: [NSWindow] = []
     private var launchGraceDeadline: Date?
+    private var recentDropDeadline: Date?
     private var isTransitioningIn: Bool = false
     private var activeTransitionSourceKind: SkydivePermissionKind?
     @ObservationIgnored private let transitionController = SystemSettingsAccessoryTransitionController()
@@ -621,6 +722,16 @@ public final class SystemSettingsAccessCoordinator {
 
     public func setDraggingApplication(_ isDragging: Bool) {
         guide.isDraggingApplication = isDragging
+        if isDragging {
+            // Gently fade (NEVER orderOut the NSDraggingSource host window!) and hide the arrow
+            // so the user has an unobstructed view of System Settings while dragging.
+            arrowWindow?.orderOut(nil)
+            accessoryWindow?.animator().alphaValue = 0.28
+        } else {
+            accessoryWindow?.animator().alphaValue = 1.0
+            recentDropDeadline = Date().addingTimeInterval(5.5)
+            tick()
+        }
     }
 
     public func toggleExistingEntryRecovery() {
@@ -738,7 +849,7 @@ public final class SystemSettingsAccessCoordinator {
         monitorTask = Task { [weak self] in
             while !Task.isCancelled {
                 self?.tick()
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: .milliseconds(160))
             }
         }
     }
@@ -751,13 +862,17 @@ public final class SystemSettingsAccessCoordinator {
         let settingsWin = SystemSettingsApp.frontmostSettingsWindowFrame()
         let hasAuth = SystemSettingsApp.hasAuthenticationWindow()
         let isGranted = manager?.snapshot.isGranted(guide.permission) ?? false
+        let waitingAfterDrop = recentDropDeadline.map { Date() < $0 } ?? false
+        if isGranted {
+            recentDropDeadline = nil
+        }
 
         var updated = guide
         updated.offersTouchID = SystemSettingsApp.offersTouchID()
         updated.update(
             isGranted: isGranted,
             settingsWindowVisible: settingsWin != nil,
-            hasAuthenticationWindow: hasAuth
+            hasAuthenticationWindow: hasAuth || (waitingAfterDrop && !updated.isDraggingApplication)
         )
         guide = updated
 
@@ -825,14 +940,29 @@ public final class SystemSettingsAccessCoordinator {
             return
         }
 
-        accessoryWindow.setFrame(geometry.accessoryFrame, display: true, animate: accessoryWindow.isVisible)
+        // Yield window level below macOS Touch ID / SecurityAgent auth sheets so the companion
+        // never obscures the system authentication prompt.
+        let desiredLevel: NSWindow.Level = resolvedAuth ? .normal : .floating
+        if accessoryWindow.level != desiredLevel {
+            accessoryWindow.level = desiredLevel
+        }
+
+        let movedFrame = accessoryWindow.frame != geometry.accessoryFrame
+        if movedFrame {
+            accessoryWindow.setFrame(geometry.accessoryFrame, display: true, animate: false)
+        }
         if !accessoryWindow.isVisible {
+            accessoryWindow.alphaValue = guide.isDraggingApplication ? 0.28 : 1.0
             accessoryWindow.orderFrontRegardless()
         }
 
         if let arrowWindow {
+            arrowWindow.level = desiredLevel
             arrowWindow.setFrame(geometry.arrowFrame, display: true)
-            let showArrow = guide.stage != .granted && settingsWin != nil
+            let showArrow = guide.stage != .granted
+                && settingsWin != nil
+                && !guide.isDraggingApplication
+                && !resolvedAuth
             if showArrow {
                 if !arrowWindow.isVisible {
                     arrowWindow.orderFrontRegardless()

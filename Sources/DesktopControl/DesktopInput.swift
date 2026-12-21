@@ -549,6 +549,40 @@ public final class DesktopInput: @unchecked Sendable {
 
     // MARK: - Keyboard & Text Synthesis
 
+    /// Posts a keystroke (with optional modifier chord) directly to a background process via `CGEvent.postToPid`
+    /// without fronting the window or stealing keyboard focus from the user's active app.
+    @discardableResult
+    public func executeKeyToPID(keyName: String, modifiers: [String] = [], pid: pid_t) async throws -> Bool {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard pid > 0, let code = DesktopKeyMap.keyCode(for: keyName) else {
+            return false
+        }
+        var flags: CGEventFlags = []
+        for mod in modifiers {
+            if let flag = DesktopKeyMap.modifierFlag(for: mod) {
+                flags.insert(flag)
+            }
+        }
+        guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        onSyntheticEventMarker?(true)
+        down.postToPid(pid)
+        onSyntheticEventMarker?(false)
+        try await Task.sleep(for: .milliseconds(max(16, settings.pressMilliseconds)))
+        onSyntheticEventMarker?(true)
+        up.postToPid(pid)
+        onSyntheticEventMarker?(false)
+        return true
+    }
+
     private func tapKey(named name: String) async throws {
         guard let code = DesktopKeyMap.keyCode(for: name) else {
             throw SkydiveError.invalidCommand("Unsupported key name: \(name)")

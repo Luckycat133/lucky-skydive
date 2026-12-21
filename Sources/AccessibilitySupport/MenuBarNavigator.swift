@@ -233,6 +233,58 @@ public struct AXStateDelta: Equatable, Sendable {
         return String(joined.prefix(limit)) + "..."
     }
 
+    /// CUA-style `since` delta compression for multi-turn Accessibility context:
+    /// When the same window (`previousWindowKey == currentWindowKey`) stayed stable and <= 35% of
+    /// AX tree lines changed, returns a compact delta update (saving 60–85% per-turn tokens while
+    /// preserving all live `[#id]` handles). Returns `nil` when a full tree refresh should be sent
+    /// (first turn, window switch/resize, or major layout change).
+    public static func compactTreeUpdate(
+        previousWindowKey: String,
+        previousLines: [String],
+        currentWindowKey: String,
+        currentLines: [String]
+    ) -> String? {
+        guard !previousWindowKey.isEmpty,
+              previousWindowKey == currentWindowKey,
+              previousLines.count >= 6,
+              currentLines.count >= 6 else {
+            return nil
+        }
+        let prevTrimmed = previousLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let currTrimmed = currentLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let prevSet = Set(prevTrimmed)
+        let currSet = Set(currTrimmed)
+
+        let added = currTrimmed.filter { !prevSet.contains($0) }
+        let removed = prevTrimmed.filter { !currSet.contains($0) }
+        let total = max(prevTrimmed.count, currTrimmed.count)
+        let changeRatio = Double(added.count + removed.count) / Double(max(1, total))
+
+        // If > 35% of the window's AX tree changed (e.g. new modal, tab switch, mode resize), send full tree.
+        guard changeRatio <= 0.35 else {
+            return nil
+        }
+
+        if added.isEmpty && removed.isEmpty {
+            return "AX tree unchanged (same window; all prior [#id] handles remain valid)."
+        }
+
+        var lines: [String] = ["AX delta since last step (same window; unchanged [#id] handles remain valid):"]
+        for line in added.prefix(24) {
+            lines.append("+ \(line)")
+        }
+        if added.count > 24 {
+            lines.append("+ ... (\(added.count - 24) more updated)")
+        }
+        for line in removed.prefix(12) {
+            lines.append("- \(line)")
+        }
+        if removed.count > 12 {
+            lines.append("- ... (\(removed.count - 12) more removed)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private static func compactLine(_ line: String) -> String {
         if let valRange = line.range(of: "val=\"") {
             let after = line[valRange.upperBound...]

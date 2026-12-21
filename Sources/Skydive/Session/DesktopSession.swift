@@ -1244,6 +1244,9 @@ public final class DesktopSession {
             var previousAXApp: String = ""
             var previousAXWindow: String = ""
             var previousAXLines: [String] = []
+            var previousAXWindowKey: String = ""
+            var lastSentRunningAppsSummary: String = ""
+            var lastSentVisibleWindowsSummary: String = ""
             var previousClickROIFingerprint: LocalROIFingerprint?
             var lastTurnHadMutatingAction = false
             var consecutiveDoneDeferrals = 0
@@ -1360,8 +1363,15 @@ public final class DesktopSession {
                 } else if let appName = axPresentation.focus?.applicationName, !appName.isEmpty {
                     latestAXAppContext = appName
                 }
-                let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
-                let visibleWindowsSummary: String = {
+                let rawRunningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
+                let runningAppsSummary: String = {
+                    if step == 1 || rawRunningAppsSummary != lastSentRunningAppsSummary {
+                        lastSentRunningAppsSummary = rawRunningAppsSummary
+                        return rawRunningAppsSummary
+                    }
+                    return ""
+                }()
+                let rawVisibleWindowsSummary: String = {
                     let rows = visibleWindows.prefix(8).map { w -> String in
                         let frontMark = (w.ownerPID == preferredPID) ? " [frontmost]" : ""
                         let pinnedMark = (w.windowID == resolvedWindowPin?.windowID && !activeCaptureScopeIsDesktop) ? " [CAPTURED]" : ""
@@ -1372,6 +1382,16 @@ public final class DesktopSession {
                         ? "Capture scope: WINDOW wid=\(resolvedWindowPin!.windowID) \(resolvedWindowPin!.ownerName) (\(Int(frame.displayBounds.minX)),\(Int(frame.displayBounds.minY)) \(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height)))"
                         : "Capture scope: FULL DESKTOP (\(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height)))"
                     return rows.isEmpty ? scopeHeader : "\(scopeHeader)\nVisible windows (use select_window WID or scope desktop):\n" + rows.joined(separator: "\n")
+                }()
+                let visibleWindowsSummary: String = {
+                    if step == 1 || rawVisibleWindowsSummary != lastSentVisibleWindowsSummary {
+                        lastSentVisibleWindowsSummary = rawVisibleWindowsSummary
+                        return rawVisibleWindowsSummary
+                    }
+                    if let pin = resolvedWindowPin, !activeCaptureScopeIsDesktop {
+                        return "Capture scope: WINDOW wid=\(pin.windowID) \(pin.ownerName) (\(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height))) [unchanged]"
+                    }
+                    return "Capture scope: FULL DESKTOP (\(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height))) [unchanged]"
                 }()
 
                 let currentFingerprint = ActionStallDetector.StateFingerprint(
@@ -1402,23 +1422,39 @@ public final class DesktopSession {
                 let currentApp = axPresentation.focus?.applicationName ?? latestAXAppContext
                 let currentWindow = axPresentation.focus?.windowTitle ?? ""
                 let currentLines = axPresentation.text.components(separatedBy: .newlines)
+                let currentAXWindowKey = resolvedWindowPin.map {
+                    "\($0.windowID)_\(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height))"
+                } ?? "desktop_\(currentApp)_\(currentWindow)"
                 var axDeltaNote = ""
-                if step >= 2 && !previousAXLines.isEmpty {
-                    let delta = AXStateDelta.summarize(
-                        previousApp: previousAXApp,
-                        previousWindowTitle: previousAXWindow,
-                        previousLines: previousAXLines,
-                        currentApp: currentApp,
-                        currentWindowTitle: currentWindow,
-                        currentLines: currentLines
-                    )
-                    if delta != "No visible Accessibility state change." {
-                        axDeltaNote = "State delta since last step:\n\(delta)"
+                let modelAccessibilityText: String
+                if step >= 2,
+                   let compactAX = AXStateDelta.compactTreeUpdate(
+                       previousWindowKey: previousAXWindowKey,
+                       previousLines: previousAXLines,
+                       currentWindowKey: currentAXWindowKey,
+                       currentLines: currentLines
+                   ) {
+                    modelAccessibilityText = compactAX
+                } else {
+                    modelAccessibilityText = axPresentation.text
+                    if step >= 2 && !previousAXLines.isEmpty {
+                        let delta = AXStateDelta.summarize(
+                            previousApp: previousAXApp,
+                            previousWindowTitle: previousAXWindow,
+                            previousLines: previousAXLines,
+                            currentApp: currentApp,
+                            currentWindowTitle: currentWindow,
+                            currentLines: currentLines
+                        )
+                        if delta != "No visible Accessibility state change." {
+                            axDeltaNote = "State delta since last step:\n\(delta)"
+                        }
                     }
                 }
                 previousAXApp = currentApp
                 previousAXWindow = currentWindow
                 previousAXLines = currentLines
+                previousAXWindowKey = currentAXWindowKey
 
                 let visualFrameFingerprint = FrameChangeFingerprint(imageData: frame.jpegData)
                 var visualNoChangeNote = ""
@@ -1538,7 +1574,7 @@ public final class DesktopSession {
                 let turnInput = ConversationStepInput(
                     userPrompt: stepPrompt,
                     frame: modelFrame,
-                    accessibilityText: axPresentation.text,
+                    accessibilityText: modelAccessibilityText,
                     toolFeedback: pendingToolFeedback,
                     attachments: stepAttachments,
                     dynamicContext: perTurnDynamicContext
@@ -1620,6 +1656,7 @@ public final class DesktopSession {
                                         detail: "Dispatched \(action.humanSummary) while SSE stream was open"
                                     )
                                 }
+                                let layoutBefore = Self.isLayoutChangingAction(action) ? self.targetWindowLayoutSignature() : nil
                                 let actionResult = await self.executeGuardedAction(
                                     action,
                                     callID: "fast_\(step)_\(outcome.executedActions.count + 1)",
@@ -1652,6 +1689,24 @@ public final class DesktopSession {
                                 if self.interruptedForLiveSteering {
                                     self.activeTurnTask?.cancel()
                                     break lineLoop
+                                }
+                                if let layoutBefore {
+                                    try? await Task.sleep(for: .milliseconds(120))
+                                    let layoutAfter = self.targetWindowLayoutSignature()
+                                    if layoutAfter != layoutBefore {
+                                        outcome.feedback.append((
+                                            "fast_layout_\(outcome.executedActions.count)",
+                                            "layout_guard",
+                                            "Batch paused: window layout changed after \(action.humanSummary) — re-observing fresh UI."
+                                        ))
+                                        self.log.append(
+                                            channel: .system,
+                                            title: "Mid-batch layout change detected",
+                                            detail: "Paused remaining queued actions after \(action.humanSummary) so next step uses fresh coordinates."
+                                        )
+                                        self.activeTurnTask?.cancel()
+                                        break lineLoop
+                                    }
                                 }
                             }
                         }
@@ -2032,7 +2087,7 @@ public final class DesktopSession {
                 var stopSummary: String?
 
                 if !turn.toolCalls.isEmpty {
-                    for call in turn.toolCalls {
+                    for (callIdx, call) in turn.toolCalls.enumerated() {
                         if Task.isCancelled { break }
                         if interruptedForLiveSteering {
                             pendingToolFeedback.append((
@@ -2042,6 +2097,9 @@ public final class DesktopSession {
                             ))
                             continue
                         }
+                        let layoutBefore = (callIdx + 1 < turn.toolCalls.count && Self.isLayoutChangingAction(call.action))
+                            ? targetWindowLayoutSignature()
+                            : nil
                         let result = await executeGuardedAction(
                             call.action,
                             callID: call.id,
@@ -2067,6 +2125,24 @@ public final class DesktopSession {
                             shouldStop = true
                             stopSummary = result.stopSummary
                             break
+                        }
+                        if let layoutBefore {
+                            try? await Task.sleep(for: .milliseconds(120))
+                            if targetWindowLayoutSignature() != layoutBefore {
+                                for remaining in turn.toolCalls[(callIdx + 1)...] {
+                                    pendingToolFeedback.append((
+                                        remaining.id,
+                                        remaining.name,
+                                        "Skipped stale batched action: window layout changed after \(call.action.humanSummary) — re-observing fresh UI."
+                                    ))
+                                }
+                                log.append(
+                                    channel: .system,
+                                    title: "Mid-batch layout change detected",
+                                    detail: "Skipped \(turn.toolCalls.count - callIdx - 1) stale queued tool call(s) after \(call.action.humanSummary)."
+                                )
+                                break
+                            }
                         }
                     }
                 } else {
@@ -2340,6 +2416,30 @@ public final class DesktopSession {
         }
     }
 
+    private static func isLayoutChangingAction(_ action: DesktopAction) -> Bool {
+        switch action {
+        case .invokeMenu, .focusApp, .selectWindow, .openURL, .setWindowFrame, .manageWindow:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func targetWindowLayoutSignature() -> String {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if let pin = activeTargetWindowPin,
+           let liveBounds = WindowPinResolver.resolveLiveBounds(for: pin) {
+            return "wid:\(pin.windowID):\(Int(liveBounds.minX)),\(Int(liveBounds.minY)),\(Int(liveBounds.width))x\(Int(liveBounds.height)):front:\(frontPID)"
+        }
+        return "front:\(frontPID)"
+    }
+
+    private static func isChromiumOrElectronBundle(_ bundleID: String?) -> Bool {
+        guard let b = bundleID?.lowercased(), !b.isEmpty else { return false }
+        let markers = ["chrome", "chromium", "electron", "vscode", "cursor", "codex", "antigravity", "slack", "discord", "notion", "arc", "brave", "edge"]
+        return markers.contains { b.contains($0) }
+    }
+
     private static func targetPicturePoint(for action: DesktopAction) -> CGPoint? {
         switch action {
         case .click(_, _, let point): return point
@@ -2490,14 +2590,26 @@ public final class DesktopSession {
 
         if case .setValue(let elementID, let value) = action {
             if let handle = latestLiveAXElementsByID[elementID] {
+                let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: handle)
                 if AccessibilityTreePresentation.setAXValue(value, on: handle) {
-                    let msg = "OK: set AXValue on element [\(elementID)]."
+                    if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
+                        cursorOverlay.triggerElementHighlight(
+                            rect: liveFrame,
+                            label: latestAXLabelsByID[elementID],
+                            isBackground: true
+                        )
+                    }
+                    let msg = "OK (background AX): set AXValue on element [\(elementID)]."
                     log.append(channel: .command, title: action.humanSummary, detail: msg)
                     return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
                 }
-                if let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: handle),
-                   liveFrame.width >= 2, liveFrame.height >= 2 {
+                if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
                     let center = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
+                    cursorOverlay.triggerElementHighlight(
+                        rect: liveFrame,
+                        label: latestAXLabelsByID[elementID],
+                        isBackground: false
+                    )
                     cursorOverlay.updatePosition(center)
                     do {
                         try await desktopInput.executeAtDesktopPoint(center, button: .left, count: .single)
@@ -2529,6 +2641,11 @@ public final class DesktopSession {
                 zoomImageSize: zoomImgSize,
                 zoomDesktopRect: zoomDesktop,
                 isNorm1000: isNorm
+            )
+            cursorOverlay.triggerElementHighlight(
+                rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
+                label: nil,
+                isBackground: false
             )
             cursorOverlay.updatePosition(desktopPt)
             do {
@@ -2580,15 +2697,60 @@ public final class DesktopSession {
             }
         }
 
-        // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) via LIVE AXUIElement
-        // re-query (0.0 px drift) before falling back to cached picture-pixel rects.
+        // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) via CUA escalation ladder:
+        // Rung 1: True background AXPress / AXShowMenu (zero focus steal, zero cursor hijack) for native
+        //         controls when target window is backgrounded or native-pressable, with Skydive highlight glow.
+        // Rung 2: Live AXPosition/AXSize desktop-point click (0.0 px drift) with Skydive comet cursor + ripple + highlight.
         var effectiveAction = action
         var actionWasGrounded = true
         if case .clickElement(let elementID, let button, let count) = action {
             if let liveHandle = latestLiveAXElementsByID[elementID] {
-                if let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: liveHandle),
-                   liveFrame.width >= 2, liveFrame.height >= 2 {
+                let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: liveHandle)
+                let targetPID = activeTargetWindowPin?.ownerPID
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let isTargetBackgrounded = (!activeCaptureScopeIsDesktop && targetPID != nil && targetPID != frontPID)
+                let isChromium = Self.isChromiumOrElectronBundle(activeTargetWindowPin?.ownerBundleIdentifier)
+
+                // Rung 1: True background AX action (0 focus steal, 0 cursor hijack)
+                if count == .single {
+                    if button == .left,
+                       (isTargetBackgrounded || (!isChromium && AccessibilityTreePresentation.isNativeBackgroundPressable(liveHandle))),
+                       AccessibilityTreePresentation.isNativeBackgroundPressable(liveHandle),
+                       AccessibilityTreePresentation.performAXPress(on: liveHandle) {
+                        if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
+                            cursorOverlay.triggerElementHighlight(
+                                rect: liveFrame,
+                                label: latestAXLabelsByID[elementID],
+                                isBackground: true
+                            )
+                        }
+                        let msg = "OK (background AX): pressed element [\(elementID)]."
+                        log.append(channel: .command, title: action.humanSummary, detail: msg)
+                        return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                    } else if button == .right,
+                              isTargetBackgrounded,
+                              AccessibilityTreePresentation.performAXShowMenu(on: liveHandle) {
+                        if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
+                            cursorOverlay.triggerElementHighlight(
+                                rect: liveFrame,
+                                label: latestAXLabelsByID[elementID],
+                                isBackground: true
+                            )
+                        }
+                        let msg = "OK (background AX): opened context menu on element [\(elementID)]."
+                        log.append(channel: .command, title: action.humanSummary, detail: msg)
+                        return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                    }
+                }
+
+                // Rung 2: Live desktop-coordinate click (0.0 px drift) with Skydive comet trail + ripple + highlight
+                if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
                     let liveCenter = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
+                    cursorOverlay.triggerElementHighlight(
+                        rect: liveFrame,
+                        label: latestAXLabelsByID[elementID],
+                        isBackground: false
+                    )
                     cursorOverlay.updatePosition(liveCenter)
                     do {
                         try await desktopInput.executeAtDesktopPoint(liveCenter, button: button, count: count)
@@ -2796,7 +2958,34 @@ public final class DesktopSession {
         defer { physicalMonitor.isAgentOperating = false }
 
         do {
-            try await desktopInput.execute(resolvedAction)
+            // CUA background keyboard delivery (`CGEvent.postToPid`) when targeting a backgrounded native app
+            var executedInBackground = false
+            if !activeCaptureScopeIsDesktop,
+               let pin = activeTargetWindowPin,
+               pin.ownerPID != NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               !Self.isChromiumOrElectronBundle(pin.ownerBundleIdentifier) {
+                switch resolvedAction {
+                case .press(let keyName):
+                    executedInBackground = try await desktopInput.executeKeyToPID(keyName: keyName, pid: pin.ownerPID)
+                case .hotkey(let keys) where !keys.isEmpty:
+                    let mods = Array(keys.dropLast())
+                    let keyName = keys.last!
+                    executedInBackground = try await desktopInput.executeKeyToPID(keyName: keyName, modifiers: mods, pid: pin.ownerPID)
+                default:
+                    break
+                }
+            }
+            if !executedInBackground {
+                if case .click(_, _, let maybePt) = resolvedAction, let pt = maybePt {
+                    let desktopPt = desktopInput.desktopPoint(from: pt)
+                    cursorOverlay.triggerElementHighlight(
+                        rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
+                        label: nil,
+                        isBackground: false
+                    )
+                }
+                try await desktopInput.execute(resolvedAction)
+            }
             let endTs = SessionTimestamp()
             let sample = CommandTimingSample(
                 id: callID,
