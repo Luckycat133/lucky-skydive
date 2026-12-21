@@ -102,6 +102,10 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 || slug.hasPrefix("gpt-4o") || slug.hasPrefix("gpt-4.1") || slug.hasPrefix("gpt-4-turbo") {
                 return [.none]
             }
+            if slug.hasPrefix("claude-sonnet-4-6") || slug.hasPrefix("claude-sonnet-4.6")
+                || slug.hasPrefix("claude-opus-4-6") || slug.hasPrefix("claude-opus-4.6") {
+                return [.none, .low, .medium, .high, .max]
+            }
             return [ReasoningEffort.none] + ReasoningEffort.crouterCanonicalOrder
         }
     }
@@ -133,7 +137,7 @@ public struct EngineProfile: Codable, Hashable, Sendable, Identifiable {
                 baseURL: "https://api.anthropic.com/v1",
                 model: "claude-sonnet-5-5",
                 reasoningEffort: .medium,
-                supportedEffortLevels: [.none, .low, .medium, .high]
+                supportedEffortLevels: [.none, .low, .medium, .high, .extraHigh, .max]
             ),
             EngineProfile(
                 name: "openrouter/nvidia/nemotron-3.5-super-vl:free",

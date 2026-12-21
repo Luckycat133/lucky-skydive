@@ -111,6 +111,8 @@ public actor VisionTurnClient {
     private var usesTextOnlyFallback: Bool = false
     private var omitWireReasoningEffort: Bool = false
     private var promptCacheKey: String = UUID().uuidString
+    private var omitAnthropicThinkingConfig: Bool = false
+    private var lastAnthropicSystemPrompt: String?
 
     public init(
         profile: EngineProfile,
@@ -137,6 +139,8 @@ public actor VisionTurnClient {
         usesTextOnlyFallback = false
         omitWireReasoningEffort = false
         promptCacheKey = UUID().uuidString
+        omitAnthropicThinkingConfig = false
+        lastAnthropicSystemPrompt = nil
     }
 
     /// Returns true when this client already targets the same endpoint, provider, model, and key,
@@ -624,7 +628,8 @@ public actor VisionTurnClient {
             "o1", "o3", "o4", "gpt-5",
             "gemini-", "deepseek-r", "qwq", "qwen3", "qwen4",
             "claude-3.7", "claude-3-7", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
-            "claude-sonnet-5", "claude-opus-5", "claude-4", "claude-5"
+            "claude-sonnet-5", "claude-opus-5", "claude-haiku-5", "claude-fable", "claude-mythos",
+            "claude-4", "claude-5"
         ]
         if supportedPrefixes.contains(where: { slug.hasPrefix($0) }) || slug == "deepseek-reasoner" {
             return true
@@ -632,14 +637,108 @@ public actor VisionTurnClient {
         return slug.contains("gpt-5") || slug.contains("reasoner")
     }
 
-    public static func supportsAnthropicExtendedThinking(model: String) -> Bool {
+    /// Anthropic thinking wire-protocol family for a given Claude model ID.
+    public enum AnthropicThinkingMode: Equatable, Sendable {
+        /// Claude 3 / 3.5 models with no wire thinking parameter.
+        case unsupported
+        /// Claude 3.7 / 4.0 / 4.1 / 4.5 models using manual `thinking: {type: "enabled", budget_tokens: N}`.
+        case legacyBudget
+        /// Claude 4.6 / 4.7+ / 5.x / Fable / Mythos models using Adaptive Thinking
+        /// (`thinking: {type: "adaptive"}` + `output_config: {effort: ...}`).
+        case adaptive
+    }
+
+    private static func normalizedAnthropicSlug(_ model: String) -> String {
         let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let slug = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+        return lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+    }
+
+    public static func anthropicThinkingMode(for model: String) -> AnthropicThinkingMode {
+        let slug = normalizedAnthropicSlug(model)
         if slug.hasPrefix("claude-3.5") || slug.hasPrefix("claude-3-5")
-            || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku") {
+            || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku")
+            || slug.hasPrefix("claude-2") || slug.hasPrefix("claude-instant") {
+            return .unsupported
+        }
+
+        let legacyBudgetExact: Set<String> = [
+            "claude-sonnet-4", "claude-opus-4", "claude-4-sonnet", "claude-4-opus"
+        ]
+        let legacyBudgetPrefixes = [
+            "claude-3.7", "claude-3-7",
+            "claude-sonnet-4-2025", "claude-opus-4-2025",
+            "claude-sonnet-4-0", "claude-opus-4-0",
+            "claude-opus-4-1", "claude-opus-4.1",
+            "claude-sonnet-4-5", "claude-sonnet-4.5",
+            "claude-opus-4-5", "claude-opus-4.5",
+            "claude-haiku-4-5", "claude-haiku-4.5"
+        ]
+        if legacyBudgetExact.contains(slug) || legacyBudgetPrefixes.contains(where: { slug.hasPrefix($0) }) {
+            return .legacyBudget
+        }
+        return .adaptive
+    }
+
+    /// Whether the Anthropic model supports `output_config.effort = "xhigh"` (Claude 4.7+ / 5.x; false on 4.6).
+    public static func supportsAnthropicXHighEffort(model: String) -> Bool {
+        guard anthropicThinkingMode(for: model) == .adaptive else { return false }
+        let slug = normalizedAnthropicSlug(model)
+        if slug.hasPrefix("claude-sonnet-4-6") || slug.hasPrefix("claude-sonnet-4.6")
+            || slug.hasPrefix("claude-opus-4-6") || slug.hasPrefix("claude-opus-4.6") {
             return false
         }
         return true
+    }
+
+    /// Whether adaptive thinking runs by default even when `thinking` is omitted (Claude 5.x / 5.5 / Fable / Mythos),
+    /// where `thinking: {type: "disabled"}` is rejected or restricted and `max_tokens` must always budget for thinking.
+    public static func anthropicAdaptiveThinkingEnabledByDefault(model: String) -> Bool {
+        guard anthropicThinkingMode(for: model) == .adaptive else { return false }
+        let slug = normalizedAnthropicSlug(model)
+        if slug.hasPrefix("claude-sonnet-4-6") || slug.hasPrefix("claude-sonnet-4.6")
+            || slug.hasPrefix("claude-opus-4-6") || slug.hasPrefix("claude-opus-4.6")
+            || slug.hasPrefix("claude-opus-4-7") || slug.hasPrefix("claude-opus-4.7")
+            || slug.hasPrefix("claude-opus-4-8") || slug.hasPrefix("claude-opus-4.8") {
+            return false
+        }
+        return true
+    }
+
+    /// Whether the model enforces preserved-thinking prefix binding (Claude 5.x / 5.5 / Fable / Mythos),
+    /// where changing `system`, `tools`, or any earlier message (e.g. screenshot pruning or history trimming)
+    /// invalidates the cryptographic `signature` of subsequent `thinking` / `redacted_thinking` blocks.
+    public static func usesAnthropicPrefixBoundThinking(model: String) -> Bool {
+        anthropicAdaptiveThinkingEnabledByDefault(model: model)
+    }
+
+    public static func supportsAnthropicExtendedThinking(model: String) -> Bool {
+        anthropicThinkingMode(for: model) != .unsupported
+    }
+
+    public static func isAnthropicThinkingSignatureError(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 422 else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        return lower.contains("bound to a different conversation")
+            || lower.contains("prefix_mismatch_behavior")
+            || (lower.contains("invalid") && lower.contains("signature") && (lower.contains("thinking") || lower.contains("redacted_thinking")))
+            || (lower.contains("signature") && lower.contains("thinking block"))
+            || (lower.contains("invalid") && lower.contains("data") && lower.contains("redacted_thinking"))
+            || (lower.contains("thinking") && lower.contains("cannot be modified"))
+    }
+
+    public static func isAnthropicUnsupportedThinkingConfigError(statusCode: Int, responseBody: Data) -> Bool {
+        guard statusCode == 400 || statusCode == 422 else { return false }
+        guard !isAnthropicThinkingSignatureError(statusCode: statusCode, responseBody: responseBody) else { return false }
+        let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+        return lower.contains("thinking")
+            || lower.contains("output_config")
+            || (lower.contains("effort") && (
+                lower.contains("not supported")
+                || lower.contains("invalid")
+                || lower.contains("extra inputs")
+                || lower.contains("unrecognized")
+                || lower.contains("unknown")
+            ))
     }
 
     public static func reasoningEffortPayload(
@@ -686,12 +785,41 @@ public actor VisionTurnClient {
 
     public static func anthropicThinkingPayload(
         for profile: EngineProfile,
-        maxTokens: Int = 1200
+        maxTokens: Int = 1200,
+        effortOverride: ReasoningEffort? = nil
     ) -> [String: Any] {
-        guard supportsAnthropicExtendedThinking(model: profile.model) else {
+        let mode = anthropicThinkingMode(for: profile.model)
+        switch mode {
+        case .unsupported:
             return ["max_tokens": maxTokens]
+        case .legacyBudget:
+            return anthropicThinkingPayload(for: effortOverride ?? profile.effectiveReasoningEffort, maxTokens: maxTokens)
+        case .adaptive:
+            let effort = effortOverride ?? profile.effectiveReasoningEffort
+            let supportsXHigh = supportsAnthropicXHighEffort(model: profile.model)
+            let effortValue = effort.anthropicAdaptiveEffortValue(supportsXHigh: supportsXHigh)
+            if effort == .none {
+                if anthropicAdaptiveThinkingEnabledByDefault(model: profile.model) {
+                    // Claude 5.5 / Opus 5.5 / Fable reject `thinking: {type: "disabled"}` with HTTP 400;
+                    // use adaptive thinking at the lowest effort (`low`) with a safe token ceiling.
+                    return [
+                        "max_tokens": max(maxTokens, effort.anthropicAdaptiveMaxTokens),
+                        "thinking": ["type": "adaptive"],
+                        "output_config": ["effort": "low"]
+                    ]
+                }
+                // Claude 4.6 / 4.7 / 4.8 run with thinking off when `thinking` is omitted.
+                return [
+                    "max_tokens": maxTokens,
+                    "output_config": ["effort": "low"]
+                ]
+            }
+            return [
+                "max_tokens": max(maxTokens, effort.anthropicAdaptiveMaxTokens),
+                "thinking": ["type": "adaptive"],
+                "output_config": ["effort": effortValue]
+            ]
         }
-        return anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
     }
 
     public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -> String {
@@ -931,10 +1059,14 @@ public actor VisionTurnClient {
             "messages": cachedMessages
         ]
         if omitThinking {
-            body["max_tokens"] = 4096
+            if anthropicAdaptiveThinkingEnabledByDefault(model: profile.model) {
+                let effort = effortOverride ?? profile.effectiveReasoningEffort
+                body["max_tokens"] = max(4096, effort.anthropicAdaptiveMaxTokens)
+            } else {
+                body["max_tokens"] = 4096
+            }
         } else {
-            let effort = effortOverride ?? profile.effectiveReasoningEffort
-            for (key, value) in anthropicThinkingPayload(for: effort, maxTokens: 4096) {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 4096, effortOverride: effortOverride) {
                 body[key] = value
             }
         }
@@ -1174,7 +1306,8 @@ public actor VisionTurnClient {
         ConversationHistoryManager.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 4)
     }
 
-    private func pruneOldAnthropicImages() {
+    @discardableResult
+    private func pruneOldAnthropicImages() -> Int? {
         ConversationHistoryManager.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 4)
     }
 
@@ -1189,8 +1322,41 @@ public actor VisionTurnClient {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
 
-        pruneOldAnthropicImages()
-        ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 80)
+        let anthropicWireThinking = !omitAnthropicThinkingConfig
+            && Self.supportsAnthropicExtendedThinking(model: profile.model)
+        var effectiveSystemPrompt = systemPrompt
+        let effectiveEffort = effortOverride ?? profile.effectiveReasoningEffort
+        if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
+            for: effectiveEffort,
+            wireSupported: anthropicWireThinking
+        ) {
+            effectiveSystemPrompt += "\n\n" + emulatedReasoning
+        }
+
+        let earliestPrunedIndex = pruneOldAnthropicImages()
+        let didTrimFront = ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 80)
+        let systemChanged = (lastAnthropicSystemPrompt != nil && lastAnthropicSystemPrompt != effectiveSystemPrompt)
+
+        // On Claude 5.x models with preserved-thinking prefix binding (`claude-sonnet-5-5`,
+        // `claude-haiku-5-5`, `claude-opus-5-5`, `claude-fable-*`), changing `system` (dynamic
+        // `<turn_metadata>` / running apps) or mutating an earlier user turn (screenshot pruning /
+        // history trimming) invalidates the cryptographic `signature` of every subsequent
+        // `thinking` / `redacted_thinking` block. Proactively strip only the invalidated thinking
+        // blocks while preserving all `text` and `tool_use` blocks intact.
+        if Self.usesAnthropicPrefixBoundThinking(model: profile.model), !anthropicMessages.isEmpty {
+            let invalidatedFrom: Int? = {
+                if didTrimFront || systemChanged {
+                    return 0
+                }
+                if let prunedIdx = earliestPrunedIndex {
+                    return prunedIdx + 1
+                }
+                return nil
+            }()
+            if let fromIndex = invalidatedFrom {
+                ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: fromIndex)
+            }
+        }
 
         let deferredSnapshot = pendingAnthropicToolResults
         let mergedFeedback = ConversationHistoryManager.resolvedAnthropicToolFeedback(
@@ -1222,21 +1388,12 @@ public actor VisionTurnClient {
         }
         pendingAnthropicToolResults.removeAll()
 
-        let anthropicWireThinking = Self.supportsAnthropicExtendedThinking(model: profile.model)
-        var effectiveSystemPrompt = systemPrompt
-        let effectiveEffort = effortOverride ?? profile.effectiveReasoningEffort
-        if let emulatedReasoning = ModelCapabilityEmulator.reasoningEffortGuidance(
-            for: effectiveEffort,
-            wireSupported: anthropicWireThinking
-        ) {
-            effectiveSystemPrompt += "\n\n" + emulatedReasoning
-        }
-
         let request = try Self.buildAnthropicMessagesRequest(
             profile: profile,
             apiKey: apiKey,
             systemPrompt: effectiveSystemPrompt,
             messages: anthropicMessages,
+            omitThinking: omitAnthropicThinkingConfig,
             effortOverride: effortOverride
         )
         var (data, response) = try await session.data(for: request)
@@ -1247,18 +1404,69 @@ public actor VisionTurnClient {
             let (retryData, retryResponse) = try await session.data(for: request)
             data = retryData
             http = retryResponse as? HTTPURLResponse
-        } else if let status = http?.statusCode, status == 400 || status == 422,
-                  (String(data: data, encoding: .utf8) ?? "").lowercased().contains("thinking") {
+        }
+
+        // Recovery 1: Invalid thinking-block `signature` / prefix-binding mismatch (400/422) —
+        // permanently strip stale `thinking` / `redacted_thinking` blocks from history and retry.
+        // On legacy budget models (`type: "enabled"`), also omit top-level `thinking` on this turn
+        // because legacy extended thinking forbids tool-result replay without a preceding thinking block.
+        if let status = http?.statusCode,
+           Self.isAnthropicThinkingSignatureError(statusCode: status, responseBody: data) {
+            let stripped = ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: 0)
+            if stripped > 0 {
+                let retryOmitThinking = omitAnthropicThinkingConfig
+                    || Self.anthropicThinkingMode(for: profile.model) == .legacyBudget
+                let cleanedReq = try Self.buildAnthropicMessagesRequest(
+                    profile: profile,
+                    apiKey: apiKey,
+                    systemPrompt: effectiveSystemPrompt,
+                    messages: anthropicMessages,
+                    omitThinking: retryOmitThinking
+                )
+                let (retryData, retryResponse) = try await session.data(for: cleanedReq)
+                data = retryData
+                http = retryResponse as? HTTPURLResponse
+            }
+        }
+
+        // Recovery 2: Endpoint/model rejects `thinking` or `output_config.effort` parameters (400/422) —
+        // retry without thinking config and remember the fallback on success so subsequent turns stay fast.
+        if let status = http?.statusCode,
+           !omitAnthropicThinkingConfig,
+           Self.isAnthropicUnsupportedThinkingConfigError(statusCode: status, responseBody: data) {
             let noThinkReq = try Self.buildAnthropicMessagesRequest(
                 profile: profile,
                 apiKey: apiKey,
                 systemPrompt: effectiveSystemPrompt,
                 messages: anthropicMessages,
-                omitThinking: true
+                omitThinking: true,
+                effortOverride: effortOverride
             )
             let (retryData, retryResponse) = try await session.data(for: noThinkReq)
             data = retryData
             http = retryResponse as? HTTPURLResponse
+            if let retryStatus = http?.statusCode, (200...299).contains(retryStatus) {
+                omitAnthropicThinkingConfig = true
+            } else if let retryStatus = http?.statusCode,
+                      Self.isAnthropicThinkingSignatureError(statusCode: retryStatus, responseBody: data) {
+                let stripped = ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: 0)
+                if stripped > 0 {
+                    let finalReq = try Self.buildAnthropicMessagesRequest(
+                        profile: profile,
+                        apiKey: apiKey,
+                        systemPrompt: effectiveSystemPrompt,
+                        messages: anthropicMessages,
+                        omitThinking: true,
+                        effortOverride: effortOverride
+                    )
+                    let (finalData, finalResponse) = try await session.data(for: finalReq)
+                    data = finalData
+                    http = finalResponse as? HTTPURLResponse
+                    if let finalStatus = http?.statusCode, (200...299).contains(finalStatus) {
+                        omitAnthropicThinkingConfig = true
+                    }
+                }
+            }
         }
 
         guard let http, (200...299).contains(http.statusCode) else {
@@ -1272,7 +1480,9 @@ public actor VisionTurnClient {
             throw SkydiveError.wire("Malformed Anthropic response.")
         }
 
-        anthropicMessages.append(["role": "assistant", "content": content])
+        let sanitizedContent = ConversationHistoryManager.sanitizeStoredAnthropicAssistantBlocks(content)
+        anthropicMessages.append(["role": "assistant", "content": sanitizedContent])
+        lastAnthropicSystemPrompt = effectiveSystemPrompt
         committed = true
 
         var textParts: [String] = []
@@ -1285,7 +1495,10 @@ public actor VisionTurnClient {
             if bType == "text", let t = block["text"] as? String {
                 textParts.append(t)
             } else if bType == "thinking", let t = block["thinking"] as? String {
-                thinkingParts.append(t)
+                let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    thinkingParts.append(trimmed)
+                }
             } else if bType == "tool_use",
                       let callID = block["id"] as? String,
                       let name = block["name"] as? String,
