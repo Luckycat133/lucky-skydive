@@ -16,6 +16,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var onDoubleEscape: (() -> Void)?
     public var onPhysicalInterruption: ((String) -> Void)?
     public var onPacingTab: (() -> Void)?
+    /// Called on the event-tap thread for every real (non-synthetic, non-autorepeat) physical keyDown.
+    public var onPhysicalKeyDown: (@Sendable () -> Void)?
 
     public var isAgentOperating: Bool {
         get { lock.withLock { _isAgentOperating } }
@@ -239,6 +241,10 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
         switch type {
         case .keyDown:
+            // Held-key autorepeat makes no click sound; ignoring it keeps VAD usable while a key is held.
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                onPhysicalKeyDown?()
+            }
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             if keyCode == kVK_Escape {
                 let now = ProcessInfo.processInfo.systemUptime

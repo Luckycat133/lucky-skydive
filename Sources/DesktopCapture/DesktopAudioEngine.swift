@@ -44,6 +44,10 @@ public struct MicrophoneReading: Sendable {
 
 /// Real-time speech envelope follower driving Skydive's Blossom Metal shader & voice activity detection.
 public final class MicrophoneMeter: @unchecked Sendable {
+    /// Window (seconds) after a real physical keystroke during which VAD onset is suppressed,
+    /// so keyboard clicks picked up by the mic never start a fake voice utterance.
+    public static let typingSuppressionWindowSeconds: TimeInterval = 0.28
+
     private let lock = NSLock()
     private var preset: BlossomTimingPreset = .standard
     private var customSpeechThreshold: Float?
@@ -53,6 +57,7 @@ public final class MicrophoneMeter: @unchecked Sendable {
     private var speaking: Bool = false
     private var assistantSpeaking: Bool = false
     private var assistantEchoCooldownUntil: Date = .distantPast
+    private var lastKeystrokeUptime: TimeInterval = -.infinity
 
     public init(preset: BlossomTimingPreset = .standard) {
         self.preset = preset
@@ -100,7 +105,19 @@ public final class MicrophoneMeter: @unchecked Sendable {
         }
     }
 
+    /// Records a real (non-synthetic) physical keystroke. Safe to call from any thread.
+    public func notifyPhysicalKeystroke(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            lastKeystrokeUptime = uptime
+        }
+    }
+
     public func process(buffer: AVAudioPCMBuffer) -> MicrophoneReading {
+        process(buffer: buffer, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// `now` is a `systemUptime` timestamp; exposed for deterministic tests.
+    public func process(buffer: AVAudioPCMBuffer, now: TimeInterval) -> MicrophoneReading {
         guard let channelData = buffer.floatChannelData?[0], buffer.frameLength > 0 else {
             return MicrophoneReading()
         }
@@ -146,10 +163,13 @@ public final class MicrophoneMeter: @unchecked Sendable {
             // while reliably picking up normal conversational speech at 60–80cm desk distance.
             let minNearFieldRMS = max(noiseFloor * 2.0, 0.0035)
 
+            // Typing only blocks a new onset; speech that is already in progress keeps its normal release.
+            let isTypingSuppressed = (now - lastKeystrokeUptime) <= Self.typingSuppressionWindowSeconds
+
             if speaking {
                 if vadLevel < effectiveIdleThreshold { speaking = false }
             } else {
-                if vadLevel > effectiveStartThreshold && rms >= minNearFieldRMS {
+                if !isTypingSuppressed && vadLevel > effectiveStartThreshold && rms >= minNearFieldRMS {
                     speaking = true
                 }
             }
@@ -164,6 +184,7 @@ public final class MicrophoneMeter: @unchecked Sendable {
             vadLevel = 0
             speaking = false
             assistantEchoCooldownUntil = .distantPast
+            lastKeystrokeUptime = -.infinity
         }
     }
 }
@@ -172,10 +193,15 @@ public final class MicrophoneMeter: @unchecked Sendable {
 /// for bidirectional real-time voice models (OpenAI Realtime 24kHz / Gemini Live 16kHz) plus speaker playback.
 public final class DesktopAudioEngine: @unchecked Sendable {
     public var onMeterReading: ((MicrophoneReading) -> Void)?
+    /// Like `onMeterReading`, tagged with the capture generation that produced it (`0` for meter resets).
+    /// Check it with `isCaptureCurrent(_:)` after hopping threads so a stopped/replaced capture's late
+    /// readings are dropped.
+    public var onCaptureMeterReading: ((MicrophoneReading, UInt64) -> Void)?
     public var onPCM16Chunk: ((Data, Int) -> Void)?
     /// Synchronized audio + VAD callback emitted directly from the capture tap so speech state
     /// and PCM chunks never reorder across async MainActor tasks.
-    public var onPCM16ChunkWithVAD: ((Data, Int, Bool) -> Void)?
+    /// The last argument is the capture generation; check it with `isCaptureCurrent(_:)` after hopping threads.
+    public var onPCM16ChunkWithVAD: ((Data, Int, Bool, UInt64) -> Void)?
     public var onRawBuffer: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
     public var onAudioError: ((Error) -> Void)?
 
@@ -190,6 +216,9 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     /// Serializes `AVAudioEngine` / `AVAudioPlayerNode` lifecycle (`start`, `stop`, `enqueuePlaybackPCM16`,
     /// `interruptPlayback`) without ever being acquired on the CoreAudio capture tap thread.
     private let engineLock = NSLock()
+    /// Serial queue for `startAsync` / `stopAsync`. Slow CoreAudio work (VPIO setup, Bluetooth HFP
+    /// negotiation, `engine.start()`) runs here instead of on the caller's thread.
+    private let lifecycleQueue = DispatchQueue(label: "com.skydive.audio.lifecycle", qos: .userInitiated)
 
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
@@ -200,7 +229,14 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     private var isVoiceProcessingEnabled = false
     private var isMuted = false
     private var targetSampleRate: Double = 24_000
+    /// Identifies one installed tap / capture. Only lifecycle changes bump it: the tap closure captures it by
+    /// value, so bumping it without reinstalling the tap would silence capture for good.
     private var captureGeneration: UInt64 = 0
+    /// Bumped on mute so an in-flight tap callback can't deliver audio captured before the mute took effect.
+    private var muteEpoch: UInt64 = 0
+    /// Bumped by every lifecycle request (`start`, `stop`, `startAsync`, `stopAsync`). A queued async request
+    /// that is no longer the latest is skipped, so rapid on/off toggles never open the mic for a stale start.
+    private var lifecycleRequestGeneration: UInt64 = 0
 
     public var isVoiceProcessingActive: Bool {
         lock.withLock { isVoiceProcessingEnabled }
@@ -212,7 +248,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         let shouldReset = lock.withLock { () -> Bool in
             isMuted = muted
             if muted {
-                captureGeneration &+= 1
+                muteEpoch &+= 1
                 return true
             }
             return false
@@ -220,6 +256,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         if shouldReset {
             meter.reset()
             onMeterReading?(MicrophoneReading())
+            onCaptureMeterReading?(MicrophoneReading(), 0)
         }
     }
 
@@ -232,20 +269,59 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         enablePlayback: Bool = true,
         enableVoiceProcessing: Bool = true
     ) throws {
-        stop()
+        let request = advanceLifecycleRequest()
+        try startNow(
+            targetSampleRate: targetSampleRate,
+            enablePlayback: enablePlayback,
+            enableVoiceProcessing: enableVoiceProcessing,
+            request: request
+        )
+    }
+
+    /// True while `generation` is the live capture (not muted, stopped, or superseded by a newer request).
+    public func isCaptureCurrent(_ generation: UInt64) -> Bool {
+        lock.withLock { isCapturing && !isMuted && captureGeneration == generation }
+    }
+
+    /// Registers a new lifecycle request. Also invalidates the current capture generation right away, so the
+    /// tap stops delivering audio from a capture that is about to be stopped or replaced, even while the
+    /// actual CoreAudio teardown is still queued. (`isCapturing` stays set so the teardown still runs.)
+    @discardableResult
+    private func advanceLifecycleRequest() -> UInt64 {
+        lock.withLock {
+            lifecycleRequestGeneration &+= 1
+            captureGeneration &+= 1
+            return lifecycleRequestGeneration
+        }
+    }
+
+    private func isLifecycleRequestCurrent(_ request: UInt64) -> Bool {
+        lock.withLock { lifecycleRequestGeneration == request }
+    }
+
+    private func startNow(
+        targetSampleRate: Double,
+        enablePlayback: Bool,
+        enableVoiceProcessing: Bool,
+        request: UInt64
+    ) throws {
+        stopNow()
 
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw SkydiveError.permissionDenied("Allow microphone access to use voice.")
         }
 
         try engineLock.withLock {
+            // A `stop()` / newer start may have landed since this request was checked; never open the mic for it.
+            guard isLifecycleRequestCurrent(request) else { throw CancellationError() }
             do {
                 try startLocked(
                     targetSampleRate: targetSampleRate,
                     enablePlayback: enablePlayback,
-                    enableVoiceProcessing: enableVoiceProcessing
+                    enableVoiceProcessing: enableVoiceProcessing,
+                    request: request
                 )
-            } catch where enableVoiceProcessing {
+            } catch where enableVoiceProcessing && !(error is CancellationError) {
                 // Fallback gracefully if a specific virtual/Bluetooth audio device rejects VPIO.
                 engine.inputNode.removeTap(onBus: 0)
                 playerNode.stop()
@@ -254,16 +330,63 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 try startLocked(
                     targetSampleRate: targetSampleRate,
                     enablePlayback: enablePlayback,
-                    enableVoiceProcessing: false
+                    enableVoiceProcessing: false,
+                    request: request
                 )
             }
+        }
+    }
+
+    /// Non-blocking `start(...)`: runs on a private serial queue so slow CoreAudio / VPIO / Bluetooth HFP
+    /// startup never stalls the caller (e.g. `@MainActor`).
+    ///
+    /// The request is enqueued synchronously on the caller's isolation before the first suspension, so
+    /// `startAsync` / `stopAsync` calls made from one actor always execute in call order. A later
+    /// `stopAsync()` or `startAsync(...)` therefore always runs after (and supersedes) this one; if it is
+    /// already superseded when its turn comes, it throws `CancellationError` without touching CoreAudio.
+    public func startAsync(
+        targetSampleRate: Double = 24_000,
+        enablePlayback: Bool = true,
+        enableVoiceProcessing: Bool = true,
+        isolation: isolated (any Actor)? = #isolation
+    ) async throws {
+        let request = advanceLifecycleRequest()
+        try await withCheckedThrowingContinuation(isolation: isolation) { (continuation: CheckedContinuation<Void, Error>) in
+            lifecycleQueue.async { [self] in
+                guard isLifecycleRequestCurrent(request) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    try startNow(
+                        targetSampleRate: targetSampleRate,
+                        enablePlayback: enablePlayback,
+                        enableVoiceProcessing: enableVoiceProcessing,
+                        request: request
+                    )
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Non-blocking `stop()`, ordered after any previously requested `startAsync(...)`.
+    /// Skipped if a newer lifecycle request supersedes it (that request stops the engine itself first).
+    public func stopAsync() {
+        let request = advanceLifecycleRequest()
+        lifecycleQueue.async { [self] in
+            guard isLifecycleRequestCurrent(request) else { return }
+            stopNow()
         }
     }
 
     private func startLocked(
         targetSampleRate: Double,
         enablePlayback: Bool,
-        enableVoiceProcessing: Bool
+        enableVoiceProcessing: Bool,
+        request: UInt64
     ) throws {
         let inputNode = engine.inputNode
         var vpioActive = false
@@ -334,7 +457,13 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             }
         }
 
-        let startGen = lock.withLock { () -> UInt64 in
+        // VPIO / Bluetooth setup above can take seconds. If this request was superseded meanwhile, don't mint a
+        // capture generation or install the tap (checked atomically with marking the capture live).
+        let startGen = try lock.withLock { () throws -> UInt64 in
+            guard self.lifecycleRequestGeneration == request else {
+                self.isPlaybackEnabled = false
+                throw CancellationError()
+            }
             self.targetSampleRate = targetSampleRate
             self.captureGeneration &+= 1
             self.isCapturing = true
@@ -369,6 +498,11 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     }
 
     public func stop() {
+        advanceLifecycleRequest()
+        stopNow()
+    }
+
+    private func stopNow() {
         let shouldResetMeter = engineLock.withLock { () -> Bool in
             let wasCapturing = lock.withLock { () -> Bool in
                 let prev = isCapturing
@@ -391,6 +525,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         guard shouldResetMeter else { return }
         meter.reset()
         onMeterReading?(MicrophoneReading())
+        onCaptureMeterReading?(MicrophoneReading(), 0)
     }
 
     /// Plays incoming model PCM16 mono audio (e.g. from OpenAI Realtime / Gemini Live).
@@ -460,14 +595,19 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     }
 
     /// Exposed for lifecycle verification tests without touching private CoreAudio internals.
+    /// Test hook: the live tap's capture generation.
+    var captureGenerationForTesting: UInt64 {
+        lock.withLock { captureGeneration }
+    }
+
     public var isAudioEngineRunning: Bool {
         engineLock.withLock { engine.isRunning }
     }
 
     private func handleInputBuffer(_ buffer: AVAudioPCMBuffer, time: AVAudioTime, generation: UInt64) {
-        let state = lock.withLock { () -> (active: Bool, muted: Bool, rate: Int) in
+        let state = lock.withLock { () -> (active: Bool, muted: Bool, rate: Int, epoch: UInt64) in
             let active = isCapturing && captureGeneration == generation
-            return (active, isMuted, Int(targetSampleRate))
+            return (active, isMuted, Int(targetSampleRate), muteEpoch)
         }
         guard state.active else { return }
 
@@ -479,9 +619,12 @@ public final class DesktopAudioEngine: @unchecked Sendable {
 
         let reading = meter.process(buffer: buffer)
         // Re-check generation so an in-flight tap callback cannot overwrite reset meter state after mute/stop.
-        let stillActive = lock.withLock { isCapturing && !isMuted && captureGeneration == generation }
+        let stillActive = lock.withLock {
+            isCapturing && !isMuted && captureGeneration == generation && muteEpoch == state.epoch
+        }
         guard stillActive else { return }
         onMeterReading?(reading)
+        onCaptureMeterReading?(reading, generation)
 
         let chunk: Data? = converterLock.withLock {
             guard let outFmt = outputFormat else { return nil }
@@ -496,10 +639,12 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         }
 
         guard let chunk else { return }
-        let stillValid = lock.withLock { isCapturing && !isMuted && captureGeneration == generation }
+        let stillValid = lock.withLock {
+            isCapturing && !isMuted && captureGeneration == generation && muteEpoch == state.epoch
+        }
         guard stillValid else { return }
         onPCM16Chunk?(chunk, state.rate)
-        onPCM16ChunkWithVAD?(chunk, state.rate, reading.isSpeaking)
+        onPCM16ChunkWithVAD?(chunk, state.rate, reading.isSpeaking, generation)
     }
 
     /// Creates an `AVAudioConverter` with explicit mono channel mapping `[0]` whenever the input

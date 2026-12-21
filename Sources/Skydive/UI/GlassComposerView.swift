@@ -63,6 +63,7 @@ struct GlassComposerView: View {
         if session.isTranscribingLocalVoice { return "Transcribing…" }
         if session.runState == .working { return session.statusHeadline }
         if session.isVoiceActive {
+            if session.runState == .connecting { return session.statusHeadline }
             if session.isMicrophoneMuted { return "Muted" }
             if session.isAssistantSpeaking { return "Speaking…" }
             if session.isUserSpeaking { return "Hearing you…" }
@@ -241,6 +242,12 @@ struct GlassComposerView: View {
             session.permissions.request(kind)
         case .appSettings:
             onOpenSettings()
+        case .retryVoice:
+            session.noticeMessage = nil
+            if !session.isVoiceActive {
+                session.startVoiceMode()
+            }
+            return
         }
         session.noticeMessage = nil
     }
@@ -1703,11 +1710,14 @@ enum GlassNoticeAction: Equatable, Sendable {
     case permission(SkydivePermissionKind, title: String)
     /// Open Skydive's Settings window; `section` names the page the notice refers to.
     case appSettings(section: String)
+    /// Start voice mode again after a runtime microphone / voice startup failure.
+    case retryVoice
 
     var title: String {
         switch self {
         case .permission(_, let title): return title
         case .appSettings: return "Settings"
+        case .retryVoice: return "Retry"
         }
     }
 
@@ -1715,6 +1725,7 @@ enum GlassNoticeAction: Equatable, Sendable {
         switch self {
         case .permission(let kind, _): return kind.symbolName
         case .appSettings(let section): return section == "Providers" ? "key.fill" : "gearshape.fill"
+        case .retryVoice: return "arrow.clockwise"
         }
     }
 
@@ -1722,6 +1733,7 @@ enum GlassNoticeAction: Equatable, Sendable {
         switch self {
         case .permission(let kind, _): return "Grant \(kind.title) access in System Settings"
         case .appSettings(let section): return "Open Skydive Settings → \(section)"
+        case .retryVoice: return "Try starting voice again"
         }
     }
 
@@ -1734,11 +1746,17 @@ enum GlassNoticeAction: Equatable, Sendable {
         if text.contains("accessibility") {
             return .permission(.accessibility, title: "Open Settings")
         }
-        if text.contains("microphone") {
-            return .permission(.microphone, title: microphoneStatus == .notDetermined ? "Allow" : "Open Settings")
-        }
         if text.contains("api key") {
             return .appSettings(section: "Providers")
+        }
+        // Startup failures with mic access already granted are device/runtime errors; offer Retry
+        // rather than a misleading "Open Settings".
+        if microphoneStatus == .authorized,
+           text.hasPrefix("couldn’t start microphone") || text.hasPrefix("couldn’t start voice") {
+            return .retryVoice
+        }
+        if text.contains("microphone") {
+            return .permission(.microphone, title: microphoneStatus == .notDetermined ? "Allow" : "Open Settings")
         }
         if let range = message.range(of: "Settings → ") {
             let tail = message[range.upperBound...]

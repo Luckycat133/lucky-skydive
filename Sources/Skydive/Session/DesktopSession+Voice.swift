@@ -142,17 +142,27 @@ extension DesktopSession {
                     runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary()
                 )
 
-                try self.audioEngine.start(
+                // Voice may have been stopped (or restarted) while the screen capture was starting.
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
+                // Audio startup runs off the main actor. If this start goes stale while it runs, whoever made it
+                // stale (stopVoiceMode / a new start) already queued its own stop or start after this one.
+                try await self.audioEngine.startAsync(
                     targetSampleRate: profile.provider.audioSampleRate,
                     enableVoiceProcessing: self.preferences.localVoiceASR.enableVoiceProcessing
                 )
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
                 try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
                     Task { @MainActor in
-                        self?.handleRealtimeEvent(event)
+                        // Drop late events from a stopped/replaced session (they could otherwise touch the
+                        // audio engine while a new session's mic is still starting).
+                        guard let self, self.realtimeTransceiver === transceiver else { return }
+                        self.handleRealtimeEvent(event)
                     }
                 }
             } catch {
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
                 self.stopVoiceMode(playSound: false)
+                self.pendingIssueRecovery = nil
                 self.noticeMessage = "Couldn’t start voice: \(error.localizedDescription)"
                 self.runState = .error
                 self.log.append(channel: .error, title: "Voice startup failed", detail: error.localizedDescription)
@@ -160,10 +170,21 @@ extension DesktopSession {
         }
     }
 
+    /// True while `transceiver`'s realtime voice start is still the active one (not stopped or replaced).
+    private func isRealtimeVoiceStartCurrent(_ transceiver: RealtimeVoiceTransceiver) -> Bool {
+        isVoiceActive && !isLocalVoiceMode && realtimeTransceiver === transceiver
+    }
+
+    /// True while the local voice start with `generation` is still the active one (not stopped or replaced).
+    private func isLocalVoiceStartCurrent(_ generation: UInt64) -> Bool {
+        localVoiceGeneration == generation && isVoiceActive && isLocalVoiceMode
+    }
+
     func startLocalQwenVoiceMode() {
         localVoiceGeneration &+= 1
         let generation = localVoiceGeneration
         let wasWorking = (runState == .working)
+        // Play before the mic opens so the chime isn't picked up as speech.
         sounds.play(.voiceStart)
         utteranceAccumulator.reset()
         utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
@@ -171,49 +192,63 @@ extension DesktopSession {
         isLocalVoiceMode = true
         isTranscribingLocalVoice = false
         if !wasWorking {
-            runState = .listening
-            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
+            // Show the capsule right away; the mic can take seconds to open (e.g. Bluetooth HFP).
+            runState = .connecting
+            statusHeadline = "Starting microphone…"
             glassForm = .collapsed
             desktopInput.resetCancellation()
         }
         noticeMessage = nil
 
-        do {
-            try audioEngine.start(
-                targetSampleRate: 16_000,
-                enablePlayback: false,
-                enableVoiceProcessing: preferences.localVoiceASR.enableVoiceProcessing
-            )
-            let vpioLabel = audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
-            log.append(
-                channel: .system,
-                title: "Local Qwen3-ASR voice listening",
-                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)\(vpioLabel)"
-            )
-        } catch {
-            stopVoiceMode(playSound: false)
-            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
-            if !wasWorking {
-                runState = .error
-            }
-            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
-            return
-        }
-
-        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
         let asrSettings = preferences.localVoiceASR
+        let activeModelName = preferences.activeProfile.model
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Voice may have been stopped before this task ran; checking and enqueueing must stay in one
+            // synchronous step. If the start goes stale later, whoever made it stale queues its own stop/start.
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
+            do {
+                try await self.audioEngine.startAsync(
+                    targetSampleRate: 16_000,
+                    enablePlayback: false,
+                    enableVoiceProcessing: asrSettings.enableVoiceProcessing
+                )
+            } catch {
+                guard self.isLocalVoiceStartCurrent(generation) else { return }
+                self.stopVoiceMode(playSound: false)
+                // Drop any older task-failure recovery so the notice shows a single, unambiguous Retry.
+                self.pendingIssueRecovery = nil
+                self.noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
+                if self.runState != .working {
+                    self.runState = .error
+                }
+                self.log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
+                return
+            }
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
+
+            if self.runState == .connecting {
+                self.runState = .listening
+                self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
+            }
+            let vpioLabel = self.audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
+            self.log.append(
+                channel: .system,
+                title: "Local Qwen3-ASR voice listening",
+                detail: "Endpoint: \(asrSettings.baseURL) (\(asrSettings.model)) → \(activeModelName)\(vpioLabel)"
+            )
+
+            // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
             let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
             guard !quickHealth.isReachable else { return }
-            guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
 
             if asrSettings.autoStartLocalServer {
                 if self.runState != .working {
                     self.statusHeadline = "Starting Qwen3-ASR…"
                 }
                 let warmed = await self.localASRClient.ensureServerReady(settings: asrSettings)
-                guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+                guard self.isLocalVoiceStartCurrent(generation) else { return }
                 if warmed.isReachable {
                     if self.runState != .working && !self.isTranscribingLocalVoice {
                         self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
@@ -505,7 +540,7 @@ extension DesktopSession {
         isUserSpeaking = false
         utteranceAccumulator.reset()
         localSpeaker.stop()
-        audioEngine.stop()
+        audioEngine.stopAsync()
         if !isTaskRunning {
             cursorOverlay.hide()
             cursorOverlay.restoreSystemCursorIfNeeded()

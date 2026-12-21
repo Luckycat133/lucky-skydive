@@ -423,6 +423,14 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
     private var peakSpeechRMS: Float = 0
     /// Consecutive ms where audio stayed well below `peakSpeechRMS` (e.g. fan/AC hum keeping raw VAD true).
     private var noiseEscapeAccumulatedMs: Double = 0
+    /// Speech ms seen since a trailing-silence countdown started but not yet confirmed as real speech.
+    private var pendingResumedSpeechMs: Double = 0
+    /// Peak RMS of the pending (not yet confirmed) resumed speech; merged in once speech is confirmed.
+    private var pendingResumedPeakRMS: Float = 0
+    /// Once trailing silence reaches this length, speech must last `resumeSpeechConfirmMs`
+    /// before the countdown resets, so a stray key click or breath can't keep an utterance open.
+    private static let trailingSilenceGuardMs: Double = 150
+    private static let resumeSpeechConfirmMs: Double = 80
 
     public init(sampleRate: Int = 16_000, silenceCommitMs: Int = LocalVoiceASRSettings.defaultSilenceCommitMs) {
         self.sampleRate = sampleRate
@@ -455,6 +463,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
             lastVoicedEndByteOffset = 0
             peakSpeechRMS = 0
             noiseEscapeAccumulatedMs = 0
+            pendingResumedSpeechMs = 0
+            pendingResumedPeakRMS = 0
         }
     }
 
@@ -483,6 +493,20 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
             let chunkRMS = Self.pcm16RMS(pcm16Chunk)
 
             if isSpeaking {
+                if inSpeech,
+                   silenceAccumulatedMs >= Self.trailingSilenceGuardMs,
+                   pendingResumedSpeechMs + chunkMs < Self.resumeSpeechConfirmMs {
+                    // Possible blip during the trailing-silence countdown: keep the audio but don't reset the countdown yet.
+                    activeBuffer.append(pcm16Chunk)
+                    pendingResumedSpeechMs += chunkMs
+                    pendingResumedPeakRMS = max(pendingResumedPeakRMS, chunkRMS)
+                    return nil
+                }
+                // Speech confirmed: the held-back chunks were real speech, so count them too.
+                let confirmedResumeMs = pendingResumedSpeechMs
+                let confirmedResumePeak = pendingResumedPeakRMS
+                pendingResumedSpeechMs = 0
+                pendingResumedPeakRMS = 0
                 if !inSpeech {
                     inSpeech = true
                     silenceAccumulatedMs = 0
@@ -494,8 +518,14 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                     preRoll.removeAll(keepingCapacity: true)
                 } else {
                     silenceAccumulatedMs = 0
-                    if chunkRMS > peakSpeechRMS {
-                        peakSpeechRMS = chunkRMS
+                    peakSpeechRMS = max(peakSpeechRMS, chunkRMS, confirmedResumePeak)
+                    // The held-back resumed chunks (already in activeBuffer) are real speech: count them and
+                    // advance the trim point past them now, before the current chunk is judged on its own.
+                    // Otherwise a confirming chunk on the VAD release tail would let the commit trim cut the
+                    // resumed word off entirely.
+                    if confirmedResumeMs > 0, confirmedResumePeak >= peakSpeechRMS * 0.28 {
+                        voicedDurationMs += confirmedResumeMs
+                        lastVoicedEndByteOffset = activeBuffer.count
                     }
                 }
                 activeBuffer.append(pcm16Chunk)
@@ -543,6 +573,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
 
             if inSpeech {
                 activeBuffer.append(pcm16Chunk)
+                pendingResumedSpeechMs = 0
+                pendingResumedPeakRMS = 0
                 silenceAccumulatedMs += chunkMs
                 if silenceAccumulatedMs >= Double(silenceCommitMs) {
                     let hadEnoughSpeech = voicedDurationMs >= minVoicedDurationMs && peakSpeechRMS >= minPeakSpeechRMS
@@ -580,6 +612,8 @@ public final class VoiceUtteranceAccumulator: @unchecked Sendable {
                 lastVoicedEndByteOffset = 0
                 peakSpeechRMS = 0
                 noiseEscapeAccumulatedMs = 0
+                pendingResumedSpeechMs = 0
+                pendingResumedPeakRMS = 0
             }
             guard inSpeech, voicedDurationMs >= 160, peakSpeechRMS >= minPeakSpeechRMS else { return nil }
             let keepEnd = min(activeBuffer.count, max(lastVoicedEndByteOffset + trailingKeepBytes, 0))
