@@ -233,6 +233,42 @@ public enum FastLineCommandParser {
             }
             return .plainText(trimmed)
 
+        case "list_windows":
+            return .action(.listWindows)
+
+        case "select_window":
+            let tokens = tokenize(rest)
+            guard let first = tokens.first, let wid = UInt32(first) else {
+                return .plainText(trimmed)
+            }
+            return .action(.selectWindow(windowID: wid))
+
+        case "scope":
+            let sub = unquoteOrTrim(rest).lowercased()
+            if sub == "desktop" {
+                return .action(.captureScope(desktop: true))
+            } else if sub == "window" {
+                return .action(.captureScope(desktop: false))
+            }
+            return .plainText(trimmed)
+
+        case "list_menus":
+            return .action(.listMenus)
+
+        case "set_value":
+            return parseSetValue(rest: rest, originalLine: trimmed)
+
+        case "window_frame":
+            let tokens = tokenize(rest)
+            guard tokens.count >= 4,
+                  let x = Double(tokens[0]),
+                  let y = Double(tokens[1]),
+                  let w = Double(tokens[2]),
+                  let h = Double(tokens[3]) else {
+                return .plainText(trimmed)
+            }
+            return .action(.setWindowFrame(x: x, y: y, width: w, height: h))
+
         case "wait":
             let tokens = tokenize(rest)
             guard let first = tokens.first, let ms = Int(first) else { return .plainText(trimmed) }
@@ -279,9 +315,15 @@ public enum FastLineCommandParser {
         var elementId: Int? = nil
         var point: CGPoint? = nil
         var label: String? = nil
+        var zoomMode = false
         var idx = 0
 
-        if first.hasPrefix("#"), let parsedID = Int(first.dropFirst()) {
+        if first.lowercased() == "zoom", tokens.count >= 3,
+           let px = Double(tokens[1]), let py = Double(tokens[2]) {
+            zoomMode = true
+            point = CGPoint(x: px, y: py)
+            idx = 3
+        } else if first.hasPrefix("#"), let parsedID = Int(first.dropFirst()) {
             elementId = parsedID
             idx = 1
         } else if let px = Double(first), tokens.count >= 2, let py = Double(tokens[1]) {
@@ -302,6 +344,7 @@ public enum FastLineCommandParser {
             let raw = tokens[idx]
             let t = raw.lowercased()
             switch t {
+            case "zoom": zoomMode = true
             case "left": button = .left
             case "right": button = .right; if forcedClickCount == nil { count = .single }
             case "middle": button = .middle
@@ -320,10 +363,22 @@ public enum FastLineCommandParser {
         if let elementId {
             return .action(.clickElement(id: elementId, button: button, count: count))
         }
+        if zoomMode, let point {
+            return .action(.clickZoom(button: button, count: count, point: point))
+        }
         if let label, !label.isEmpty {
             return .action(.clickLabel(text: label, nearPoint: point, button: button, count: count))
         }
         return .action(.click(button: button, count: count, point: point))
+    }
+
+    private static func parseSetValue(rest: String, originalLine: String) -> ParsedFastLine {
+        let tokens = tokenize(rest)
+        guard tokens.count >= 2 else { return .plainText(originalLine) }
+        let rawID = tokens[0].hasPrefix("#") ? String(tokens[0].dropFirst()) : tokens[0]
+        guard let elementID = Int(rawID) else { return .plainText(originalLine) }
+        let value = tokens[1...].joined(separator: " ")
+        return .action(.setValue(elementID: elementID, value: value))
     }
 
     private static func parseTypeInto(rest: String, originalLine: String) -> ParsedFastLine {

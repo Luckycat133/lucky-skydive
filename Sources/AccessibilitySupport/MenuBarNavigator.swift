@@ -2,41 +2,8 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// Native macOS menu bar navigator using Accessibility (`AXMenuBar`) with bilingual EN/ZH alias matching.
+/// Native macOS menu bar navigator using Accessibility (`AXMenuBar`) with verbatim title matching.
 public enum MenuBarNavigator {
-    private static let bilingualAliases: [String: Set<String>] = [
-        "file": ["file", "文件"],
-        "文件": ["file", "文件"],
-        "edit": ["edit", "编辑"],
-        "编辑": ["edit", "编辑"],
-        "view": ["view", "显示", "视图"],
-        "显示": ["view", "显示", "视图"],
-        "视图": ["view", "显示", "视图"],
-        "window": ["window", "窗口"],
-        "窗口": ["window", "窗口"],
-        "new": ["new", "新建"],
-        "新建": ["new", "新建"],
-        "open": ["open", "打开"],
-        "打开": ["open", "打开"],
-        "save": ["save", "保存"],
-        "保存": ["save", "保存"],
-        "close": ["close", "关闭"],
-        "关闭": ["close", "关闭"],
-        "copy": ["copy", "拷贝", "复制"],
-        "拷贝": ["copy", "拷贝", "复制"],
-        "复制": ["copy", "拷贝", "复制"],
-        "paste": ["paste", "粘贴"],
-        "粘贴": ["paste", "粘贴"],
-        "select all": ["select all", "全选"],
-        "全选": ["select all", "全选"],
-        "undo": ["undo", "撤销"],
-        "撤销": ["undo", "撤销"],
-        "scientific": ["scientific", "科学型"],
-        "科学型": ["scientific", "科学型"],
-        "basic": ["basic", "基本"],
-        "基本": ["basic", "基本"]
-    ]
-
     /// Scores how well `candidate` matches `query` (higher is better; 0 means no match).
     public static func matchMenuTitle(_ query: String, candidate: String) -> Int {
         let q = normalizeTitle(query)
@@ -56,20 +23,54 @@ public enum MenuBarNavigator {
         if cFold.hasPrefix(qFold) { return 70 }
         if cFold.contains(qFold) { return 55 }
 
-        if let qAliases = bilingualAliases[qFold] ?? bilingualAliases[qLower] {
-            if qAliases.contains(cFold) || qAliases.contains(cLower) {
-                return 65
-            }
-            if qAliases.contains(where: { cFold.contains($0) || cLower.contains($0) }) {
-                return 45
-            }
-        }
-
         return 0
     }
 
-    /// Walks the frontmost app's menu bar along `path` and presses the target `AXMenuItem`.
-    public static func invokeMenu(path: [String]) -> (ok: Bool, message: String) {
+    /// Returns a compact verbatim listing of top-level menus and enabled items for `pid` (or frontmost app).
+    public static func listMenus(forPID pid: pid_t? = nil, maxCharacters: Int = 1800) -> String {
+        guard AXIsProcessTrusted() else {
+            return "Accessibility permission is not granted."
+        }
+        let targetPID = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let targetPID else {
+            return "No target application found."
+        }
+
+        let axApp = AXUIElementCreateApplication(targetPID)
+        var menuBarRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarRef else {
+            return "Unable to read AXMenuBar."
+        }
+        let menuBar = menuBarRef as! AXUIElement
+        guard let topMenus = axChildren(of: menuBar), !topMenus.isEmpty else {
+            return "Menu bar has no items."
+        }
+
+        var sections: [String] = []
+        var totalChars = 0
+        for menu in topMenus {
+            let title = elementTitle(menu)
+            guard !title.isEmpty else { continue }
+            let enabledItems = submenuItems(from: menu).compactMap { item -> String? in
+                let enabled = FocusTracker.axBool(item, attribute: kAXEnabledAttribute as CFString) ?? true
+                guard enabled else { return nil }
+                let label = elementTitle(item)
+                return label.isEmpty ? nil : label
+            }
+            let summary = enabledItems.isEmpty ? title : "\(title): \(enabledItems.prefix(12).joined(separator: ", "))"
+            let sepLen = sections.isEmpty ? 0 : 3
+            if totalChars + summary.count + sepLen > maxCharacters {
+                break
+            }
+            sections.append(summary)
+            totalChars += summary.count + sepLen
+        }
+        return sections.isEmpty ? "No menu items found." : sections.joined(separator: " | ")
+    }
+
+    /// Walks the target (or frontmost) app's menu bar along `path` and presses the target `AXMenuItem`.
+    public static func invokeMenu(path: [String], forPID pid: pid_t? = nil) -> (ok: Bool, message: String) {
         let cleanedPath = path.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !cleanedPath.isEmpty else {
             return (false, "Menu path is empty.")
@@ -77,15 +78,17 @@ public enum MenuBarNavigator {
         guard AXIsProcessTrusted() else {
             return (false, "Accessibility permission is not granted.")
         }
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return (false, "No frontmost application found.")
+        let targetPID = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let targetPID else {
+            return (false, "No target application found.")
         }
 
-        let axApp = AXUIElementCreateApplication(frontApp.processIdentifier)
+        let axApp = AXUIElementCreateApplication(targetPID)
         var menuBarRef: AnyObject?
         let menuBarErr = AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef)
         guard menuBarErr == .success, let menuBarRef else {
-            return (false, "Unable to read AXMenuBar for \(frontApp.localizedName ?? "app").")
+            let appName = NSRunningApplication(processIdentifier: targetPID)?.localizedName ?? "app"
+            return (false, "Unable to read AXMenuBar for \(appName).")
         }
         let menuBar = menuBarRef as! AXUIElement
 

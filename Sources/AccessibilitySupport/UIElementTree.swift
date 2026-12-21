@@ -33,13 +33,31 @@ public struct UIElementRenderNode: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-public struct AccessibilityTreePresentation: Equatable, Sendable {
+/// Lightweight `@unchecked Sendable` wrapper for `AXUIElement` (`CFTypeRef`) so live snapshots
+/// can retain element references for 0.0 px drift re-queries and direct `AXSetValue` writes.
+public struct LiveAXElementHandle: @unchecked Sendable, Equatable {
+    public let element: AXUIElement
+
+    public init(element: AXUIElement) {
+        self.element = element
+    }
+
+    public static func == (lhs: LiveAXElementHandle, rhs: LiveAXElementHandle) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
+}
+
+public struct AccessibilityTreePresentation: Equatable, @unchecked Sendable {
     public let text: String
     public let focus: FocusedAppSnapshot?
     public let nodeCount: Int
+    /// Snapshot identifier binding element IDs to this capture.
+    public let snapshotID: String
     /// Map of rendered Accessibility node `[id]` to its bounding rect (in picture pixels when
     /// `pictureMapping` is supplied, or desktop points otherwise) for direct `element_id` clicking.
     public let elementsByID: [Int: CGRect]
+    /// Live `AXUIElement` handles per `[id]` for re-querying coordinates and direct AX actions.
+    public let liveElementsByID: [Int: LiveAXElementHandle]
     /// Human-readable label/title per `[id]` (used for 0 ms exact `clickLabel` grounding).
     public let elementLabelsByID: [Int: String]
     /// Priority score per `[id]` (2 = labeled interactive button/input, 1 = interactive control, 0 = container)
@@ -53,7 +71,9 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
         text: String,
         focus: FocusedAppSnapshot?,
         nodeCount: Int,
+        snapshotID: String = UUID().uuidString,
         elementsByID: [Int: CGRect] = [:],
+        liveElementsByID: [Int: LiveAXElementHandle] = [:],
         elementLabelsByID: [Int: String] = [:],
         elementPrioritiesByID: [Int: Int] = [:],
         secureFieldRects: [CGRect] = []
@@ -61,10 +81,29 @@ public struct AccessibilityTreePresentation: Equatable, Sendable {
         self.text = text
         self.focus = focus
         self.nodeCount = nodeCount
+        self.snapshotID = snapshotID
         self.elementsByID = elementsByID
+        self.liveElementsByID = liveElementsByID
         self.elementLabelsByID = elementLabelsByID
         self.elementPrioritiesByID = elementPrioritiesByID
         self.secureFieldRects = secureFieldRects
+    }
+
+    /// Re-reads live `AXPosition` and `AXSize` from the element for 0.0 px drift.
+    public static func liveDesktopFrame(of handle: LiveAXElementHandle) -> CGRect? {
+        FocusTracker.axFrame(handle.element)
+    }
+
+    /// Performs `kAXPressAction` directly on the live `AXUIElement`.
+    @discardableResult
+    public static func performAXPress(on handle: LiveAXElementHandle) -> Bool {
+        AXUIElementPerformAction(handle.element, kAXPressAction as CFString) == .success
+    }
+
+    /// Writes `value` directly to `kAXValueAttribute` on the live `AXUIElement`.
+    @discardableResult
+    public static func setAXValue(_ value: String, on handle: LiveAXElementHandle) -> Bool {
+        AXUIElementSetAttributeValue(handle.element, kAXValueAttribute as CFString, value as CFTypeRef) == .success
     }
 }
 
@@ -124,7 +163,7 @@ public struct AXTreeCacheKey: Hashable, Sendable {
 }
 
 /// Pure, testable snapshot entry combining a cache key, captured AX presentation, and monotonic timestamp.
-public struct AXTreeCacheEntry: Equatable, Sendable {
+public struct AXTreeCacheEntry: Sendable {
     public let key: AXTreeCacheKey
     public let presentation: AccessibilityTreePresentation
     public let capturedAt: TimeInterval
@@ -343,7 +382,13 @@ public enum WindowPinResolver {
         ) as? [[String: Any]] else {
             return []
         }
-        return parsePinnableWindows(from: infoList, excludingOwnProcess: excludingOwnProcess, ownPID: ownPID)
+        let parsed = parsePinnableWindows(from: infoList, excludingOwnProcess: excludingOwnProcess, ownPID: ownPID)
+        // Exclude background/accessory overlay windows (e.g., transparent CUA/HUD overlays at layer 0)
+        // so single-window capture always targets real user application windows.
+        return parsed.filter { pin in
+            guard let app = NSRunningApplication(processIdentifier: pin.ownerPID) else { return false }
+            return app.activationPolicy == .regular
+        }
     }
 
     /// Pure, testable parser converting raw `CGWindowListCopyWindowInfo` dictionaries into `[SkydiveWindowPin]`.
@@ -435,6 +480,121 @@ public final class UIElementTreeInspector {
         cache.invalidate()
     }
 
+    /// Sets exact desktop origin and size on the target app's matching window via macOS Accessibility.
+    public static func setWindowFrame(
+        pid: pid_t,
+        windowTitle: String? = nil,
+        frame: CGRect
+    ) -> (ok: Bool, message: String) {
+        guard AXIsProcessTrusted() else {
+            return (false, "Accessibility permission is required to resize or move windows.")
+        }
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let axWindow = resolveAXWindow(for: axApp, preferredTitle: windowTitle) else {
+            return (false, "Could not locate an accessible window for pid \(pid).")
+        }
+        var origin = frame.origin
+        var size = frame.size
+        guard let posVal = AXValueCreate(.cgPoint, &origin),
+              let sizeVal = AXValueCreate(.cgSize, &size) else {
+            return (false, "Invalid window frame geometry.")
+        }
+        let posErr = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal)
+        let sizeErr = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal)
+        if posErr == .success || sizeErr == .success {
+            return (true, "OK: set window frame to (\(Int(frame.minX)), \(Int(frame.minY)), \(Int(frame.width))×\(Int(frame.height))).")
+        }
+        return (false, "Window refused Accessibility frame update (pos=\(posErr.rawValue), size=\(sizeErr.rawValue)).")
+    }
+
+    private static func resolveAXWindow(for axApp: AXUIElement, preferredTitle: String?) -> AXUIElement? {
+        if let preferredTitle, !preferredTitle.isEmpty {
+            var windowsRef: AnyObject?
+            if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let windows = windowsRef as? [AXUIElement] {
+                if let exact = windows.first(where: {
+                    FocusTracker.axString($0, attribute: kAXTitleAttribute as CFString) == preferredTitle
+                }) {
+                    return exact
+                }
+            }
+        }
+        return FocusTracker.axElement(axApp, attribute: kAXFocusedWindowAttribute as CFString)
+            ?? FocusTracker.axElement(axApp, attribute: kAXMainWindowAttribute as CFString)
+    }
+
+    /// Captures a snapshot-bound Accessibility presentation strictly scoped to ONE target window
+    /// (default CUA window-first observation), populating `liveElementsByID` for 0.0 px live clicks.
+    public func captureWindowPresentation(
+        forPin pin: SkydiveWindowPin,
+        pictureMapping: AXPictureMapping
+    ) -> AccessibilityTreePresentation {
+        guard AXIsProcessTrusted() else {
+            return AccessibilityTreePresentation(
+                text: "App: \(pin.ownerName) (Accessibility permission required)",
+                focus: FocusTracker.captureCurrentFocus(),
+                nodeCount: 0
+            )
+        }
+        let axApp = AXUIElementCreateApplication(pin.ownerPID)
+        Self.enableManualAccessibilityIfSupported(axApp)
+        let rootElement = Self.resolveAXWindow(for: axApp, preferredTitle: pin.windowTitle) ?? axApp
+        let focusedElement = FocusTracker.axElement(axApp, attribute: kAXFocusedUIElementAttribute as CFString)
+
+        var nextID = 1
+        var liveHandles: [Int: LiveAXElementHandle] = [:]
+        let rawTree = buildNode(
+            element: rootElement,
+            focused: focusedElement,
+            depth: 0,
+            nextID: &nextID,
+            liveHandles: &liveHandles
+        )
+        let pruned = rawTree.flatMap { pruneAndFlatten($0) }
+
+        var lines: [String] = []
+        let bid = pin.ownerBundleIdentifier ?? "unknown"
+        lines.append("Target Window: \(pin.ownerName) (\(bid)) wid=\(pin.windowID)")
+        if !pin.windowTitle.isEmpty {
+            lines.append("Title: \(pin.windowTitle)")
+        }
+        lines.append("WindowBounds(desktop): \(Int(pin.bounds.minX)),\(Int(pin.bounds.minY)) \(Int(pin.bounds.width))x\(Int(pin.bounds.height))")
+
+        var elementsByID: [Int: CGRect] = [:]
+        var elementLabelsByID: [Int: String] = [:]
+        var elementPrioritiesByID: [Int: Int] = [:]
+        var secureFieldRects: [CGRect] = []
+        if let root = pruned {
+            lines.append("Elements:")
+            renderLines(
+                node: root,
+                indent: 0,
+                pictureMapping: pictureMapping,
+                into: &lines,
+                elementsByID: &elementsByID,
+                labelsByID: &elementLabelsByID,
+                prioritiesByID: &elementPrioritiesByID,
+                secureFieldRects: &secureFieldRects
+            )
+        }
+
+        var full = lines.joined(separator: "\n")
+        if full.count > limits.maxCharacters {
+            full = String(full.prefix(limits.maxCharacters)) + "\n... [truncated]"
+        }
+        let currentFocus = FocusTracker.captureCurrentFocus()
+        return AccessibilityTreePresentation(
+            text: full,
+            focus: currentFocus,
+            nodeCount: nextID - 1,
+            elementsByID: elementsByID,
+            liveElementsByID: liveHandles,
+            elementLabelsByID: elementLabelsByID,
+            elementPrioritiesByID: elementPrioritiesByID,
+            secureFieldRects: secureFieldRects
+        )
+    }
+
     public func captureFrontmostPresentation(
         forceRefresh: Bool = false,
         pictureMapping: AXPictureMapping? = nil
@@ -460,7 +620,8 @@ public final class UIElementTreeInspector {
         let focusedElement = FocusTracker.axElement(axApp, attribute: kAXFocusedUIElementAttribute as CFString)
 
         var nextID = 1
-        let rawTree = buildNode(element: rootElement, focused: focusedElement, depth: 0, nextID: &nextID)
+        var liveHandles: [Int: LiveAXElementHandle] = [:]
+        let rawTree = buildNode(element: rootElement, focused: focusedElement, depth: 0, nextID: &nextID, liveHandles: &liveHandles)
         let pruned = rawTree.flatMap { pruneAndFlatten($0) }
 
         var lines: [String] = []
@@ -521,7 +682,7 @@ public final class UIElementTreeInspector {
                     ?? peerApp
                 let peerNodeLimit = min(limits.maxNodes, nextID + 55)
                 var peerNextID = nextID
-                let peerTree = buildNode(element: peerWin, focused: nil, depth: 0, nextID: &peerNextID, nodeCap: peerNodeLimit)
+                let peerTree = buildNode(element: peerWin, focused: nil, depth: 0, nextID: &peerNextID, nodeCap: peerNodeLimit, liveHandles: &liveHandles)
                 if let peerPruned = peerTree.flatMap({ pruneAndFlatten($0) }) {
                     nextID = peerNextID
                     let mappedWinRect = mapping.mapDesktopRect(peer.bounds)
@@ -551,6 +712,7 @@ public final class UIElementTreeInspector {
             focus: focus,
             nodeCount: nextID - 1,
             elementsByID: elementsByID,
+            liveElementsByID: liveHandles,
             elementLabelsByID: elementLabelsByID,
             elementPrioritiesByID: elementPrioritiesByID,
             secureFieldRects: secureFieldRects
@@ -578,7 +740,8 @@ public final class UIElementTreeInspector {
         focused: AXUIElement?,
         depth: Int,
         nextID: inout Int,
-        nodeCap: Int? = nil
+        nodeCap: Int? = nil,
+        liveHandles: inout [Int: LiveAXElementHandle]
     ) -> UIElementRenderNode? {
         let cap = nodeCap ?? limits.maxNodes
         guard depth <= limits.maxDepth, nextID <= cap else { return nil }
@@ -600,6 +763,7 @@ public final class UIElementTreeInspector {
 
         let myID = nextID
         nextID += 1
+        liveHandles[myID] = LiveAXElementHandle(element: element)
 
         var children: [UIElementRenderNode] = []
         if depth < limits.maxDepth, nextID <= cap {
@@ -608,7 +772,7 @@ public final class UIElementTreeInspector {
                let axChildren = childrenRef as? [AXUIElement] {
                 for child in axChildren.prefix(40) {
                     if nextID > cap { break }
-                    if let childNode = buildNode(element: child, focused: focused, depth: depth + 1, nextID: &nextID, nodeCap: cap) {
+                    if let childNode = buildNode(element: child, focused: focused, depth: depth + 1, nextID: &nextID, nodeCap: cap, liveHandles: &liveHandles) {
                         children.append(childNode)
                     }
                 }

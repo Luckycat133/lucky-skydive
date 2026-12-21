@@ -271,6 +271,13 @@ public enum DesktopAction: Equatable, Sendable {
     case clipboard(ClipboardOperation)
     case manageWindow(WindowTileOperation)
     case inspectRegion(x: Double, y: Double, width: Double, height: Double)
+    case listWindows
+    case selectWindow(windowID: UInt32)
+    case captureScope(desktop: Bool)
+    case listMenus
+    case setValue(elementID: Int, value: String)
+    case setWindowFrame(x: Double, y: Double, width: Double, height: Double)
+    case clickZoom(button: MouseButtonKind, count: ClickCountKind, point: CGPoint)
     case task(TaskCommandKind)
     case vfs(VFSCommandKind)
     case stop(summary: String?)
@@ -322,6 +329,15 @@ public enum DesktopAction: Equatable, Sendable {
         case .manageWindow(let op): return "window.\(op.rawValue)"
         case .inspectRegion(let x, let y, let w, let h):
             return "inspectRegion(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
+        case .listWindows: return "listWindows"
+        case .selectWindow(let id): return "selectWindow(\(id))"
+        case .captureScope(let desktop): return desktop ? "captureScope(desktop)" : "captureScope(window)"
+        case .listMenus: return "listMenus"
+        case .setValue(let id, let val): return "setValue[\(id)](\"\(val.prefix(24))\")"
+        case .setWindowFrame(let x, let y, let w, let h):
+            return "setWindowFrame(\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h)))"
+        case .clickZoom(let btn, let cnt, let pt):
+            return "\(cnt == .single ? "" : "\(cnt.rawValue) ")\(btn.rawValue) clickZoom (\(Int(pt.x)), \(Int(pt.y)))"
         case .task(let t): return "task(\(t))"
         case .vfs(let v): return "vfs(\(v))"
         case .stop(let msg): return "stop\(msg.map { ": \($0)" } ?? "")"

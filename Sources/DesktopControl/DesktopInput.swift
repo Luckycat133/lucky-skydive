@@ -130,6 +130,20 @@ public final class DesktopInput: @unchecked Sendable {
         review?.resume(returning: true)
     }
 
+    public func executeAtDesktopPoint(_ desktopPt: CGPoint, button: MouseButtonKind, count: ClickCountKind) async throws {
+        if checkCancelled() { throw SkydiveError.cancelled }
+        try await movePointer(to: desktopPt, explicitSpeed: nil)
+        if settings.clickReviewMilliseconds > 0 {
+            let approved = await runClickReview(
+                point: desktopPt,
+                durationMs: settings.clickReviewMilliseconds,
+                description: "\(button.rawValue.capitalized) click"
+            )
+            guard approved else { throw SkydiveError.cancelled }
+        }
+        try await performClick(at: desktopPt, button: button, count: count)
+    }
+
     public func execute(_ action: DesktopAction) async throws {
         if checkCancelled() { throw SkydiveError.cancelled }
 
@@ -248,7 +262,7 @@ public final class DesktopInput: @unchecked Sendable {
         case .clearAnnotations(let id):
             onClearAnnotations?(id)
 
-        case .task, .vfs, .stop, .switchDisplay, .focusApp, .manageApp, .clickElement, .clickLabel, .openURL, .clipboard, .manageWindow, .inspectRegion:
+        case .task, .vfs, .stop, .switchDisplay, .focusApp, .manageApp, .clickElement, .clickLabel, .openURL, .clipboard, .manageWindow, .inspectRegion, .listWindows, .selectWindow, .captureScope, .listMenus, .setValue, .setWindowFrame, .clickZoom:
             break
         }
     }
@@ -333,6 +347,29 @@ public final class DesktopInput: @unchecked Sendable {
     }
 
     // MARK: - Coordinate Mapping & Guard Rails
+
+    /// Pure testable coordinate transform mapping a click inside an `inspect_region` zoomed crop
+    /// directly back to exact Quartz desktop coordinates (supporting both pixel and `0..1000` modes).
+    public static func mapZoomPointToDesktop(
+        point: CGPoint,
+        zoomImageSize: CGSize,
+        zoomDesktopRect: CGRect,
+        isNorm1000: Bool
+    ) -> CGPoint {
+        let nx: CGFloat
+        let ny: CGFloat
+        if isNorm1000 {
+            nx = min(1.0, max(0.0, point.x / 1000.0))
+            ny = min(1.0, max(0.0, point.y / 1000.0))
+        } else {
+            nx = zoomImageSize.width > 0 ? min(1.0, max(0.0, point.x / zoomImageSize.width)) : 0.5
+            ny = zoomImageSize.height > 0 ? min(1.0, max(0.0, point.y / zoomImageSize.height)) : 0.5
+        }
+        return CGPoint(
+            x: (zoomDesktopRect.minX + nx * zoomDesktopRect.width).rounded(),
+            y: (zoomDesktopRect.minY + ny * zoomDesktopRect.height).rounded()
+        )
+    }
 
     public func desktopPoint(from picturePoint: CGPoint) -> CGPoint {
         lock.lock()

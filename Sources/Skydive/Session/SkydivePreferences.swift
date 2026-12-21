@@ -97,11 +97,6 @@ public final class SkydivePreferences {
         didSet { defaults.set(appLanguage.rawValue, forKey: "skydive.appLanguage") }
     }
 
-    /// Enables Freefall-inspired zero-LLM instant local shortcuts (scroll, tabs, tile window, clear input, switch/relaunch app).
-    public var enableInstantCommands: Bool {
-        didSet { defaults.set(enableInstantCommands, forKey: "skydive.enableInstantCommands") }
-    }
-
     /// Opt-in execution harness mode (default `.standardTools` for maximum compatibility).
     public var harnessMode: ExecutionHarnessMode {
         didSet { defaults.set(harnessMode.rawValue, forKey: "skydive.harnessMode") }
@@ -150,7 +145,6 @@ public final class SkydivePreferences {
         self.showsDeveloperSettings = defaults.object(forKey: "skydive.showsDeveloperSettings") as? Bool ?? true
         self.showInDock = defaults.object(forKey: "skydive.showInDock") as? Bool ?? true
         self.appLanguage = defaults.string(forKey: "skydive.appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .system
-        self.enableInstantCommands = defaults.object(forKey: "skydive.enableInstantCommands") as? Bool ?? true
         self.harnessMode = defaults.string(forKey: "skydive.harnessMode").flatMap(ExecutionHarnessMode.init(rawValue:)) ?? .standardTools
     }
 

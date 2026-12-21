@@ -1,6 +1,6 @@
 import AccessibilitySupport
 import CoreGraphics
-import DesktopCapture
+@testable import DesktopCapture
 import DesktopControl
 import Foundation
 import ImageIO
@@ -61,12 +61,46 @@ final class Track1HarnessTests: XCTestCase {
     }
 
     func testMenuBarNavigatorMatchMenuTitle() {
+        // Raw verbatim matching only (no hardcoded bilingual translation map)
         XCTAssertEqual(MenuBarNavigator.matchMenuTitle("File", candidate: "File"), 100)
         XCTAssertEqual(MenuBarNavigator.matchMenuTitle("file", candidate: "File"), 90)
-        XCTAssertGreaterThan(MenuBarNavigator.matchMenuTitle("File", candidate: "文件"), 0)
-        XCTAssertGreaterThan(MenuBarNavigator.matchMenuTitle("新建", candidate: "New"), 0)
-        XCTAssertGreaterThan(MenuBarNavigator.matchMenuTitle("Scientific", candidate: "科学型"), 0)
+        XCTAssertEqual(MenuBarNavigator.matchMenuTitle("文件", candidate: "文件"), 100)
+        XCTAssertEqual(MenuBarNavigator.matchMenuTitle("File", candidate: "文件"), 0)
+        XCTAssertEqual(MenuBarNavigator.matchMenuTitle("新建", candidate: "New"), 0)
+        XCTAssertEqual(MenuBarNavigator.matchMenuTitle("Scientific", candidate: "科学型"), 0)
         XCTAssertEqual(MenuBarNavigator.matchMenuTitle("NonExistent", candidate: "Edit"), 0)
+    }
+
+    func testWindowCaptureStreamConfigDisablesDropShadowsForExactCoordinates() {
+        let cfg = ScreenCaptureEngine.makeStreamConfiguration(
+            forBounds: CGRect(x: 100, y: 120, width: 960, height: 640),
+            settings: ScreenCaptureSettings(maxDimension: 1440)
+        )
+        XCTAssertTrue(cfg.ignoreShadowsSingleWindow, "Single-window capture must strip macOS drop shadows so coordinates map 1:1")
+        XCTAssertTrue(cfg.scalesToFit)
+        XCTAssertEqual(cfg.width, 960)
+        XCTAssertEqual(cfg.height, 640)
+    }
+
+    func testMapZoomPointToDesktopSupportsPixelsAndNorm1000() {
+        let zoomDesktop = CGRect(x: 200, y: 100, width: 400, height: 200)
+        let zoomImgSize = CGSize(width: 800, height: 400) // 2x upscaled crop
+
+        let centerPx = DesktopInput.mapZoomPointToDesktop(
+            point: CGPoint(x: 400, y: 200),
+            zoomImageSize: zoomImgSize,
+            zoomDesktopRect: zoomDesktop,
+            isNorm1000: false
+        )
+        XCTAssertEqual(centerPx, CGPoint(x: 400, y: 200))
+
+        let quarterNorm = DesktopInput.mapZoomPointToDesktop(
+            point: CGPoint(x: 250, y: 750),
+            zoomImageSize: zoomImgSize,
+            zoomDesktopRect: zoomDesktop,
+            isNorm1000: true
+        )
+        XCTAssertEqual(quarterNorm, CGPoint(x: 300, y: 250))
     }
 
     func testAXStateDeltaSummarize() {

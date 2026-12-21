@@ -210,7 +210,8 @@ public enum SafetyGuardian {
     public static func isMutatingAction(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .manageWindow, .inspectRegion:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .manageWindow, .inspectRegion,
+             .listWindows, .captureScope, .listMenus:
             return false
         case .clipboard(let op):
             switch op {
@@ -219,7 +220,8 @@ public enum SafetyGuardian {
             }
         case .openURL:
             return true
-        case .click, .clickElement, .clickLabel, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .typeInto, .invokeMenu, .confirm:
+        case .click, .clickElement, .clickLabel, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .typeInto, .invokeMenu, .confirm,
+             .selectWindow, .setValue, .setWindowFrame, .clickZoom:
             return true
         case .manageApp(_, let op):
             return op != .focus
@@ -299,7 +301,8 @@ public enum SafetyGuardian {
         // Passive & annotation commands are always safe
         switch action {
         case .move, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .manageWindow:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .manageWindow,
+             .listWindows, .captureScope, .listMenus:
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive action")
         case .openURL(let rawURL, _):
             guard let parsed = URL(string: rawURL),

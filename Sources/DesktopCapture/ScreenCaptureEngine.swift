@@ -634,6 +634,10 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = settings.compositeCursor
         config.queueDepth = 3
+        if #available(macOS 14.0, *) {
+            config.ignoreShadowsSingleWindow = true
+            config.scalesToFit = true
+        }
         return config
     }
 

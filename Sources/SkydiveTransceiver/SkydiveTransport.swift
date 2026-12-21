@@ -1297,6 +1297,51 @@ public actor VisionTurnClient {
     ) -> DesktopAction? {
         let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        if normalizedName == "list_windows" {
+            return .listWindows
+        }
+
+        if normalizedName == "select_window" {
+            if let wid = (arguments["window_id"] as? Int) ?? (arguments["window_id"] as? NSNumber)?.intValue, wid > 0 {
+                return .selectWindow(windowID: UInt32(wid))
+            }
+            return nil
+        }
+
+        if normalizedName == "capture_scope" {
+            let scope = ((arguments["scope"] as? String) ?? "window").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return .captureScope(desktop: scope == "desktop" || scope == "full" || scope == "screen")
+        }
+
+        if normalizedName == "list_menus" {
+            return .listMenus
+        }
+
+        if normalizedName == "set_value" {
+            if let eid = (arguments["element_id"] as? Int) ?? (arguments["element_id"] as? NSNumber)?.intValue,
+               let val = arguments["value"] as? String {
+                return .setValue(elementID: eid, value: val)
+            }
+            return nil
+        }
+
+        if normalizedName == "set_window_frame" {
+            if let x = num(arguments["x"]), let y = num(arguments["y"]),
+               let w = num(arguments["width"]), let h = num(arguments["height"]) {
+                return .setWindowFrame(x: x, y: y, width: w, height: h)
+            }
+            return nil
+        }
+
+        if normalizedName == "click_mouse", (arguments["from_zoom"] as? Bool) == true,
+           let x = num(arguments["x"]), let y = num(arguments["y"]) {
+            let btnRaw = (arguments["button"] as? String)?.lowercased() ?? "left"
+            let btn: MouseButtonKind = btnRaw == "right" ? .right : (btnRaw == "middle" ? .middle : .left)
+            let cntRaw = (arguments["click_type"] as? String)?.lowercased() ?? "single"
+            let cnt: ClickCountKind = cntRaw == "double" ? .double : (cntRaw == "triple" ? .triple : .single)
+            return .clickZoom(button: btn, count: cnt, point: CGPoint(x: x, y: y))
+        }
+
         if normalizedName == "type_into" {
             let targetText = (arguments["target_text"] as? String) ?? (arguments["label"] as? String) ?? ""
             let text = (arguments["text"] as? String) ?? ""

@@ -535,78 +535,6 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         }
     }
 
-    func testInstantCommandRouterHandlesBilingualZeroLLMShortcutsAndRejectsCompoundTasks() {
-        let viewport = CGSize(width: 1280, height: 720)
-        let runningApps = ["Safari", "Google Chrome", "Antigravity", "Gemini Web Studio"]
-
-        // 1. Scroll & page commands (CN + EN)
-        let scrollDown = InstantCommandRouter.route(prompt: "往下滑一点", viewportSize: viewport)
-        XCTAssertNotNil(scrollDown)
-        XCTAssertEqual(scrollDown?.actions.count, 1)
-        if case .scroll(let dy, let dx, _) = scrollDown?.actions.first {
-            XCTAssertEqual(dx, 0)
-            XCTAssertLessThan(dy, 0)
-        } else {
-            XCTFail("Expected scroll action")
-        }
-
-        let scrollUp = InstantCommandRouter.route(prompt: "scroll up", viewportSize: viewport)
-        XCTAssertNotNil(scrollUp)
-        if case .scroll(let dy, _, _) = scrollUp?.actions.first {
-            XCTAssertGreaterThan(dy, 0)
-        } else {
-            XCTFail("Expected upward scroll action")
-        }
-
-        // 2. Window tiling
-        let tileLeft = InstantCommandRouter.route(prompt: "窗口放左边", viewportSize: viewport)
-        XCTAssertEqual(tileLeft?.actions, [.manageWindow(.leftHalf)])
-        let maximize = InstantCommandRouter.route(prompt: "maximize window", viewportSize: viewport)
-        XCTAssertEqual(maximize?.actions, [.manageWindow(.maximize)])
-
-        // 3. Clear focused input (Cmd+A + Backspace) — never clicks New Chat
-        let clearCN = InstantCommandRouter.route(prompt: "帮我清空输入框", viewportSize: viewport)
-        XCTAssertEqual(clearCN?.actions, [.hotkey(keys: ["cmd", "a"]), .press(key: "backspace")])
-
-        // 4. Browser-only shortcuts respect frontmost app bundle
-        let reloadInSafari = InstantCommandRouter.route(
-            prompt: "刷新页面",
-            frontmostBundleID: "com.apple.Safari",
-            frontmostAppName: "Safari",
-            runningAppNames: runningApps,
-            viewportSize: viewport
-        )
-        XCTAssertEqual(reloadInSafari?.actions, [.hotkey(keys: ["cmd", "r"])])
-
-        let reloadInFinder = InstantCommandRouter.route(
-            prompt: "刷新页面",
-            frontmostBundleID: "com.apple.finder",
-            frontmostAppName: "Finder",
-            runningAppNames: runningApps,
-            viewportSize: viewport
-        )
-        XCTAssertNil(reloadInFinder, "Browser-only shortcuts must NOT fire when a non-browser app is frontmost")
-
-        // 5. Known running app focus & relaunch
-        let switchStudio = InstantCommandRouter.route(
-            prompt: "切到 Gemini Web Studio",
-            runningAppNames: runningApps,
-            viewportSize: viewport
-        )
-        XCTAssertEqual(switchStudio?.actions, [.focusApp(name: "Gemini Web Studio")])
-
-        let relaunchAG = InstantCommandRouter.route(
-            prompt: "重启 Antigravity",
-            runningAppNames: runningApps,
-            viewportSize: viewport
-        )
-        XCTAssertEqual(relaunchAG?.actions, [.manageApp(name: "Antigravity", operation: .relaunch)])
-
-        // 6. Compound/multi-step prompts MUST NOT be hijacked by the instant router
-        XCTAssertNil(InstantCommandRouter.route(prompt: "打开 Safari 然后搜索今天的天气", runningAppNames: runningApps, viewportSize: viewport))
-        XCTAssertNil(InstantCommandRouter.route(prompt: "scroll down and click submit", runningAppNames: runningApps, viewportSize: viewport))
-    }
-
     func testMidRunVoiceIntentClassificationSupportsNonBlockingDuplex() {
         XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("停一下"), .hardStop)
         XCTAssertEqual(LocalVoiceCommitPolicy.classifyMidRunVoiceIntent("stop"), .hardStop)
@@ -768,11 +696,11 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertFalse(acc.isCurrentlyInSpeech)
     }
 
-    func testCompactToolSchemasKeepAll21ToolsAndStayLean() throws {
+    func testCompactToolSchemasKeepAll27ToolsAndStayLean() throws {
         let tools = SkydiveToolSchemas.openAITools(forRealtime: false)
-        XCTAssertEqual(tools.count, 21)
+        XCTAssertEqual(tools.count, 27)
         let bytes = try JSONSerialization.data(withJSONObject: tools).count
-        XCTAssertLessThan(bytes, 7_200, "Compact tool schemas should stay lean (< 7.2 KB JSON) to minimize per-turn prefill tokens")
+        XCTAssertLessThan(bytes, 9_200, "Compact tool schemas should stay lean (< 9.2 KB JSON) to minimize per-turn prefill tokens")
     }
 
     func testFastLineCommandParserHandlesAllVerbsHybridElementIDsAndPlainTextQA() {

@@ -70,7 +70,6 @@ public final class DesktopSession {
     public var savedNotes: [NoteFileRecord] = []
     public var learnedKnowledge = LearnedKnowledgeSnapshot()
     public let adaptiveMemory = AdaptiveMemoryStore()
-    private let workflowSkills = WorkflowSkillStore()
     public var statusHeadline: String = "Ready"
     public var lastAssistantReply: String = ""
     public var noticeMessage: String?
@@ -157,11 +156,16 @@ public final class DesktopSession {
     var lastAssistantAskedQuestionAt: Date = .distantPast
     private var latestAXContext: String = ""
     private var latestAXElementsByID: [Int: CGRect] = [:]
+    private var latestLiveAXElementsByID: [Int: LiveAXElementHandle] = [:]
     private var latestAXLabelsByID: [Int: String] = [:]
     private var latestAXAppContext: String = ""
+    /// CUA-style window-first capture state (default: capture active target window, not full desktop).
+    private var activeCaptureScopeIsDesktop: Bool = false
+    private var activeTargetWindowPin: SkydiveWindowPin?
+    private var activeZoomDesktopRect: CGRect?
+    private var activeZoomImageSize: CGSize?
     private var lastTaskCompletedAt: Date?
     private var lastTaskEndedCleanly: Bool = true
-    private var lastExecutedActionsForSkill: [DesktopAction] = []
     private var lastClickPicturePoint: CGPoint?
     private var consecutiveUnchangedClicks: Int = 0
     private var queuedTaskAttachments: [Int: [ComposerAttachment]] = [:]
@@ -813,122 +817,23 @@ public final class DesktopSession {
             return
         }
 
-        // Zero-LLM instant local shortcut fast-path (Freefall-inspired < 20ms execution)
-        if preferences.enableInstantCommands && attachmentsSnapshot.isEmpty {
-            let focusSnap = FocusTracker.captureCurrentFocus()
-            let runningNames = NSWorkspace.shared.runningApplications
-                .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }
-                .compactMap(\.localizedName)
-            let viewport = screenCapture.currentLatestFrame?.primaryViewportSize ?? CGSize(width: 1280, height: 720)
-            if let instant = InstantCommandRouter.route(
-                prompt: text,
-                frontmostBundleID: focusSnap?.bundleIdentifier,
-                frontmostAppName: focusSnap?.applicationName,
-                runningAppNames: runningNames,
-                viewportSize: viewport
-            ) {
-                executeInstantCommandMatch(instant, rawPrompt: text, focus: focusSnap)
-                return
-            }
-        }
-
-        if attachmentsSnapshot.isEmpty {
-            let promptCopy = text
-            activeRunTask?.cancel()
-            activeRunTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let matched = await self.workflowSkills.match(prompt: promptCopy) {
-                    self.executeCompiledWorkflowMatch(matched, rawPrompt: promptCopy)
-                    return
-                }
-                self.startTextVisionTask(prompt: promptCopy, existingTask: nil, attachments: attachmentsSnapshot)
-            }
-            return
-        }
-
         startTextVisionTask(prompt: text, existingTask: nil, attachments: attachmentsSnapshot)
     }
 
-    /// Executes a zero-LLM instant local command match through SafetyGuardian & DesktopInput in <20ms.
-    private func executeInstantCommandMatch(
-        _ match: InstantCommandRouter.Match,
-        rawPrompt: String,
-        focus: FocusedAppSnapshot?
-    ) {
-        log.append(channel: .user, title: rawPrompt, detail: "⚡ \(match.description) (0 LLM calls)")
-        statusHeadline = match.description
-        desktopInput.resetCancellation()
-        if let returnedTo = borrowedFocus.returnFocusIfAppropriate() {
-            log.append(channel: .system, title: "Returned focus to \(returnedTo)")
-        }
-        activeRunTask?.cancel()
-        activeRunTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let ts = SessionTimestamp()
-            for action in match.actions {
-                if Task.isCancelled { return }
-                let outcome = await self.executeGuardedAction(
-                    action,
-                    callID: UUID().uuidString,
-                    captureTs: ts,
-                    readyTs: ts,
-                    focus: focus,
-                    latestFrame: self.screenCapture.currentLatestFrame,
-                    taskID: nil
-                )
-                if outcome.didStop { break }
-            }
-            self.lastAssistantReply = match.spokenReply
-            if self.isLocalVoiceMode && self.isVoiceActive {
-                self.runState = .listening
-                self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
-                if self.preferences.localVoiceASR.speakReplies {
-                    self.localSpeaker.speak(match.spokenReply)
-                }
-            } else {
-                self.runState = .idle
-                self.statusHeadline = match.spokenReply
-            }
-            self.sounds.play(.confirm)
-        }
-    }
-
-    private func executeCompiledWorkflowMatch(
-        _ match: (skill: CompiledWorkflowSkill, resolvedActions: [DesktopAction]),
-        rawPrompt: String
-    ) {
-        log.append(
-            channel: .user,
-            title: rawPrompt,
-            detail: "⚡ Compiled skill matched: \(match.skill.triggerPattern) (\(match.resolvedActions.count) steps, 0 LLM turns)"
+    /// Pure testable coordinate transform mapping a click inside an `inspect_region` zoomed crop
+    /// directly back to exact Quartz desktop coordinates (supporting both pixel and `0..1000` modes).
+    public static func mapZoomPointToDesktop(
+        point: CGPoint,
+        zoomImageSize: CGSize,
+        zoomDesktopRect: CGRect,
+        isNorm1000: Bool
+    ) -> CGPoint {
+        DesktopInput.mapZoomPointToDesktop(
+            point: point,
+            zoomImageSize: zoomImageSize,
+            zoomDesktopRect: zoomDesktopRect,
+            isNorm1000: isNorm1000
         )
-        statusHeadline = "Compiled skill: \(match.skill.triggerPattern)"
-        desktopInput.resetCancellation()
-        let ts = SessionTimestamp()
-        let focus = FocusTracker.captureCurrentFocus()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            var summaries: [String] = []
-            for action in match.resolvedActions {
-                if Task.isCancelled { return }
-                let outcome = await self.executeGuardedAction(
-                    action,
-                    callID: UUID().uuidString,
-                    captureTs: ts,
-                    readyTs: ts,
-                    focus: focus,
-                    latestFrame: self.screenCapture.currentLatestFrame,
-                    taskID: nil
-                )
-                summaries.append(action.humanSummary)
-                if outcome.didStop { break }
-            }
-            let summary = "Completed compiled skill: \(match.skill.triggerPattern)"
-            self.lastAssistantReply = summary
-            self.runState = (self.isLocalVoiceMode && self.isVoiceActive) ? .listening : .idle
-            self.statusHeadline = summaries.isEmpty ? summary : summaries.joined(separator: ", ")
-            self.sounds.play(.confirm)
-        }
     }
 
     /// Explicitly enqueues a prompt to run after the current task finishes (preserving multi-task queue UX
@@ -1329,7 +1234,6 @@ public final class DesktopSession {
             var stepPrompt: String? = prompt
             var stepAttachments: [ComposerAttachment] = attachments
             var executedActionSummaries: [String] = []
-            var executedActionsAll: [DesktopAction] = []
             if let resumeContext, !resumeContext.isEmpty {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
@@ -1383,11 +1287,46 @@ public final class DesktopSession {
                     }
                 }
 
-                statusHeadline = step == 1 ? "Observing screen…" : "Step \(step) — Thinking…"
+                statusHeadline = step == 1 ? "Observing window…" : "Step \(step) — Thinking…"
                 let captureTs = SessionTimestamp()
-                let captureConfig: ScreenCaptureSettings = preferences.captureSettings
+                let visibleWindows = WindowPinResolver.listPinnableWindows(excludingOwnProcess: true)
+                    .filter { $0.bounds.width >= 140 && $0.bounds.height >= 100 }
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                let rawFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let preferredPID: pid_t? = (rawFrontPID != nil && rawFrontPID != ownPID)
+                    ? rawFrontPID
+                    : borrowedFocus.lastObservedExternalApp?.pid
+                var captureConfig: ScreenCaptureSettings = preferences.captureSettings
+                var resolvedWindowPin: SkydiveWindowPin? = nil
+                if !activeCaptureScopeIsDesktop {
+                    if let existing = activeTargetWindowPin,
+                       let liveMatch = visibleWindows.first(where: { $0.windowID == existing.windowID }) {
+                        resolvedWindowPin = liveMatch
+                    } else if let preferredPID,
+                              let frontWin = visibleWindows
+                                .filter({ $0.ownerPID == preferredPID })
+                                .max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) {
+                        resolvedWindowPin = frontWin
+                    } else if let topWin = visibleWindows.first {
+                        resolvedWindowPin = topWin
+                    }
+                    if let pin = resolvedWindowPin {
+                        captureConfig.pinnedWindowID = pin.windowID
+                        captureConfig.pinnedWindowTitle = pin.windowTitle
+                        activeTargetWindowPin = pin
+                    } else {
+                        captureConfig.pinnedWindowID = nil
+                        captureConfig.pinnedWindowTitle = nil
+                        activeTargetWindowPin = nil
+                    }
+                } else {
+                    captureConfig.pinnedWindowID = nil
+                    captureConfig.pinnedWindowTitle = nil
+                }
+
+                let snapshotCaptureConfig = captureConfig
                 let store = taskStore
-                async let capturedFrameTask = screenCapture.captureSingleFrame(settings: captureConfig)
+                async let capturedFrameTask = screenCapture.captureSingleFrame(settings: snapshotCaptureConfig)
                 async let memorySummaryTask: String = {
                     await store?.memoryPromptSummary() ?? ""
                 }()
@@ -1397,16 +1336,43 @@ public final class DesktopSession {
                     displayBounds: frame.displayBounds,
                     pictureSize: frame.primaryViewportSize
                 )
-                let axPresentation = preferences.includeAccessibilityTree
-                    ? axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
-                    : AccessibilityTreePresentation(text: "Accessibility context disabled.", focus: FocusTracker.captureCurrentFocus(), nodeCount: 0)
+                let axPresentation: AccessibilityTreePresentation
+                if !preferences.includeAccessibilityTree {
+                    axPresentation = AccessibilityTreePresentation(
+                        text: "Accessibility context disabled.",
+                        focus: FocusTracker.captureCurrentFocus(),
+                        nodeCount: 0
+                    )
+                } else if let pin = resolvedWindowPin, !activeCaptureScopeIsDesktop {
+                    axPresentation = axInspector.captureWindowPresentation(
+                        forPin: pin,
+                        pictureMapping: axPictureMapping
+                    )
+                } else {
+                    axPresentation = axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
+                }
                 latestAXContext = axPresentation.text
                 latestAXElementsByID = axPresentation.elementsByID
+                latestLiveAXElementsByID = axPresentation.liveElementsByID
                 latestAXLabelsByID = axPresentation.elementLabelsByID
-                if let appName = axPresentation.focus?.applicationName, !appName.isEmpty {
+                if let pin = resolvedWindowPin, !activeCaptureScopeIsDesktop {
+                    latestAXAppContext = pin.ownerName
+                } else if let appName = axPresentation.focus?.applicationName, !appName.isEmpty {
                     latestAXAppContext = appName
                 }
                 let runningAppsSummary = MacAppFocusController.runningGUIAppsPromptSummary()
+                let visibleWindowsSummary: String = {
+                    let rows = visibleWindows.prefix(8).map { w -> String in
+                        let frontMark = (w.ownerPID == preferredPID) ? " [frontmost]" : ""
+                        let pinnedMark = (w.windowID == resolvedWindowPin?.windowID && !activeCaptureScopeIsDesktop) ? " [CAPTURED]" : ""
+                        let titlePart = w.windowTitle.isEmpty ? "" : " \"\(MacAppFocusController.sanitizePromptLabel(w.windowTitle, maxLength: 36))\""
+                        return "wid=\(w.windowID) \(w.ownerName)\(titlePart) (\(Int(w.bounds.minX)),\(Int(w.bounds.minY)) \(Int(w.bounds.width))x\(Int(w.bounds.height)))\(frontMark)\(pinnedMark)"
+                    }
+                    let scopeHeader = (resolvedWindowPin != nil && !activeCaptureScopeIsDesktop)
+                        ? "Capture scope: WINDOW wid=\(resolvedWindowPin!.windowID) \(resolvedWindowPin!.ownerName) (\(Int(frame.displayBounds.minX)),\(Int(frame.displayBounds.minY)) \(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height)))"
+                        : "Capture scope: FULL DESKTOP (\(Int(frame.displayBounds.width))x\(Int(frame.displayBounds.height)))"
+                    return rows.isEmpty ? scopeHeader : "\(scopeHeader)\nVisible windows (use select_window WID or scope desktop):\n" + rows.joined(separator: "\n")
+                }()
 
                 let currentFingerprint = ActionStallDetector.StateFingerprint(
                     appBundleOrName: axPresentation.focus?.bundleIdentifier ?? axPresentation.focus?.applicationName ?? "",
@@ -1531,27 +1497,9 @@ public final class DesktopSession {
                     activeTasksSummary: activeSummary,
                     turnMetadata: buildTurnMetadata(for: frame)
                 )
-                let perTurnDynamicContext = [axDeltaNote, baseDynamicContext, learnedHint, visualNoChangeNote]
+                let perTurnDynamicContext = [visibleWindowsSummary, axDeltaNote, baseDynamicContext, learnedHint, visualNoChangeNote]
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n\n")
-
-                let isRecoveryOrStall = !visualNoChangeNote.isEmpty || consecutiveUnchangedClicks > 0
-                let route = FastSidecarRouter.decideTurnRoute(
-                    prompt: currentGoalPrompt,
-                    step: step,
-                    isRecoveryOrStall: isRecoveryOrStall,
-                    baseEffort: profile.effectiveReasoningEffort,
-                    availableEfforts: profile.availableEffortLevels,
-                    fastSidecarConfig: preferences.guardianModel,
-                    primaryBaseURL: profile.baseURL
-                )
-                if route.tier == .fastDirect || route.recommendedEffort != profile.effectiveReasoningEffort {
-                    log.append(
-                        channel: .system,
-                        title: "🚀 Route: \(route.tier.rawValue) (effort: \(route.recommendedEffort.rawValue))",
-                        detail: route.reason
-                    )
-                }
 
                 metadataBuilder.beginTurn()
                 let turnStartedAt = Date()
@@ -1613,9 +1561,7 @@ public final class DesktopSession {
                                 if let parsed = FastLineCommandParser.parse(line: rawLine) {
                                     lineContinuation.yield(parsed)
                                 }
-                            },
-                            effortOverride: route.recommendedEffort,
-                            modelOverride: route.modelOverride
+                            }
                         )
                     }
                     activeTurnTask = turnTask
@@ -1830,8 +1776,6 @@ public final class DesktopSession {
                     }
 
                     executedActionSummaries.append(contentsOf: dispatch.executedActions.map(\.humanSummary))
-                    executedActionsAll.append(contentsOf: dispatch.executedActions)
-                    lastExecutedActionsForSkill = executedActionsAll
                     pendingToolFeedback = dispatch.feedback
 
                     if interruptedForLiveSteering {
@@ -1910,40 +1854,6 @@ public final class DesktopSession {
                             lastTurnHadMutatingAction = true
                         }
                         await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 180)
-                        if step >= 1,
-                           route.tier == .fastDirect,
-                           dispatch.executedActions.contains(where: { SafetyGuardian.isMutatingAction($0) }),
-                           preferences.guardianModel.enabled,
-                           !preferences.guardianModel.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            let postAX = preferences.includeAccessibilityTree
-                                ? axInspector.captureFrontmostPresentation(pictureMapping: axPictureMapping)
-                                : nil
-                            let postLines = postAX?.text.components(separatedBy: .newlines) ?? []
-                            let delta = AXStateDelta.summarize(
-                                previousApp: currentApp,
-                                previousWindowTitle: currentWindow,
-                                previousLines: currentLines,
-                                currentApp: postAX?.focus?.applicationName ?? currentApp,
-                                currentWindowTitle: postAX?.focus?.windowTitle ?? currentWindow,
-                                currentLines: postLines
-                            )
-                            if delta != "No visible Accessibility state change." {
-                                if let verified = await FastSidecarRouter.verifyGoalCompletion(
-                                    goal: currentGoalPrompt,
-                                    executedSummaries: executedActionSummaries,
-                                    axDelta: delta,
-                                    sidecar: preferences.guardianModel,
-                                    apiKey: preferences.guardianAPIKey()
-                                ), verified.satisfied && !verified.summary.isEmpty {
-                                    await finishTaskSuccessfully(
-                                        taskRec: taskRec,
-                                        summary: verified.summary,
-                                        executedSteps: executedActionSummaries
-                                    )
-                                    return
-                                }
-                            }
-                        }
                     }
                     continue
                 }
@@ -1976,9 +1886,7 @@ public final class DesktopSession {
                                     }
                                 }
                             }
-                        },
-                        effortOverride: route.recommendedEffort,
-                        modelOverride: route.modelOverride
+                        }
                     )
                 }
                 activeTurnTask = turnTask
@@ -2154,8 +2062,6 @@ public final class DesktopSession {
                         pendingToolFeedback.append((call.id, call.name, result.message))
                         if !result.didStop {
                             executedActionSummaries.append(call.action.humanSummary)
-                            executedActionsAll.append(call.action)
-                            lastExecutedActionsForSkill = executedActionsAll
                         }
                         if result.didStop {
                             shouldStop = true
@@ -2361,10 +2267,6 @@ public final class DesktopSession {
                 appContext: latestAXAppContext,
                 steps: executedSteps
             )
-            if !lastExecutedActionsForSkill.isEmpty {
-                await workflowSkills.recordCandidate(prompt: currentGoalPrompt, actions: lastExecutedActionsForSkill)
-                lastExecutedActionsForSkill.removeAll()
-            }
         }
         if !summary.isEmpty {
             await adaptiveMemory.harvestHotwords(from: summary)
@@ -2512,16 +2414,131 @@ public final class DesktopSession {
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
+        if case .listWindows = action {
+            let wins = WindowPinResolver.listPinnableWindows(excludingOwnProcess: true)
+            let listing = wins.prefix(20).map { w in
+                "wid=\(w.windowID) pid=\(w.ownerPID) app=\"\(w.ownerName)\" title=\"\(w.windowTitle)\" bounds=(\(Int(w.bounds.minX)),\(Int(w.bounds.minY)) \(Int(w.bounds.width))x\(Int(w.bounds.height)))"
+            }.joined(separator: "\n")
+            let msg = listing.isEmpty ? "No visible application windows found." : listing
+            log.append(channel: .command, title: action.humanSummary, detail: "\(wins.count) windows")
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        if case .selectWindow(let wid) = action {
+            let wins = WindowPinResolver.listPinnableWindows(excludingOwnProcess: true)
+            guard let target = wins.first(where: { $0.windowID == CGWindowID(wid) }) else {
+                let msg = "Window wid=\(wid) not found on screen. Call list_windows for current IDs."
+                log.append(channel: .error, title: action.humanSummary, detail: msg)
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+            }
+            activeTargetWindowPin = target
+            activeCaptureScopeIsDesktop = false
+            activeZoomDesktopRect = nil
+            activeZoomImageSize = nil
+            let focusMsg = await MacAppFocusController.focusApplication(named: target.ownerBundleIdentifier ?? target.ownerName)
+            let msg = "OK: selected window wid=\(target.windowID) \(target.ownerName) \"\(target.windowTitle)\". \(focusMsg)"
+            log.append(channel: .command, title: action.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        if case .captureScope(let desktop) = action {
+            activeCaptureScopeIsDesktop = desktop
+            activeZoomDesktopRect = nil
+            activeZoomImageSize = nil
+            let msg = desktop
+                ? "OK: switched capture scope to FULL DESKTOP for subsequent turns."
+                : "OK: switched capture scope back to active target WINDOW."
+            log.append(channel: .command, title: action.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        if case .listMenus = action {
+            let pid = (!activeCaptureScopeIsDesktop ? activeTargetWindowPin?.ownerPID : nil)
+            let menus = MenuBarNavigator.listMenus(forPID: pid)
+            log.append(channel: .command, title: action.humanSummary, detail: String(menus.prefix(240)))
+            return ActionOutcome(message: menus, didStop: false, stopSummary: nil)
+        }
+
+        if case .setWindowFrame(let x, let y, let w, let h) = action {
+            let pid = activeTargetWindowPin?.ownerPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            let title = activeTargetWindowPin?.windowTitle
+            let res = UIElementTreeInspector.setWindowFrame(
+                pid: pid,
+                windowTitle: title,
+                frame: CGRect(x: x, y: y, width: w, height: h)
+            )
+            log.append(channel: .command, title: action.humanSummary, detail: res.message)
+            return ActionOutcome(message: res.message, didStop: false, stopSummary: nil)
+        }
+
         if case .focusApp(let appName) = action {
             let msg = await MacAppFocusController.focusApplication(named: appName)
+            activeTargetWindowPin = nil
+            activeCaptureScopeIsDesktop = false
+            activeZoomDesktopRect = nil
+            activeZoomImageSize = nil
             log.append(channel: .command, title: action.humanSummary, detail: msg)
             return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
         }
 
         if case .invokeMenu(let path) = action {
-            let result = MenuBarNavigator.invokeMenu(path: path)
+            let pid = (!activeCaptureScopeIsDesktop ? activeTargetWindowPin?.ownerPID : nil)
+            let result = MenuBarNavigator.invokeMenu(path: path, forPID: pid)
             log.append(channel: .command, title: action.humanSummary, detail: result.message)
             return ActionOutcome(message: result.message, didStop: false, stopSummary: nil, wasGrounded: true)
+        }
+
+        if case .setValue(let elementID, let value) = action {
+            if let handle = latestLiveAXElementsByID[elementID] {
+                if AccessibilityTreePresentation.setAXValue(value, on: handle) {
+                    let msg = "OK: set AXValue on element [\(elementID)]."
+                    log.append(channel: .command, title: action.humanSummary, detail: msg)
+                    return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                }
+                if let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: handle),
+                   liveFrame.width >= 2, liveFrame.height >= 2 {
+                    let center = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
+                    cursorOverlay.updatePosition(center)
+                    do {
+                        try await desktopInput.executeAtDesktopPoint(center, button: .left, count: .single)
+                        try? await Task.sleep(for: .milliseconds(60))
+                        try await desktopInput.execute(.hotkey(keys: ["cmd", "a"]))
+                        try await desktopInput.execute(.text(value))
+                        let msg = "OK: focused element [\(elementID)] at live frame and replaced text."
+                        log.append(channel: .command, title: action.humanSummary, detail: msg)
+                        return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                    } catch {
+                        return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
+                    }
+                }
+            }
+            let msg = "Element [\(elementID)] was not found in the live Accessibility snapshot."
+            log.append(channel: .error, title: action.humanSummary, detail: msg)
+            return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+        }
+
+        if case .clickZoom(let button, let count, let zPt) = action {
+            guard let zoomDesktop = activeZoomDesktopRect, let zoomImgSize = activeZoomImageSize else {
+                let msg = "No active inspect_region zoom crop. Call inspect_region(x, y, width, height) first."
+                log.append(channel: .error, title: action.humanSummary, detail: msg)
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil)
+            }
+            let isNorm = ModelCapabilityEmulator.preferredCoordinateSpace(forModel: preferences.activeProfile.model) == .norm1000
+            let desktopPt = Self.mapZoomPointToDesktop(
+                point: zPt,
+                zoomImageSize: zoomImgSize,
+                zoomDesktopRect: zoomDesktop,
+                isNorm1000: isNorm
+            )
+            cursorOverlay.updatePosition(desktopPt)
+            do {
+                try await desktopInput.executeAtDesktopPoint(desktopPt, button: button, count: count)
+                let msg = "OK: zoomed \(button.rawValue) click at exact desktop (\(Int(desktopPt.x)), \(Int(desktopPt.y)))."
+                log.append(channel: .command, title: action.humanSummary, detail: msg)
+                return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+            } catch {
+                return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
+            }
         }
 
         if case .typeInto(let targetText, let nearPoint, let text, let submit) = action {
@@ -2563,10 +2580,30 @@ public final class DesktopSession {
             }
         }
 
-        // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) to exact picture center
+        // Resolve direct Accessibility element ID (`click_mouse(element_id: N)`) via LIVE AXUIElement
+        // re-query (0.0 px drift) before falling back to cached picture-pixel rects.
         var effectiveAction = action
         var actionWasGrounded = true
         if case .clickElement(let elementID, let button, let count) = action {
+            if let liveHandle = latestLiveAXElementsByID[elementID] {
+                if let liveFrame = AccessibilityTreePresentation.liveDesktopFrame(of: liveHandle),
+                   liveFrame.width >= 2, liveFrame.height >= 2 {
+                    let liveCenter = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
+                    cursorOverlay.updatePosition(liveCenter)
+                    do {
+                        try await desktopInput.executeAtDesktopPoint(liveCenter, button: button, count: count)
+                        let msg = "OK: clicked live AX element [\(elementID)] at exact desktop (\(Int(liveCenter.x)), \(Int(liveCenter.y)))."
+                        log.append(channel: .command, title: action.humanSummary, detail: msg)
+                        return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                    } catch {
+                        return ActionOutcome(message: "Error: \(error.localizedDescription)", didStop: false, stopSummary: nil)
+                    }
+                } else if button == .left && count == .single && AccessibilityTreePresentation.performAXPress(on: liveHandle) {
+                    let msg = "OK: performed native AXPress on element [\(elementID)]."
+                    log.append(channel: .command, title: action.humanSummary, detail: msg)
+                    return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
+                }
+            }
             guard let rect = latestAXElementsByID[elementID] else {
                 let msg = "Element [\(elementID)] was not found in the current Accessibility tree. Check the latest Accessibility context or use (x, y) coordinates."
                 log.append(channel: .error, title: action.humanSummary, detail: msg)
@@ -3016,8 +3053,31 @@ public final class DesktopSession {
             return "Requested inspect_region (\(Int(clampedPictureRect.minX)),\(Int(clampedPictureRect.minY)),\(Int(clampedPictureRect.width))x\(Int(clampedPictureRect.height))) could not be cropped."
         }
 
-        let rep = NSBitmapImageRep(cgImage: croppedCG)
-        if let cropJPEG = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
+        // Upscale smaller region crops 2x with high-quality interpolation so small icons/buttons are crisp
+        let scaleFactor: CGFloat = max(clampedCrop.width, clampedCrop.height) < 900 ? 2.0 : 1.0
+        let finalCG: CGImage
+        let finalWidth = max(16, Int((clampedCrop.width * scaleFactor).rounded()))
+        let finalHeight = max(16, Int((clampedCrop.height * scaleFactor).rounded()))
+        if scaleFactor > 1.0,
+           let cs = croppedCG.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+           let ctx = CGContext(
+               data: nil,
+               width: finalWidth,
+               height: finalHeight,
+               bitsPerComponent: 8,
+               bytesPerRow: 0,
+               space: cs,
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+           ) {
+            ctx.interpolationQuality = .high
+            ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: finalWidth, height: finalHeight))
+            finalCG = ctx.makeImage() ?? croppedCG
+        } else {
+            finalCG = croppedCG
+        }
+
+        let rep = NSBitmapImageRep(cgImage: finalCG)
+        if let cropJPEG = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) {
             let cropAttachment = ComposerAttachment(
                 kind: .image,
                 displayName: "region_\(Int(clampedPictureRect.minX))_\(Int(clampedPictureRect.minY))_\(Int(clampedPictureRect.width))x\(Int(clampedPictureRect.height)).jpg",
@@ -3035,6 +3095,8 @@ public final class DesktopSession {
             width: (clampedPictureRect.width / picSize.width) * displayBounds.width,
             height: (clampedPictureRect.height / picSize.height) * displayBounds.height
         )
+        activeZoomDesktopRect = desktopRegion
+        activeZoomImageSize = CGSize(width: finalCG.width, height: finalCG.height)
         let axElements = IndexedElementTable.captureForFrontmostApp(inRegion: desktopRegion, maxCount: 24)
         let pictureMapping = AXPictureMapping(displayBounds: displayBounds, pictureSize: picSize)
         let axTable = IndexedElementTable.format(
@@ -3044,7 +3106,7 @@ public final class DesktopSession {
             maxCount: 24
         )
 
-        var response = "Attached zoomed crop for picture region x=\(Int(clampedPictureRect.minX)), y=\(Int(clampedPictureRect.minY)), width=\(Int(clampedPictureRect.width)), height=\(Int(clampedPictureRect.height)) (image crop \(Int(clampedCrop.width))x\(Int(clampedCrop.height))px). All click coordinates remain in full-display picture space."
+        var response = "Attached \(scaleFactor > 1.0 ? "2x " : "")zoomed crop for region (\(Int(clampedPictureRect.minX)),\(Int(clampedPictureRect.minY)),\(Int(clampedPictureRect.width))x\(Int(clampedPictureRect.height))) -> crop image \(finalCG.width)x\(finalCG.height)px. Click directly inside this zoomed image using `click_mouse(x, y, from_zoom: true)` or `click zoom X Y`."
         if !axTable.isEmpty {
             response += "\nInteractive Accessibility elements in region (picture pixels, click center directly):\n\(axTable)"
         }

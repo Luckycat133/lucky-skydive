@@ -15,12 +15,13 @@ An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / Swi
 
 ## Highlights
 
-- **Zero-Drift Click Grounding (`NORM1000` + `VisualTextSnapper`)**:
-  - Automatically switches Gemini & Qwen-VL families to their native `0..1000` normalized coordinate space (with matching `100..900` edge coordinate rulers) to eliminate 16:9 vertical stretch drift.
-  - Supports semantic label-assisted clicks (`click X Y "label"` / `click_mouse(target_text:)`) with **0 ms** multi-window macOS Accessibility lookup (including Electron `AXManualAccessibility`) + **~125 ms** pre-warmed, off-MainActor local-crop Apple Vision OCR with substring bounding-box snapping.
-- **Fast-Slow Hybrid Harness, Macro Tools & Uncapped Autonomous Execution**:
-  - Opt-in Freefall-inspired pipelined SSE line-command mode (`fast_line_stream`) + `FastSidecarRouter` (automatic fast-direct routing, adaptive reasoning effort step-down, and low-latency sidecar gating) + `WorkflowSkillStore` (compiles repeated deterministic runs into 0-turn local macros).
-  - High-level macro & native OS primitives: `type_into` (atomic snap-click + focus settle + UTF-16 safe chunked typing), `invoke_menu` (0 ms bilingual EN/ZH `AXMenuBar` execution), execution-time `focus_app` activation polling, structured `AXStateDelta` per-step diffs, `160×160` `LocalROIFingerprint` post-click checks with 2-strike Retina zoom escalation, and **no artificial step caps** or silent `max_tokens` / resolution overrides.
+- **CUA-Grade Window-First Capture & Zero-Drift Click Grounding**:
+  - **Window-scoped capture by default**: captures only the active target window via `SCContentFilter(desktopIndependentWindow:)` with `ignoreShadowsSingleWindow = true` (0 px drop-shadow coordinate shift), filters out transparent background overlays (`.accessory` processes), and exposes `list_windows`, `select_window`, `set_window_frame`, `capture_scope("window" | "desktop")`, and **2× upscaled `inspect_region` + `from_zoom` click re-mapping**.
+  - **Live snapshot-bound `AXUIElement` handles**: retains live `AXUIElement` references per `[#id]` and re-queries live `AXPosition`/`AXSize` right before clicking (`0.0 px` drift via `DesktopInput.executeAtDesktopPoint`) plus direct `set_value` (`AXSetValue`) and raw verbatim menu bar reading/execution (`list_menus` + `invoke_menu`, no translation tables).
+  - **Visual coordinate fallback (`NORM1000` + `VisualTextSnapper`)**: auto-switches Gemini & Qwen-VL families to `0..1000` normalized coordinates + optional `click X Y "label"` semantic snapping (0 ms AX + ~125 ms pre-warmed local-crop Apple Vision OCR).
+- **Clean Agent-Driven Harness (Zero Bypass Heuristics) & Uncapped Execution**:
+  - Opt-in pipelined SSE line-command mode (`fast_line_stream`) alongside standard **27-tool** JSON function calling — every user request goes directly to the model with zero regex command hijacking or silent model swapping.
+  - Execution-time `focus_app` activation polling, structured `AXStateDelta` per-step diffs, `160×160` `LocalROIFingerprint` post-click checks with 2-strike Retina zoom escalation, UTF-16 safe chunked Unicode typing, and **no artificial step caps** or silent `max_tokens` / resolution overrides.
 - **Non-Blocking Duplex Voice + Generic OpenAI-Compatible STT**:
   - Pair **any** non-realtime LLM with any OpenAI-compatible `/v1/audio/transcriptions` speech-to-text endpoint (local **Qwen3-ASR**, `whisper.cpp`, Whisper API, or Apple on-device offline fallback) + Freefall noise-escape VAD + acoustic energy & hallucination gates + echo-guarded `MicrophoneMeter` barge-in + background steering without interrupting spoken replies.
   - Have an OpenAI or Gemini API key? Switch directly to native **OpenAI Realtime GA WebSocket** or **Google Gemini Live WebSocket**.
@@ -76,9 +77,9 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `SkyPermissions` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion, `FolderGuidePanel`, matched-geometry flying transitions |
 | `AccessibilitySupport` | TTL-cached `AXTreeCache`, `AXUIElement` tree pruning, Secure Input detection, `WindowPinResolver` |
 | `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `SetOfMarksAnnotator` (with `NORM1000` / pixel rulers & `SecureFieldMask`), `VisualTextSnapper` (0 ms AX + pre-warmed local-crop Apple Vision OCR), `.inputRanDry`-safe `DesktopAudioEngine`, generic OpenAI-compatible STT client, `LocalVoiceSpeaker`, `DesktopRecording` |
-| `DesktopControl` | 17 actions (incl. `clickLabel`, `focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`), smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
+| `DesktopControl` | 27-tool CUA action set (`clickElement`, `setValue`, `clickZoom`, `listWindows`, `selectWindow`, `captureScope`, `setWindowFrame`, `listMenus`, `invokeMenu`, `typeInto`, `clickLabel`, `focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`), exact desktop-point + smooth logarithmic `DesktopInput`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
 | `SkydiveTransceiver` | `VisionTurnClient` (true SSE streaming), `FastLineCommandProtocol`, `ConversationHistoryManager`, `ModelCapabilityEmulator` (`NORM1000` / `<tool_call>` / `<think>`), `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, SQLite3 `TaskStore`, `AdaptiveMemoryStore` |
-| `Skydive` | Liquid Glass Composer & Platters, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `InstantCommandRouter` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, localized Sky-style Settings (`en`/`zh-Hans`/`ja`/`ko`), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**150/150** unit tests) |
+| `Skydive` | Liquid Glass Composer & Platters, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` + `BorrowedFocusController` + `MacAppFocusController`, 5 Metal shaders, localized Sky-style Settings (`en`/`zh-Hans`/`ja`/`ko`), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**151/151** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control

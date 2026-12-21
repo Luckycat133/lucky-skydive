@@ -457,7 +457,6 @@ private struct ThisMacSettingsTab: View {
                     )
                 }
 
-                Toggle(t("lbl.instantCommands"), isOn: $session.preferences.enableInstantCommands)
                 Toggle(t("lbl.symbolicHotkeys"), isOn: Binding(
                     get: { session.preferences.inputSettings.symbolicHotKeysEnabled },
                     set: {
