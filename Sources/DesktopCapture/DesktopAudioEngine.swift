@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import Foundation
+import os
 import SkydiveSupport
 
 public enum BlossomTimingPreset: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -207,8 +208,18 @@ public final class DesktopAudioEngine: @unchecked Sendable {
 
     public let meter = MicrophoneMeter()
 
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private static let logger = Logger(subsystem: "com.skydive.clone", category: "DesktopAudioEngine")
+
+    /// Replaced whenever a capture ends or fails to start (guarded by `engineLock`): a reused graph keeps the
+    /// previous device's formats and can fail the next start with `-10868`, and an idle one can hold on to VPIO.
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+    /// Set only while capturing through the fallback; `engine` is then output-only, so never touch its `inputNode`.
+    private var captureSession: MicrophoneCaptureSession?
+    /// After the output engine fails to start, playback chunks are dropped until this uptime (guarded by
+    /// `engineLock`), so a broken output can't block the caller on every streamed chunk.
+    private var playbackRetryUptime: TimeInterval = 0
+    private static let playbackRetryInterval: TimeInterval = 2
     private let lock = NSLock()
     /// Serializes `AVAudioConverter` creation, teardown, and `convert(...)` across CoreAudio's tap thread
     /// and caller lifecycle (`start`/`stop`), preventing data races on converter internal state.
@@ -310,31 +321,61 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw SkydiveError.permissionDenied("Allow microphone access to use voice.")
         }
+        // Without a default input, AVAudioEngine fails later with an opaque `-10868`; say what's wrong instead.
+        guard let device = AudioInputDevice.systemDefault() else {
+            throw SkydiveError.apple("No microphone is available. Connect one or select it in macOS Sound settings.")
+        }
 
         try engineLock.withLock {
             // A `stop()` / newer start may have landed since this request was checked; never open the mic for it.
             guard isLifecycleRequestCurrent(request) else { throw CancellationError() }
+            playbackRetryUptime = 0
+            var engineError: Error?
+            // Some devices only reject VPIO, so try the plain engine before leaving AVAudioEngine.
+            for voiceProcessing in enableVoiceProcessing ? [true, false] : [false] {
+                do {
+                    try startLocked(
+                        targetSampleRate: targetSampleRate,
+                        enablePlayback: enablePlayback,
+                        enableVoiceProcessing: voiceProcessing,
+                        request: request
+                    )
+                    return
+                } catch {
+                    releaseGraphLocked(usesInput: true)
+                    if error is CancellationError { throw error }
+                    Self.logger.error("AVAudioEngine capture failed (VPIO \(voiceProcessing)): \(error.localizedDescription, privacy: .public)")
+                    engineError = error
+                }
+            }
             do {
-                try startLocked(
+                // The default input may have changed while the engine was failing.
+                try startCaptureSessionLocked(
+                    device: AudioInputDevice.systemDefault() ?? device,
                     targetSampleRate: targetSampleRate,
                     enablePlayback: enablePlayback,
-                    enableVoiceProcessing: enableVoiceProcessing,
                     request: request
                 )
-            } catch where enableVoiceProcessing && !(error is CancellationError) {
-                // Fallback gracefully if a specific virtual/Bluetooth audio device rejects VPIO.
-                engine.inputNode.removeTap(onBus: 0)
-                playerNode.stop()
-                engine.stop()
-                try? engine.inputNode.setVoiceProcessingEnabled(false)
-                try startLocked(
-                    targetSampleRate: targetSampleRate,
-                    enablePlayback: enablePlayback,
-                    enableVoiceProcessing: false,
-                    request: request
-                )
+            } catch {
+                releaseGraphLocked(usesInput: false)
+                if error is CancellationError { throw error }
+                Self.logger.error("AVCaptureSession capture failed: \(error.localizedDescription, privacy: .public)")
+                throw engineError ?? error
             }
         }
+    }
+
+    /// Stops the graph, turns VPIO off, and installs a fresh one. Pass `usesInput: false` for an output-only graph
+    /// so its `inputNode` is never created.
+    private func releaseGraphLocked(usesInput: Bool) {
+        if usesInput { engine.inputNode.removeTap(onBus: 0) }
+        playerNode.stop()
+        engine.stop()
+        if usesInput, engine.inputNode.isVoiceProcessingEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+        }
+        engine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
     }
 
     /// Non-blocking `start(...)`: runs on a private serial queue so slow CoreAudio / VPIO / Bluetooth HFP
@@ -413,6 +454,37 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             throw SkydiveError.apple("No active microphone input device is available.")
         }
 
+        try configureFormatsLocked(inputFormat: hwFormat, targetSampleRate: targetSampleRate, enablePlayback: enablePlayback)
+        // VPIO / Bluetooth setup above can take seconds, so this re-checks that the request is still current.
+        let startGen = try beginCapture(request: request, targetSampleRate: targetSampleRate, voiceProcessing: vpioActive)
+
+        inputNode.removeTap(onBus: 0)
+        // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
+        // always deliver their live native format without sample-rate mismatch stalls.
+        // 1024 frames (~21ms @ 48kHz) halves tap scheduling latency for snappy VAD & barge-in.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
+            self?.handleInputBuffer(buffer, time: time, generation: startGen)
+        }
+
+        do {
+            engine.prepare()
+            try engine.start()
+            if enablePlayback, !playerNode.isPlaying {
+                playerNode.play()
+            }
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            abandonCapture()
+            throw error
+        }
+    }
+
+    /// `inputFormat` may be nil when unknown up front; `handleInputBuffer` then builds the converter lazily.
+    private func configureFormatsLocked(
+        inputFormat: AVAudioFormat?,
+        targetSampleRate: Double,
+        enablePlayback: Bool
+    ) throws {
         guard let targetFmt = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: targetSampleRate,
@@ -424,7 +496,7 @@ public final class DesktopAudioEngine: @unchecked Sendable {
 
         converterLock.withLock {
             self.outputFormat = targetFmt
-            self.converter = Self.makeConverter(from: hwFormat, to: targetFmt)
+            self.converter = inputFormat.flatMap { Self.makeConverter(from: $0, to: targetFmt) }
         }
 
         if enablePlayback {
@@ -456,10 +528,12 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 engine.detach(playerNode)
             }
         }
+    }
 
-        // VPIO / Bluetooth setup above can take seconds. If this request was superseded meanwhile, don't mint a
-        // capture generation or install the tap (checked atomically with marking the capture live).
-        let startGen = try lock.withLock { () throws -> UInt64 in
+    /// Marks the capture live and returns its generation. Throws without doing so if `request` was superseded
+    /// (checked atomically), so a stale start never opens the mic.
+    private func beginCapture(request: UInt64, targetSampleRate: Double, voiceProcessing: Bool) throws -> UInt64 {
+        try lock.withLock {
             guard self.lifecycleRequestGeneration == request else {
                 self.isPlaybackEnabled = false
                 throw CancellationError()
@@ -467,33 +541,57 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             self.targetSampleRate = targetSampleRate
             self.captureGeneration &+= 1
             self.isCapturing = true
-            self.isVoiceProcessingEnabled = vpioActive
+            self.isVoiceProcessingEnabled = voiceProcessing
             return self.captureGeneration
         }
+    }
 
-        inputNode.removeTap(onBus: 0)
-        // Pass `format: nil` so Bluetooth HFP (e.g. AirPods 24kHz) and USB mics (48kHz)
-        // always deliver their live native format without sample-rate mismatch stalls.
-        // 1024 frames (~21ms @ 48kHz) halves tap scheduling latency for snappy VAD & barge-in.
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
-            self?.handleInputBuffer(buffer, time: time, generation: startGen)
+    private func abandonCapture() {
+        lock.withLock {
+            isCapturing = false
+            isPlaybackEnabled = false
+            isVoiceProcessingEnabled = false
+            captureGeneration &+= 1
         }
+    }
 
+    /// Captures through `AVCaptureSession`; `engine` only plays audio.
+    private func startCaptureSessionLocked(
+        device: AudioInputDevice,
+        targetSampleRate: Double,
+        enablePlayback: Bool,
+        request: UInt64
+    ) throws {
+        try configureFormatsLocked(inputFormat: nil, targetSampleRate: targetSampleRate, enablePlayback: enablePlayback)
+        let startGen = try beginCapture(request: request, targetSampleRate: targetSampleRate, voiceProcessing: false)
+        var session: MicrophoneCaptureSession?
+        do {
+            let newSession = try MicrophoneCaptureSession(device: device) { [weak self] buffer, time in
+                self?.handleInputBuffer(buffer, time: time, generation: startGen)
+            }
+            session = newSession
+            try newSession.start()
+            if enablePlayback { startOutputLocked() }
+            // Starting blocks; a stop or newer start may have landed meanwhile.
+            guard isLifecycleRequestCurrent(request) else { throw CancellationError() }
+            captureSession = newSession
+        } catch {
+            session?.stop()
+            abandonCapture()
+            throw error
+        }
+    }
+
+    /// Starts the output-only engine here, off the main thread, rather than on the first playback chunk.
+    /// Failure is not fatal: capture goes on and `enqueuePlaybackPCM16` retries later.
+    private func startOutputLocked() {
         do {
             engine.prepare()
             try engine.start()
-            if enablePlayback, !playerNode.isPlaying {
-                playerNode.play()
-            }
+            playerNode.play()
         } catch {
-            inputNode.removeTap(onBus: 0)
-            lock.withLock {
-                isCapturing = false
-                isPlaybackEnabled = false
-                isVoiceProcessingEnabled = false
-                captureGeneration &+= 1
-            }
-            throw error
+            Self.logger.error("Playback engine failed to start: \(error.localizedDescription, privacy: .public)")
+            playbackRetryUptime = ProcessInfo.processInfo.systemUptime + Self.playbackRetryInterval
         }
     }
 
@@ -513,9 +611,10 @@ public final class DesktopAudioEngine: @unchecked Sendable {
                 return prev
             }
             guard wasCapturing else { return false }
-            engine.inputNode.removeTap(onBus: 0)
-            playerNode.stop()
-            engine.stop()
+            let usesInput = captureSession == nil
+            captureSession?.stop()
+            captureSession = nil
+            releaseGraphLocked(usesInput: usesInput)
             converterLock.withLock {
                 converter = nil
                 outputFormat = nil
@@ -567,9 +666,11 @@ public final class DesktopAudioEngine: @unchecked Sendable {
             }
 
             if !engine.isRunning {
+                guard ProcessInfo.processInfo.systemUptime >= playbackRetryUptime else { return }
                 do {
                     try engine.start()
                 } catch {
+                    playbackRetryUptime = ProcessInfo.processInfo.systemUptime + Self.playbackRetryInterval
                     startFailure = error
                     return
                 }
