@@ -310,6 +310,10 @@ public final class DesktopAudioEngine: @unchecked Sendable {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw SkydiveError.permissionDenied("Allow microphone access to use voice.")
         }
+        // Without a default input, AVAudioEngine fails later with an opaque `-10868`; say what's wrong instead.
+        guard AudioInputDevice.systemDefault() != nil else {
+            throw SkydiveError.apple("No microphone is available. Connect one or select it in macOS Sound settings.")
+        }
 
         try engineLock.withLock {
             // A `stop()` / newer start may have landed since this request was checked; never open the mic for it.
