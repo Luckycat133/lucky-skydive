@@ -385,6 +385,24 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     /// `startAsync` / `stopAsync` calls made from one actor always execute in call order. A later
     /// `stopAsync()` or `startAsync(...)` therefore always runs after (and supersedes) this one; if it is
     /// already superseded when its turn comes, it throws `CancellationError` without touching CoreAudio.
+#if compiler(>=6.2)
+    public nonisolated(nonsending) func startAsync(
+        targetSampleRate: Double = 24_000,
+        enablePlayback: Bool = true,
+        enableVoiceProcessing: Bool = true
+    ) async throws {
+        let request = advanceLifecycleRequest()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            enqueueStartAsync(
+                request: request,
+                targetSampleRate: targetSampleRate,
+                enablePlayback: enablePlayback,
+                enableVoiceProcessing: enableVoiceProcessing,
+                continuation: continuation
+            )
+        }
+    }
+#else
     public func startAsync(
         targetSampleRate: Double = 24_000,
         enablePlayback: Bool = true,
@@ -393,22 +411,39 @@ public final class DesktopAudioEngine: @unchecked Sendable {
     ) async throws {
         let request = advanceLifecycleRequest()
         try await withCheckedThrowingContinuation(isolation: isolation) { (continuation: CheckedContinuation<Void, Error>) in
-            lifecycleQueue.async { [self] in
-                guard isLifecycleRequestCurrent(request) else {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                do {
-                    try startNow(
-                        targetSampleRate: targetSampleRate,
-                        enablePlayback: enablePlayback,
-                        enableVoiceProcessing: enableVoiceProcessing,
-                        request: request
-                    )
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+            enqueueStartAsync(
+                request: request,
+                targetSampleRate: targetSampleRate,
+                enablePlayback: enablePlayback,
+                enableVoiceProcessing: enableVoiceProcessing,
+                continuation: continuation
+            )
+        }
+    }
+#endif
+
+    private func enqueueStartAsync(
+        request: UInt64,
+        targetSampleRate: Double,
+        enablePlayback: Bool,
+        enableVoiceProcessing: Bool,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        lifecycleQueue.async { [self] in
+            guard isLifecycleRequestCurrent(request) else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            do {
+                try startNow(
+                    targetSampleRate: targetSampleRate,
+                    enablePlayback: enablePlayback,
+                    enableVoiceProcessing: enableVoiceProcessing,
+                    request: request
+                )
+                continuation.resume()
+            } catch {
+                continuation.resume(throwing: error)
             }
         }
     }

@@ -792,62 +792,33 @@ public final class DesktopSession {
                 return
             }
 
-            let intent: LocalVoiceCommitPolicy.MidRunVoiceIntent = .redirectCorrection
-            switch intent {
-            case .hardStop:
-                stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
-                noticeMessage = "Stopped — still listening."
-                return
-
-            case .statusQuestion:
-                // Never speak hardcoded canned replies: queue the user's question non-blockingly so the AI
-                // model itself answers naturally on the next step while current actions keep running.
-                steeringMailbox.enqueue(text, source: .voice, attachments: attachmentsSnapshot)
-                noticeMessage = L10n.t("status.queuedNext", lang: preferences.appLanguage)
-
-            case .redirectCorrection:
-                let steerSource: SteeringMailbox.Source = (source == .voice) ? .voice : .text
-                steeringMailbox.enqueue(text, source: steerSource, attachments: attachmentsSnapshot)
-                // User explicitly corrected/redirected the active action -> preempt obsolete turn & batch immediately
-                interruptedForLiveSteering = true
-                desktopInput.cancelAndReleaseAll()
-                activeTurnTask?.cancel()
-                localSpeaker.stop()
-                sounds.play(.voiceStart)
-                if currentGoalPrompt.isEmpty {
-                    currentGoalPrompt = text
-                } else {
-                    currentGoalPrompt += "\nLive user correction: \(text)"
-                }
-                statusHeadline = "\(L10n.t("status.steering", lang: preferences.appLanguage)) \(String(text.prefix(48)))"
-                noticeMessage = steeringMailbox.queueReminderText() ?? L10n.t("status.redirecting", lang: preferences.appLanguage)
-
-            case .additiveFollowUp:
-                // Non-blocking background listening: let the current action/turn finish cleanly and
-                // apply the added instruction on the next step — NO canned robotic TTS replies.
-                steeringMailbox.enqueue(text, source: .voice, attachments: attachmentsSnapshot)
-                if currentGoalPrompt.isEmpty {
-                    currentGoalPrompt = text
-                } else {
-                    currentGoalPrompt += "\nAdditional user instruction: \(text)"
-                }
-                noticeMessage = "\(L10n.t("status.queuedNext", lang: preferences.appLanguage)) \(String(text.prefix(40)))"
+            // Typed mid-run steering redirects the active action immediately.
+            steeringMailbox.enqueue(text, source: .text, attachments: attachmentsSnapshot)
+            interruptedForLiveSteering = true
+            desktopInput.cancelAndReleaseAll()
+            activeTurnTask?.cancel()
+            localSpeaker.stop()
+            sounds.play(.voiceStart)
+            if currentGoalPrompt.isEmpty {
+                currentGoalPrompt = text
+            } else {
+                currentGoalPrompt += "\nLive user correction: \(text)"
             }
+            statusHeadline = "\(L10n.t("status.steering", lang: preferences.appLanguage)) \(String(text.prefix(48)))"
+            noticeMessage = steeringMailbox.queueReminderText() ?? L10n.t("status.redirecting", lang: preferences.appLanguage)
 
-            if source != .voice {
-                log.append(
-                    channel: .user,
-                    title: text,
-                    detail: attachmentDetail.isEmpty ? "Live steering while running" : "\(attachmentDetail) · Live steering",
-                    thumbnailJPEG: firstAttachmentThumb
-                )
-            }
+            log.append(
+                channel: .user,
+                title: text,
+                detail: attachmentDetail.isEmpty ? "Live steering while running" : "\(attachmentDetail) · Live steering",
+                thumbnailJPEG: firstAttachmentThumb
+            )
             let currentTaskID = activeTask?.id
             Task {
                 await taskStore?.appendHistory(
                     taskID: currentTaskID,
                     role: "user",
-                    channel: source == .voice ? "voice" : "text",
+                    channel: "text",
                     text: text
                 )
             }
