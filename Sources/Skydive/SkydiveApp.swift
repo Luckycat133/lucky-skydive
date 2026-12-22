@@ -117,7 +117,8 @@ final class SkydiveApplicationDelegate: NSObject, NSApplicationDelegate, NSWindo
         DockFlightCoordinator.shared.setState(.away)
         DockFlightCarrierPanel.shared.flyTakeoff(from: dockAnchor.tileRect, to: targetRect) { [weak self] in
             guard let self else { return }
-            self.launcherController?.show(expand: expand)
+            // Voice may have started during the flight; don't re-expand over the voice capsule.
+            self.launcherController?.show(expand: expand && !self.session.isVoiceActive)
             self.isAnimatingFlight = false
         }
     }

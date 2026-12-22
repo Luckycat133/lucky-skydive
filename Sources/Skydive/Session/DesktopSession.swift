@@ -342,9 +342,19 @@ public final class DesktopSession {
             self?.annotationCount = count
         }
 
-        audioEngine.onMeterReading = { [weak self] reading in
+        audioEngine.onCaptureMeterReading = { [weak self] reading, captureGeneration in
             Task { @MainActor in
                 guard let self else { return }
+                // Drop readings from a capture that was stopped or replaced after this one was emitted
+                // (generation 0 is a meter reset, which is always safe to apply).
+                if captureGeneration != 0, !self.audioEngine.isCaptureCurrent(captureGeneration) { return }
+                // The async mic stop runs after stopVoiceMode returns, so late tap readings can still arrive.
+                // Never let them resurrect speaking state (that would defer TTS and barge in on replies).
+                guard self.isVoiceActive else {
+                    self.speechLevel = 0
+                    self.isUserSpeaking = false
+                    return
+                }
                 self.speechLevel = reading.level
                 let wasSpeaking = self.isUserSpeaking
                 self.isUserSpeaking = reading.isSpeaking
@@ -371,10 +381,14 @@ public final class DesktopSession {
                 self.utteranceAccumulator.reset()
             }
         }
-        audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking in
+        audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking, captureGeneration in
             guard let self else { return }
             Task { @MainActor in
+                // Late audio from a stopped/replaced capture (e.g. a 24kHz realtime session right before a 16kHz
+                // local one) must never reach the new session's accumulator or transceiver.
+                guard self.isVoiceActive, self.audioEngine.isCaptureCurrent(captureGeneration) else { return }
                 if self.isLocalVoiceMode {
+                    guard rate == 16_000 else { return }
                     let capturedGen = self.localVoiceGeneration
                     let effectiveSpeaking: Bool
                     if self.preferences.localVoiceASR.pushToTalkEnabled {
@@ -424,6 +438,11 @@ public final class DesktopSession {
         }
         physicalMonitor.onPacingTab = { [weak self] in
             self?.continuePendingClick()
+        }
+        // Runs on the event-tap thread: capture the thread-safe meter, not the main-actor session.
+        let meter = audioEngine.meter
+        physicalMonitor.onPhysicalKeyDown = {
+            meter.notifyPhysicalKeystroke()
         }
 
         agentLink.onStopShortcut = { [weak self] in
