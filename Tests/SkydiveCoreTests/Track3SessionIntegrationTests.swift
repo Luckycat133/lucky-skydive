@@ -181,4 +181,75 @@ final class Track3SessionIntegrationTests: XCTestCase {
         let oaiBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(oaiReq.httpBody)) as? [String: Any])
         XCTAssertEqual(oaiBody["prompt_cache_key"] as? String, "session-cache-123")
     }
+
+    func testFreefallChunked8To4ImagePoolAndVoiceCompanionParser() {
+        // 1. Freefall-style 8->4 chunked image rolling pool
+        func makeImageTurn(_ n: Int) -> [String: Any] {
+            [
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": "Turn \(n)"],
+                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,AAA\(n)"]]
+                ]
+            ]
+        }
+        var msgs: [[String: Any]] = [["role": "system", "content": "sys"]]
+        // Turns 1..8: ZERO prefix mutation (100% append-only KV-cache hit!)
+        for i in 1...8 {
+            msgs.append(makeImageTurn(i))
+            let mutated = ConversationHistoryManager.pruneHistoricalImages(
+                in: &msgs,
+                imageBlockType: "image_url",
+                maxRetainedImageTurns: 8,
+                evictDownTo: 4
+            )
+            XCTAssertNil(mutated, "Turns 1..8 must not mutate prior messages (failed on turn \(i))")
+        }
+        // Turn 9: exceeds highWater=8 -> evicts oldest 5 in ONE batch, leaving latest 4 intact!
+        msgs.append(makeImageTurn(9))
+        let mutatedAt9 = ConversationHistoryManager.pruneHistoricalImages(
+            in: &msgs,
+            imageBlockType: "image_url",
+            maxRetainedImageTurns: 8,
+            evictDownTo: 4
+        )
+        XCTAssertEqual(mutatedAt9, 1)
+        let remainingImagesAt9 = msgs.filter { msg in
+            (msg["content"] as? [[String: Any]])?.contains(where: { ($0["type"] as? String) == "image_url" }) == true
+        }.count
+        XCTAssertEqual(remainingImagesAt9, 4)
+
+        // Turns 10..13: count grows 5->6->7->8 with ZERO mutation again!
+        for i in 10...13 {
+            msgs.append(makeImageTurn(i))
+            let mutated = ConversationHistoryManager.pruneHistoricalImages(
+                in: &msgs,
+                imageBlockType: "image_url",
+                maxRetainedImageTurns: 8,
+                evictDownTo: 4
+            )
+            XCTAssertNil(mutated, "Turns 10..13 must stay append-only again (failed on turn \(i))")
+        }
+
+        // 2. Dual-track voice companion reply parser & on-demand annotation detector
+        XCTAssertEqual(
+            VisionTurnClient.parseVoiceCompanionReply("[CHAT] 正在帮你计算结果，马上就好。"),
+            VisionTurnClient.VoiceCompanionDecision(action: .chat, spokenReply: "正在帮你计算结果，马上就好。")
+        )
+        XCTAssertEqual(
+            VisionTurnClient.parseVoiceCompanionReply("[STEER] 好的，算完顺便复制到剪贴板。"),
+            VisionTurnClient.VoiceCompanionDecision(action: .steer, spokenReply: "好的，算完顺便复制到剪贴板。")
+        )
+        XCTAssertEqual(
+            VisionTurnClient.parseVoiceCompanionReply("[PREEMPT] 明白，马上换点左边那个按钮。"),
+            VisionTurnClient.VoiceCompanionDecision(action: .preempt, spokenReply: "明白，马上换点左边那个按钮。")
+        )
+        XCTAssertEqual(
+            VisionTurnClient.parseVoiceCompanionReply("[STOP] 好的，已经停下来了。"),
+            VisionTurnClient.VoiceCompanionDecision(action: .stop, spokenReply: "好的，已经停下来了。")
+        )
+        XCTAssertTrue(SkydiveToolSchemas.promptNeedsAnnotationTools("帮我圈出来设置按钮在哪"))
+        XCTAssertTrue(SkydiveToolSchemas.promptNeedsAnnotationTools("Show me where the export button is"))
+        XCTAssertFalse(SkydiveToolSchemas.promptNeedsAnnotationTools("帮我打开计算器算 23 × 89"))
+    }
 }

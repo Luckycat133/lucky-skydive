@@ -685,6 +685,99 @@ extension DesktopSession {
         refreshAgentActing()
     }
 
+    /// Decoupled dual-track voice companion ("talk while working"):
+    /// Sends a lightweight image-free, tool-free turn (~1s) so Skydive answers status questions or
+    /// chit-chat aloud immediately WITHOUT pausing the background vision/CUA execution loop, and
+    /// routes genuine course-corrections / stops cleanly.
+    func launchMidRunVoiceCompanion(utterance text: String, attachments: [ComposerAttachment]) {
+        activeVoiceCompanionTask?.cancel()
+        let profile = preferences.activeProfile
+        let apiKey = preferences.apiKey(for: profile.id)
+        let goal = currentGoalPrompt
+        let activeApp = latestAXAppContext
+        let recent = Array(recentExecutedActionsForVoice.suffix(4))
+        let headline = statusHeadline
+        let speakAllowed = preferences.localVoiceASR.speakReplies
+
+        activeVoiceCompanionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let decision: VisionTurnClient.VoiceCompanionDecision
+            do {
+                decision = try await VisionTurnClient.sendLightweightVoiceCompanionTurn(
+                    profile: profile,
+                    apiKey: apiKey,
+                    userUtterance: text,
+                    goal: goal,
+                    activeApp: activeApp,
+                    recentSteps: recent,
+                    currentHeadline: headline
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Clean deterministic fallback if companion endpoint is slow/unreachable
+                let fallbackIntent = LocalVoiceCommitPolicy.classifyMidRunVoiceIntent(text)
+                switch fallbackIntent {
+                case .hardStop:
+                    decision = .init(action: .stop, spokenReply: "")
+                case .redirectCorrection:
+                    decision = .init(action: .preempt, spokenReply: "")
+                case .statusQuestion:
+                    decision = .init(action: .chat, spokenReply: "")
+                case .additiveFollowUp:
+                    decision = .init(action: .steer, spokenReply: "")
+                }
+            }
+            guard !Task.isCancelled, self.runState == .working else { return }
+
+            if !decision.spokenReply.isEmpty {
+                self.lastAssistantReply = decision.spokenReply
+                self.log.append(
+                    channel: .assistant,
+                    title: "💬 [\(decision.action.rawValue)] \(decision.spokenReply)"
+                )
+                if speakAllowed && self.isVoiceActive {
+                    self.localSpeaker.enqueue(decision.spokenReply)
+                }
+            }
+
+            switch decision.action {
+            case .chat:
+                // Background worker keeps running completely undisturbed!
+                if !decision.spokenReply.isEmpty {
+                    self.noticeMessage = nil
+                } else {
+                    self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                }
+
+            case .steer:
+                self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                if self.currentGoalPrompt.isEmpty {
+                    self.currentGoalPrompt = text
+                } else {
+                    self.currentGoalPrompt += "\nAdditional user instruction: \(text)"
+                }
+                self.noticeMessage = "\(L10n.t("status.queuedNext", lang: self.preferences.appLanguage)) \(String(text.prefix(40)))"
+
+            case .preempt:
+                self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                self.interruptedForLiveSteering = true
+                self.desktopInput.cancelAndReleaseAll()
+                self.activeTurnTask?.cancel()
+                if self.currentGoalPrompt.isEmpty {
+                    self.currentGoalPrompt = text
+                } else {
+                    self.currentGoalPrompt += "\nLive user correction: \(text)"
+                }
+                self.statusHeadline = "\(L10n.t("status.steering", lang: self.preferences.appLanguage)) \(String(text.prefix(48)))"
+                self.noticeMessage = self.steeringMailbox.queueReminderText() ?? L10n.t("status.redirecting", lang: self.preferences.appLanguage)
+
+            case .stop:
+                self.stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
+                self.noticeMessage = "Stopped — still listening."
+            }
+        }
+    }
+
     func resumeVoiceToolsAfterUserTurn() {
         guard voiceToolsSuspended else { return }
         voiceToolsSuspended = false

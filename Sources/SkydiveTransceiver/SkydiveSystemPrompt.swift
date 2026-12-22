@@ -168,18 +168,53 @@ public enum SkydiveSystemPrompt {
 }
 
 public enum SkydiveToolSchemas {
+    /// Detects when the user explicitly asks to highlight, circle, point out, or annotate on screen
+    /// so drawing/ink tools are mounted on demand without bloating every normal computer-use turn.
+    public static func promptNeedsAnnotationTools(_ prompt: String?) -> Bool {
+        guard let raw = prompt?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        let triggers = [
+            "where is", "show me where", "highlight", "circle", "annotate", "draw", "point out", "point to",
+            "在哪", "在哪里", "圈出来", "圈一下", "标出来", "标一下", "批注", "画一个", "画个", "指给我看", "教我怎么点"
+        ]
+        return triggers.contains { raw.contains($0) }
+    }
+
     /// OpenAI Chat Completions / Realtime tool schema definitions.
-    public static func openAITools(forRealtime: Bool = false) -> [[String: Any]] {
-        let specs: [(name: String, description: String, properties: [String: Any], required: [String])] = [
+    /// Slimmed to 15 orthogonal core CUA tools (~4.2 KB) by default; mounts 3 screen annotation tools
+    /// (`annotate_screen`, `ink_stroke`, `clear_annotations`) only when `includeAnnotationTools == true`.
+    public static func openAITools(
+        forRealtime: Bool = false,
+        includeAnnotationTools: Bool = false
+    ) -> [[String: Any]] {
+        var specs: [(name: String, description: String, properties: [String: Any], required: [String])] = [
             (
-                "move_mouse",
-                "Move cursor to picture (x, y).",
+                "list_windows",
+                "List visible macOS windows with exact window_id, pid, app, title, and bounds.",
+                [:],
+                []
+            ),
+            (
+                "select_window",
+                "Pin active target window by window_id (stays in background without stealing focus).",
+                ["window_id": ["type": "integer"]],
+                ["window_id"]
+            ),
+            (
+                "capture_scope",
+                "Switch screenshot scope between single target 'window' (default) and full 'desktop'.",
+                ["scope": ["type": "string", "enum": ["window", "desktop"]]],
+                ["scope"]
+            ),
+            (
+                "focus_app",
+                "Bring to foreground, launch, relaunch, or quit a macOS app by name/bundle ID.",
                 [
-                    "x": ["type": "number"],
-                    "y": ["type": "number"],
-                    "speed": ["type": "number"]
+                    "name": ["type": "string"],
+                    "action": ["type": "string", "enum": ["focus", "relaunch", "quit"]]
                 ],
-                ["x", "y"]
+                ["name"]
             ),
             (
                 "click_mouse",
@@ -197,7 +232,7 @@ public enum SkydiveToolSchemas {
             ),
             (
                 "set_value",
-                "Set value directly on live AX element [N].",
+                "Set value directly on live AX element [N] (background AXSetValue).",
                 [
                     "element_id": ["type": "integer"],
                     "value": ["type": "string"]
@@ -234,16 +269,10 @@ public enum SkydiveToolSchemas {
                 ["text"]
             ),
             (
-                "type_into",
-                "Click/focus target field by optional (x, y) and target_text, then type text and optionally submit.",
-                [
-                    "target_text": ["type": "string"],
-                    "x": ["type": "number"],
-                    "y": ["type": "number"],
-                    "text": ["type": "string"],
-                    "submit": ["type": "boolean"]
-                ],
-                ["text"]
+                "hotkey",
+                "Press a single key (e.g. ['return'], ['escape']) or shortcut chord (e.g. ['cmd','c']).",
+                ["keys": ["type": "array", "items": ["type": "string"]]],
+                ["keys"]
             ),
             (
                 "list_menus",
@@ -260,116 +289,6 @@ public enum SkydiveToolSchemas {
                 ["path"]
             ),
             (
-                "press_key",
-                "Press named key (return, tab, escape, backspace, up, down, space).",
-                ["key": ["type": "string"]],
-                ["key"]
-            ),
-            (
-                "hotkey",
-                "Press shortcut chord e.g. ['cmd','c'].",
-                ["keys": ["type": "array", "items": ["type": "string"]]],
-                ["keys"]
-            ),
-            (
-                "wait",
-                "Pause ms for UI to settle.",
-                ["milliseconds": ["type": "integer"]],
-                ["milliseconds"]
-            ),
-            (
-                "annotate_screen",
-                "Draw screen overlay shape/label/platter without moving mouse.",
-                [
-                    "kind": ["type": "string", "enum": ["box", "rect", "fill", "circle", "line", "polyline", "label", "platter"]],
-                    "id": ["type": "string"],
-                    "x1": ["type": "number"],
-                    "y1": ["type": "number"],
-                    "x2": ["type": "number"],
-                    "y2": ["type": "number"],
-                    "radius": ["type": "number"],
-                    "color": ["type": "string"],
-                    "fill": ["type": "string"],
-                    "width": ["type": "number"],
-                    "text": ["type": "string"],
-                    "text_style": ["type": "string", "enum": ["title2", "headline", "body", "callout", "caption1"]]
-                ],
-                ["kind"]
-            ),
-            (
-                "ink_stroke",
-                "Draw freehand ink/eraser/selection overlay stroke.",
-                [
-                    "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "selection", "text1"]],
-                    "points": [
-                        "type": "array",
-                        "items": [
-                            "type": "object",
-                            "properties": ["x": ["type": "number"], "y": ["type": "number"]],
-                            "required": ["x", "y"]
-                        ]
-                    ],
-                    "color": ["type": "string"],
-                    "size": ["type": "number"],
-                    "text": ["type": "string"],
-                    "selection_op": ["type": "string", "enum": ["copy", "cut", "paste"]],
-                    "paste_x": ["type": "number"],
-                    "paste_y": ["type": "number"]
-                ],
-                ["points"]
-            ),
-            (
-                "clear_annotations",
-                "Clear all or one overlay annotation.",
-                ["id": ["type": "string"]],
-                []
-            ),
-            (
-                "focus_app",
-                "Focus, relaunch (quit+reopen), or quit a macOS app by name/bundle ID.",
-                [
-                    "name": ["type": "string"],
-                    "action": ["type": "string", "enum": ["focus", "relaunch", "quit"]]
-                ],
-                ["name"]
-            ),
-            (
-                "open_url",
-                "Open http/https URL directly in browser.",
-                [
-                    "url": ["type": "string"],
-                    "app": ["type": "string"]
-                ],
-                ["url"]
-            ),
-            (
-                "clipboard",
-                "Read or write macOS clipboard text.",
-                [
-                    "operation": ["type": "string", "enum": ["read", "write"]],
-                    "text": ["type": "string"]
-                ],
-                ["operation"]
-            ),
-            (
-                "list_windows",
-                "List visible macOS windows with exact window_id, pid, app, title, and bounds.",
-                [:],
-                []
-            ),
-            (
-                "select_window",
-                "Switch active target window and capture focus to exact window_id.",
-                ["window_id": ["type": "integer"]],
-                ["window_id"]
-            ),
-            (
-                "capture_scope",
-                "Switch screenshot scope between single target 'window' (default) and full 'desktop'.",
-                ["scope": ["type": "string", "enum": ["window", "desktop"]]],
-                ["scope"]
-            ),
-            (
                 "set_window_frame",
                 "Move/resize target window to exact desktop (x, y, width, height).",
                 [
@@ -379,14 +298,6 @@ public enum SkydiveToolSchemas {
                     "height": ["type": "number"]
                 ],
                 ["x", "y", "width", "height"]
-            ),
-            (
-                "manage_window",
-                "Tile/resize frontmost window in one step.",
-                [
-                    "action": ["type": "string", "enum": ["left_half", "right_half", "maximize", "center", "minimize"]]
-                ],
-                ["action"]
             ),
             (
                 "inspect_region",
@@ -400,36 +311,65 @@ public enum SkydiveToolSchemas {
                 ["x", "y", "width", "height"]
             ),
             (
-                "switch_display",
-                "Switch active display (UUID, index, or name).",
-                ["display": ["type": "string"]],
-                ["display"]
-            ),
-            (
-                "memory_note",
-                "Read/write notes or learn hotword/correction/alias/workflow.",
-                [
-                    "operation": ["type": "string", "enum": ["read", "write", "append", "list", "learn_hotword", "learn_correction", "learn_alias", "learn_workflow"]],
-                    "path": ["type": "string"],
-                    "content": ["type": "string"],
-                    "term": ["type": "string"],
-                    "phrase": ["type": "string"],
-                    "target": ["type": "string"],
-                    "misheard": ["type": "string"],
-                    "replacement": ["type": "string"],
-                    "trigger": ["type": "string"],
-                    "app": ["type": "string"],
-                    "steps": ["type": "array", "items": ["type": "string"]]
-                ],
-                ["operation"]
-            ),
-            (
                 "finish_task",
                 "Finish task with concise plain-text summary.",
                 ["summary": ["type": "string"]],
                 ["summary"]
             )
         ]
+
+        if includeAnnotationTools {
+            let annotationSpecs: [(name: String, description: String, properties: [String: Any], required: [String])] = [
+                (
+                    "annotate_screen",
+                    "Draw screen overlay shape/label/platter without moving mouse.",
+                    [
+                        "kind": ["type": "string", "enum": ["box", "rect", "fill", "circle", "line", "polyline", "label", "platter"]],
+                        "id": ["type": "string"],
+                        "x1": ["type": "number"],
+                        "y1": ["type": "number"],
+                        "x2": ["type": "number"],
+                        "y2": ["type": "number"],
+                        "radius": ["type": "number"],
+                        "color": ["type": "string"],
+                        "fill": ["type": "string"],
+                        "width": ["type": "number"],
+                        "text": ["type": "string"],
+                        "text_style": ["type": "string", "enum": ["title2", "headline", "body", "callout", "caption1"]]
+                    ],
+                    ["kind"]
+                ),
+                (
+                    "ink_stroke",
+                    "Draw freehand ink/eraser/selection overlay stroke.",
+                    [
+                        "tool": ["type": "string", "enum": ["pen", "pen2", "eraser", "selection", "text1"]],
+                        "points": [
+                            "type": "array",
+                            "items": [
+                                "type": "object",
+                                "properties": ["x": ["type": "number"], "y": ["type": "number"]],
+                                "required": ["x", "y"]
+                            ]
+                        ],
+                        "color": ["type": "string"],
+                        "size": ["type": "number"],
+                        "text": ["type": "string"],
+                        "selection_op": ["type": "string", "enum": ["copy", "cut", "paste"]],
+                        "paste_x": ["type": "number"],
+                        "paste_y": ["type": "number"]
+                    ],
+                    ["points"]
+                ),
+                (
+                    "clear_annotations",
+                    "Clear all or one overlay annotation.",
+                    ["id": ["type": "string"]],
+                    []
+                )
+            ]
+            specs.append(contentsOf: annotationSpecs)
+        }
 
         return specs.map { spec in
             let params: [String: Any] = [
@@ -458,8 +398,8 @@ public enum SkydiveToolSchemas {
     }
 
     /// Anthropic Claude Messages API tool definitions.
-    public static func anthropicTools() -> [[String: Any]] {
-        openAITools(forRealtime: true).map { tool in
+    public static func anthropicTools(includeAnnotationTools: Bool = false) -> [[String: Any]] {
+        openAITools(forRealtime: true, includeAnnotationTools: includeAnnotationTools).map { tool in
             [
                 "name": tool["name"] ?? "",
                 "description": tool["description"] ?? "",
@@ -469,8 +409,8 @@ public enum SkydiveToolSchemas {
     }
 
     /// Google Gemini Live / GenerateContent function declarations.
-    public static func geminiFunctionDeclarations() -> [[String: Any]] {
-        openAITools(forRealtime: true).map { tool in
+    public static func geminiFunctionDeclarations(includeAnnotationTools: Bool = false) -> [[String: Any]] {
+        openAITools(forRealtime: true, includeAnnotationTools: includeAnnotationTools).map { tool in
             [
                 "name": tool["name"] ?? "",
                 "description": tool["description"] ?? "",

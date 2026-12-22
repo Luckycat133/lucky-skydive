@@ -126,7 +126,9 @@ public final class DesktopSession {
     private var visionClient: VisionTurnClient?
     var realtimeTransceiver: RealtimeVoiceTransceiver?
     private var activeRunTask: Task<Void, Never>?
-    private var activeTurnTask: Task<ModelTurnResponse, Error>?
+    var activeTurnTask: Task<ModelTurnResponse, Error>?
+    var activeVoiceCompanionTask: Task<Void, Never>?
+    var recentExecutedActionsForVoice: [String] = []
     private let guardianGate = GuardianApprovalGate()
     private var activeVisionRunToken: UUID?
     var teardownGuard = SessionTeardownGuard()
@@ -136,7 +138,7 @@ public final class DesktopSession {
     public let steeringMailbox = SteeringMailbox()
     private var pendingRegionCropAttachments: [ComposerAttachment] = []
     private var pendingStateSyncNotes: [String] = []
-    private var interruptedForLiveSteering: Bool = false
+    var interruptedForLiveSteering: Bool = false
 
     // Serialized realtime voice tool execution (FIFO, single worker).
     struct PendingVoiceToolCall {
@@ -151,14 +153,14 @@ public final class DesktopSession {
     var voiceToolsSuspended = false
     var realtimeProvider: EngineProviderKind?
     private var lastFrameSentAt: Date = .distantPast
-    private var currentGoalPrompt: String = ""
+    var currentGoalPrompt: String = ""
     private var lastCompletedGoalPrompt: String = ""
     var lastAssistantAskedQuestionAt: Date = .distantPast
     private var latestAXContext: String = ""
     private var latestAXElementsByID: [Int: CGRect] = [:]
     private var latestLiveAXElementsByID: [Int: LiveAXElementHandle] = [:]
     private var latestAXLabelsByID: [Int: String] = [:]
-    private var latestAXAppContext: String = ""
+    var latestAXAppContext: String = ""
     /// CUA-style window-first capture state (default: capture active target window, not full desktop).
     private var activeCaptureScopeIsDesktop: Bool = false
     private var activeTargetWindowPin: SkydiveWindowPin?
@@ -363,8 +365,9 @@ public final class DesktopSession {
             guard let self else { return }
             self.isAssistantSpeaking = speaking
             self.audioEngine.meter.setAssistantSpeaking(speaking)
-            if !speaking {
-                // Wipe any speaker reverb captured during TTS tail before resuming normal listening
+            if !speaking && !self.isUserSpeaking && !self.utteranceAccumulator.isCurrentlyInSpeech {
+                // Wipe idle speaker reverb tail ONLY when the user has not already started speaking
+                // (prevents swallowing the user's first words right after Skydive finishes talking).
                 self.utteranceAccumulator.reset()
             }
         }
@@ -750,12 +753,27 @@ public final class DesktopSession {
         }
 
         // True dual-track non-blocking mid-run voice interaction:
-        // Background desktop execution continues uninterrupted unless the user explicitly stops or corrects course.
+        // Background desktop execution continues uninterrupted while a lightweight image-free voice
+        // companion responds in ~1s to status checks / chit-chat and routes real steering cleanly.
         if runState == .working {
-            let intent = (source == .voice)
-                ? LocalVoiceCommitPolicy.classifyMidRunVoiceIntent(text)
-                : .redirectCorrection
+            if source == .voice {
+                let quickIntent = LocalVoiceCommitPolicy.classifyMidRunVoiceIntent(text)
+                if quickIntent == .hardStop {
+                    activeVoiceCompanionTask?.cancel()
+                    stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
+                    noticeMessage = "Stopped — still listening."
+                    return
+                }
+                noticeMessage = "🎙️ \(String(text.prefix(44)))"
+                let currentTaskID = activeTask?.id
+                Task {
+                    await taskStore?.appendHistory(taskID: currentTaskID, role: "user", channel: "voice", text: text)
+                }
+                launchMidRunVoiceCompanion(utterance: text, attachments: attachmentsSnapshot)
+                return
+            }
 
+            let intent: LocalVoiceCommitPolicy.MidRunVoiceIntent = .redirectCorrection
             switch intent {
             case .hardStop:
                 stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
@@ -1234,6 +1252,8 @@ public final class DesktopSession {
             var stepPrompt: String? = prompt
             var stepAttachments: [ComposerAttachment] = attachments
             var executedActionSummaries: [String] = []
+            recentExecutedActionsForVoice.removeAll()
+            let sessionNeedsAnnotations = SkydiveToolSchemas.promptNeedsAnnotationTools(prompt)
             if let resumeContext, !resumeContext.isEmpty {
                 stepPrompt = "\(resumeContext)\n\nContinue the task: \(prompt)"
             }
@@ -1950,7 +1970,8 @@ public final class DesktopSession {
                                     }
                                 }
                             }
-                        }
+                        },
+                        includeAnnotationTools: sessionNeedsAnnotations
                     )
                 }
                 activeTurnTask = turnTask
@@ -2650,14 +2671,30 @@ public final class DesktopSession {
                 zoomDesktopRect: zoomDesktop,
                 isNorm1000: isNorm
             )
+            let targetPID = activeTargetWindowPin?.ownerPID
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let isTargetBackgrounded = (!activeCaptureScopeIsDesktop && targetPID != nil && targetPID != frontPID)
+            let isChromium = Self.isChromiumOrElectronBundle(activeTargetWindowPin?.ownerBundleIdentifier)
             cursorOverlay.triggerElementHighlight(
                 rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
                 label: nil,
-                isBackground: true
+                isBackground: isTargetBackgrounded
             )
             do {
-                try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
-                let msg = "OK: zoomed \(button.rawValue) click at exact desktop (\(Int(desktopPt.x)), \(Int(desktopPt.y))) without moving user cursor."
+                if isTargetBackgrounded {
+                    if !isChromium, let targetPID,
+                       try await desktopInput.executeClickToPID(at: desktopPt, button: button, count: count, pid: targetPID) {
+                        // pure background PID click
+                    } else {
+                        try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
+                    }
+                } else {
+                    // Foreground window: fast human-like real mouse glide + Skydive comet cursor + hover compatibility
+                    cursorOverlay.updatePosition(desktopPt)
+                    try await desktopInput.executeAtDesktopPoint(desktopPt, button: button, count: count)
+                }
+                let msg = "OK: zoomed \(button.rawValue) click at exact desktop (\(Int(desktopPt.x)), \(Int(desktopPt.y)))."
+                recentExecutedActionsForVoice.append(action.humanSummary)
                 log.append(channel: .command, title: action.humanSummary, detail: msg)
                 return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
             } catch {
@@ -2718,10 +2755,14 @@ public final class DesktopSession {
                 let isTargetBackgrounded = (!activeCaptureScopeIsDesktop && targetPID != nil && targetPID != frontPID)
                 let isChromium = Self.isChromiumOrElectronBundle(activeTargetWindowPin?.ownerBundleIdentifier)
 
-                // Rung 1: True background AX action (0 focus steal, 0 cursor hijack)
-                if count == .single {
+                // Smart Foreground vs Background Routing:
+                // - Background target window (`isTargetBackgrounded == true`): pure background AXPress / AXShowMenu
+                //   -> background PID click -> cursor-restoring click (NEVER steals user mouse or focus).
+                // - Foreground target window (`isTargetBackgrounded == false`): fast human-like real mouse
+                //   (`executeAtDesktopPoint`) with Skydive comet dart cursor + hover + ripple + highlight glow
+                //   (100% compatible with Electron, web hover states, and custom macOS controls).
+                if isTargetBackgrounded && count == .single {
                     if button == .left,
-                       (isTargetBackgrounded || (!isChromium && AccessibilityTreePresentation.isNativeBackgroundPressable(liveHandle))),
                        AccessibilityTreePresentation.isNativeBackgroundPressable(liveHandle),
                        AccessibilityTreePresentation.performAXPress(on: liveHandle) {
                         if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
@@ -2732,10 +2773,10 @@ public final class DesktopSession {
                             )
                         }
                         let msg = "OK (background AX): pressed element [\(elementID)]."
+                        recentExecutedActionsForVoice.append(action.humanSummary)
                         log.append(channel: .command, title: action.humanSummary, detail: msg)
                         return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
                     } else if button == .right,
-                              isTargetBackgrounded,
                               AccessibilityTreePresentation.performAXShowMenu(on: liveHandle) {
                         if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
                             cursorOverlay.triggerElementHighlight(
@@ -2745,13 +2786,13 @@ public final class DesktopSession {
                             )
                         }
                         let msg = "OK (background AX): opened context menu on element [\(elementID)]."
+                        recentExecutedActionsForVoice.append(action.humanSummary)
                         log.append(channel: .command, title: action.humanSummary, detail: msg)
                         return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
                     }
                 }
 
-                // Rung 2: True background PID click (`CGEvent.postToPid`) for non-Chromium backgrounded windows
-                // (zero cursor hijack, zero focus steal!) with Skydive icy-cyan highlight pulse.
+                // Rung 2 (Background) / Foreground Fast Human-Like Mouse:
                 if let liveFrame, liveFrame.width >= 2, liveFrame.height >= 2 {
                     let liveCenter = CGPoint(x: liveFrame.midX.rounded(), y: liveFrame.midY.rounded())
                     if isTargetBackgrounded, !isChromium, let targetPID {
@@ -2763,6 +2804,7 @@ public final class DesktopSession {
                                     isBackground: true
                                 )
                                 let msg = "OK (background PID): clicked live AX element [\(elementID)] at (\(Int(liveCenter.x)), \(Int(liveCenter.y)))."
+                                recentExecutedActionsForVoice.append(action.humanSummary)
                                 log.append(channel: .command, title: action.humanSummary, detail: msg)
                                 return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
                             }
@@ -2771,22 +2813,20 @@ public final class DesktopSession {
                         }
                     }
 
-                    // Rung 3: Live desktop-coordinate click (0.0 px drift). When target is backgrounded or cursor speed
-                    // is `.instant`, use non-stealing click (saves & immediately restores the user's physical cursor);
-                    // otherwise fly Skydive's comet dart cursor + double ripple + highlight.
                     cursorOverlay.triggerElementHighlight(
                         rect: liveFrame,
                         label: latestAXLabelsByID[elementID],
                         isBackground: isTargetBackgrounded
                     )
                     do {
-                        if isTargetBackgrounded || !preferences.inputSettings.cursorSpeed.pointsPerSecond.isFinite {
+                        if isTargetBackgrounded {
                             try await desktopInput.executeNonStealingDesktopClick(at: liveCenter, button: button, count: count)
                         } else {
                             cursorOverlay.updatePosition(liveCenter)
                             try await desktopInput.executeAtDesktopPoint(liveCenter, button: button, count: count)
                         }
                         let msg = "OK: clicked live AX element [\(elementID)] at exact desktop (\(Int(liveCenter.x)), \(Int(liveCenter.y)))."
+                        recentExecutedActionsForVoice.append(action.humanSummary)
                         log.append(channel: .command, title: action.humanSummary, detail: msg)
                         return ActionOutcome(message: msg, didStop: false, stopSummary: nil, wasGrounded: true)
                     } catch {
@@ -3017,19 +3057,25 @@ public final class DesktopSession {
                     cursorOverlay.triggerElementHighlight(
                         rect: CGRect(x: desktopPt.x - 16, y: desktopPt.y - 16, width: 32, height: 32),
                         label: nil,
-                        isBackground: true
+                        isBackground: isTargetBackgrounded
                     )
-                    if isTargetBackgrounded, !isChromium, let targetPID,
-                       try await desktopInput.executeClickToPID(at: desktopPt, button: button, count: count, pid: targetPID) {
-                        executedInBackground = true
+                    if isTargetBackgrounded {
+                        if !isChromium, let targetPID,
+                           try await desktopInput.executeClickToPID(at: desktopPt, button: button, count: count, pid: targetPID) {
+                            executedInBackground = true
+                        } else {
+                            try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
+                        }
                     } else {
-                        // Save & immediately restore the user's real mouse position so raw clicks never hijack the pointer
-                        try await desktopInput.executeNonStealingDesktopClick(at: desktopPt, button: button, count: count)
+                        // Foreground window: fast human-like real mouse with comet cursor & hover support
+                        cursorOverlay.updatePosition(desktopPt)
+                        try await desktopInput.executeAtDesktopPoint(desktopPt, button: button, count: count)
                     }
                 } else {
                     try await desktopInput.execute(resolvedAction)
                 }
             }
+            recentExecutedActionsForVoice.append(resolvedAction.humanSummary)
             let endTs = SessionTimestamp()
             let sample = CommandTimingSample(
                 id: callID,

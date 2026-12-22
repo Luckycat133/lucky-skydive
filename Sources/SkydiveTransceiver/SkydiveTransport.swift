@@ -229,6 +229,122 @@ public actor VisionTurnClient {
         ConversationHistoryManager.trimAnthropicHistory(&messages, maxMessages: maxMessages)
     }
 
+    public enum VoiceCompanionAction: String, Equatable, Sendable {
+        case chat     // Answer immediately without disturbing background work
+        case steer    // Queue adjustment smoothly for the next step
+        case preempt  // Cancel current obsolete step and redirect immediately
+        case stop     // Stop active task while keeping voice active
+    }
+
+    public struct VoiceCompanionDecision: Equatable, Sendable {
+        public let action: VoiceCompanionAction
+        public let spokenReply: String
+
+        public init(action: VoiceCompanionAction, spokenReply: String) {
+            self.action = action
+            self.spokenReply = spokenReply
+        }
+    }
+
+    /// Parses the 1-line `[CHAT]` / `[STEER]` / `[PREEMPT]` / `[STOP]` prefix from the lightweight
+    /// dual-track voice companion model into a structured routing decision + plain-text spoken reply.
+    public static func parseVoiceCompanionReply(_ raw: String) -> VoiceCompanionDecision {
+        let trimmed = ModelCapabilityEmulator.sanitizeDisplayReply(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        let mappings: [(String, VoiceCompanionAction)] = [
+            ("[STOP]", .stop),
+            ("[PREEMPT]", .preempt),
+            ("[STEER]", .steer),
+            ("[CHAT]", .chat)
+        ]
+        for (prefix, action) in mappings {
+            if upper.hasPrefix(prefix) {
+                let rest = String(trimmed.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return VoiceCompanionDecision(action: action, spokenReply: rest)
+            }
+        }
+        return VoiceCompanionDecision(action: .chat, spokenReply: trimmed)
+    }
+
+    /// Ultra-fast, image-free, tool-free conversational companion turn (~180 tokens, 6s timeout)
+    /// enabling true dual-track "talk while working": answers status questions / chit-chat aloud in ~1s
+    /// without blocking or interrupting the background vision/CUA execution loop.
+    public static func sendLightweightVoiceCompanionTurn(
+        profile: EngineProfile,
+        apiKey: String,
+        userUtterance: String,
+        goal: String,
+        activeApp: String,
+        recentSteps: [String],
+        currentHeadline: String,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) async throws -> VoiceCompanionDecision {
+        let sys = """
+        You are Skydive's live voice companion speaking with the user WHILE Skydive's background worker is executing a desktop task.
+        Classify the user's utterance and reply in ONE line starting with an exact tag:
+        - `[CHAT] <reply>`: User is asking progress, chatting, or confirming — answer naturally in 1 short plain-text sentence matching the user's language (no Markdown, no coordinates). Background task continues uninterrupted.
+        - `[STEER] <reply>`: User adds an extra step or mild adjustment for after the current action — give a 1-short-sentence natural acknowledgment.
+        - `[PREEMPT] <reply>`: User explicitly says the current action is wrong and must switch target right now — give a 1-short-sentence acknowledgment.
+        - `[STOP] <reply>`: User wants to stop/cancel the task — give a 1-short-sentence confirmation.
+        """
+        let stepsSummary = recentSteps.isEmpty ? "(starting)" : recentSteps.suffix(4).joined(separator: " -> ")
+        let userMsg = """
+        Current goal: \(goal.isEmpty ? "(none)" : goal)
+        Target app: \(activeApp.isEmpty ? "(unknown)" : activeApp)
+        Current status: \(currentHeadline)
+        Recent actions: \(stepsSummary)
+        User just said: "\(userUtterance)"
+        """
+
+        let cfg = sessionConfiguration ?? URLSessionConfiguration.default
+        if sessionConfiguration == nil {
+            cfg.timeoutIntervalForRequest = 8
+            cfg.timeoutIntervalForResource = 10
+        }
+        let urlSession = URLSession(configuration: cfg)
+
+        if profile.provider == .anthropic {
+            let req = try buildAnthropicMessagesRequest(
+                profile: profile,
+                apiKey: apiKey,
+                systemPrompt: sys,
+                messages: [["role": "user", "content": [["type": "text", "text": userMsg]]]],
+                omitThinking: true
+            )
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let content = json["content"] as? [[String: Any]] else {
+                throw SkydiveError.wire("Voice companion request failed")
+            }
+            let text = content.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined(separator: " ")
+            return parseVoiceCompanionReply(text)
+        } else {
+            let msgs: [[String: Any]] = [
+                ["role": "system", "content": sys],
+                ["role": "user", "content": userMsg]
+            ]
+            let req = try buildOpenAIChatRequest(
+                profile: profile,
+                apiKey: apiKey,
+                messages: msgs,
+                omitReasoningEffort: true,
+                omitTools: true
+            )
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let msg = choices.first?["message"] as? [String: Any],
+                  let content = msg["content"] as? String else {
+                throw SkydiveError.wire("Voice companion request failed")
+            }
+            return parseVoiceCompanionReply(content)
+        }
+    }
+
     public func sendTurn(
         systemPrompt: String,
         input: ConversationStepInput,
@@ -237,15 +353,19 @@ public actor VisionTurnClient {
         onLine: (@Sendable (String) -> Void)? = nil,
         effortOverride: ReasoningEffort? = nil,
         modelOverride: String? = nil,
-        omitImage: Bool = false
+        omitImage: Bool = false,
+        includeAnnotationTools: Bool = false
     ) async throws -> ModelTurnResponse {
+        let mountAnnotations = includeAnnotationTools
+            || SkydiveToolSchemas.promptNeedsAnnotationTools(input.userPrompt)
         switch profile.provider {
         case .anthropic:
             return try await sendAnthropicTurn(
                 systemPrompt: systemPrompt,
                 input: input,
                 effortOverride: effortOverride,
-                omitImage: omitImage
+                omitImage: omitImage,
+                includeAnnotationTools: mountAnnotations
             )
         case .openAICompatible, .openAIRealtime, .geminiLive:
             return try await sendOpenAICompatibleTurn(
@@ -256,7 +376,8 @@ public actor VisionTurnClient {
                 onLine: onLine,
                 effortOverride: effortOverride,
                 modelOverride: modelOverride,
-                omitImage: omitImage
+                omitImage: omitImage,
+                includeAnnotationTools: mountAnnotations
             )
         }
     }
@@ -271,7 +392,8 @@ public actor VisionTurnClient {
         onLine: (@Sendable (String) -> Void)? = nil,
         effortOverride: ReasoningEffort? = nil,
         modelOverride: String? = nil,
-        omitImage: Bool = false
+        omitImage: Bool = false,
+        includeAnnotationTools: Bool = false
     ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
@@ -388,7 +510,8 @@ public actor VisionTurnClient {
             omitReasoningEffort: omitWireReasoningEffort,
             omitTools: omitToolSchemas,
             effortOverride: effortOverride,
-            promptCacheKey: promptCacheKey
+            promptCacheKey: promptCacheKey,
+            includeAnnotationTools: includeAnnotationTools
         )
 
         var (data, http) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
@@ -1017,7 +1140,8 @@ public actor VisionTurnClient {
         systemPrompt: String,
         messages: [[String: Any]],
         omitThinking: Bool = false,
-        effortOverride: ReasoningEffort? = nil
+        effortOverride: ReasoningEffort? = nil,
+        includeAnnotationTools: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
@@ -1025,7 +1149,7 @@ public actor VisionTurnClient {
             throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
         }
 
-        var tools = SkydiveToolSchemas.anthropicTools()
+        var tools = SkydiveToolSchemas.anthropicTools(includeAnnotationTools: includeAnnotationTools)
         if !tools.isEmpty {
             var lastTool = tools[tools.count - 1]
             lastTool["cache_control"] = ["type": "ephemeral"]
@@ -1091,7 +1215,8 @@ public actor VisionTurnClient {
         omitReasoningEffort: Bool = false,
         omitTools: Bool = false,
         effortOverride: ReasoningEffort? = nil,
-        promptCacheKey: String? = nil
+        promptCacheKey: String? = nil,
+        includeAnnotationTools: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -1109,7 +1234,7 @@ public actor VisionTurnClient {
             body["prompt_cache_key"] = promptCacheKey
         }
         if !omitTools {
-            body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false)
+            body["tools"] = SkydiveToolSchemas.openAITools(forRealtime: false, includeAnnotationTools: includeAnnotationTools)
             body["tool_choice"] = "auto"
         }
         if !omitReasoningEffort {
@@ -1299,16 +1424,26 @@ public actor VisionTurnClient {
         )
     }
 
-    /// Keep the last 4 turns' screenshots intact (append-only prefix!) so multi-turn tasks hit
-    /// 85–95% KV-cache / Prompt-Cache on OpenAI, Anthropic, Gemini, and local MLX (Songe / Qwen-4),
-    /// while still bounding memory on very long 6+ turn sessions.
+    /// Freefall-style 8->4 chunked rolling pool: Turns 1..8 are 100% append-only (0 prefix mutations
+    /// -> maximum KV-cache & Prompt-Cache hit rate). On Turn 9, evicts the oldest batch down to 4 images
+    /// in one shot so Turns 10..13 again preserve an immutable prefix for long 30-50 turn tasks.
     private func pruneOldOpenAIImages() {
-        ConversationHistoryManager.pruneHistoricalImages(in: &openAIMessages, imageBlockType: "image_url", maxRetainedImageTurns: 4)
+        ConversationHistoryManager.pruneHistoricalImages(
+            in: &openAIMessages,
+            imageBlockType: "image_url",
+            maxRetainedImageTurns: 8,
+            evictDownTo: 4
+        )
     }
 
     @discardableResult
     private func pruneOldAnthropicImages() -> Int? {
-        ConversationHistoryManager.pruneHistoricalImages(in: &anthropicMessages, imageBlockType: "image", maxRetainedImageTurns: 4)
+        ConversationHistoryManager.pruneHistoricalImages(
+            in: &anthropicMessages,
+            imageBlockType: "image",
+            maxRetainedImageTurns: 8,
+            evictDownTo: 4
+        )
     }
 
     // MARK: - Anthropic Messages API Vision + Tools
@@ -1317,7 +1452,8 @@ public actor VisionTurnClient {
         systemPrompt: String,
         input: ConversationStepInput,
         effortOverride: ReasoningEffort? = nil,
-        omitImage: Bool = false
+        omitImage: Bool = false,
+        includeAnnotationTools: Bool = false
     ) async throws -> ModelTurnResponse {
         let startTs = SessionTimestamp()
         let viewportSize = input.frame.primaryViewportSize
@@ -1394,7 +1530,8 @@ public actor VisionTurnClient {
             systemPrompt: effectiveSystemPrompt,
             messages: anthropicMessages,
             omitThinking: omitAnthropicThinkingConfig,
-            effortOverride: effortOverride
+            effortOverride: effortOverride,
+            includeAnnotationTools: includeAnnotationTools
         )
         var (data, response) = try await session.data(for: request)
         var http = response as? HTTPURLResponse

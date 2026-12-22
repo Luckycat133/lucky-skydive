@@ -5,13 +5,19 @@ import Foundation
 /// and user-boundary history trimming.
 public enum ConversationHistoryManager {
     /// Strips historical image blocks (`image_url` for OpenAI, `image` for Anthropic) from older
-    /// user messages, keeping at most `maxRetainedImageTurns` most recent image-bearing user messages.
+    /// user messages using either sliding retention (`evictDownTo == nil`) or Freefall-style
+    /// chunked high-water/low-water rolling pool eviction (e.g., `maxRetainedImageTurns: 8, evictDownTo: 4`).
+    ///
+    /// Chunked eviction keeps Turns 1..8 100% append-only (0 prefix mutations -> max KV-cache hit rate),
+    /// then evicts the oldest batch down to `lowWater` in one step on Turn 9 so Turns 10..13 again enjoy
+    /// an immutable prefix — 4x fewer KV-cache & Anthropic thinking-signature invalidations on long runs.
     /// Returns the earliest message index mutated (or `nil` if no message changed).
     @discardableResult
     public static func pruneHistoricalImages(
         in messages: inout [[String: Any]],
         imageBlockType: String,
-        maxRetainedImageTurns: Int = 0
+        maxRetainedImageTurns: Int = 0,
+        evictDownTo: Int? = nil
     ) -> Int? {
         var imageUserIndices: [Int] = []
         for idx in messages.indices {
@@ -23,8 +29,9 @@ public enum ConversationHistoryManager {
                 imageUserIndices.append(idx)
             }
         }
-        let retain = max(0, maxRetainedImageTurns)
-        guard imageUserIndices.count > retain else { return nil }
+        let highWater = max(0, maxRetainedImageTurns)
+        guard imageUserIndices.count > highWater else { return nil }
+        let retain = max(0, min(highWater, evictDownTo ?? highWater))
         var earliestMutated: Int?
         for idx in imageUserIndices.dropLast(retain) {
             if let blocks = messages[idx]["content"] as? [[String: Any]] {
