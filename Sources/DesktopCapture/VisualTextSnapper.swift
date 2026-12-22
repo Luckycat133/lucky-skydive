@@ -172,7 +172,7 @@ public enum VisualTextSnapper {
                 let s = matchScore(target: trimmed, candidate: el.label)
                 guard s >= 0.72 else { continue }
                 let center = CGPoint(x: el.rect.midX, y: el.rect.midY)
-                let dist = nearPicturePoint.map { hypot($0.x - center.x, $0.y - center.y) } ?? 0
+                let dist: Double = nearPicturePoint.map { Double(hypot($0.x - center.x, $0.y - center.y)) } ?? 0
                 if nearPicturePoint != nil, dist > 420 { continue }
                 if let current = bestAX {
                     let scoreDiff = s - current.score
@@ -254,7 +254,7 @@ public enum VisualTextSnapper {
                 let cx = cropRect.minX + (bb.minX + bb.width * 0.5) * cropRect.width
                 let cy = cropRect.minY + (1.0 - (bb.minY + bb.height * 0.5)) * cropRect.height
                 let pt = CGPoint(x: cx.rounded(), y: cy.rounded())
-                let dist = nearPicturePoint.map { hypot($0.x - pt.x, $0.y - pt.y) } ?? 0
+                let dist: Double = nearPicturePoint.map { Double(hypot($0.x - pt.x, $0.y - pt.y)) } ?? 0
                 if let current = bestOCR {
                     let scoreDiff = s - current.score
                     if scoreDiff > 0.08 || (abs(scoreDiff) <= 0.08 && dist < current.dist) {
