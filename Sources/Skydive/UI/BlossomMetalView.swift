@@ -1,3 +1,4 @@
+import SkydiveSupport
 import AppKit
 import Metal
 import MetalKit
@@ -217,7 +218,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
     var targetSpeech: Float = 0
     var targetOrb: Float = 1
     var showsCenterMark: Float = 1
-    var accentRGBA = SIMD4<Float>(53.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0, 1.0)
+    var accentRGBA = SIMD4<Float>(53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, 1.0)
     var reactsToPointer = true
 
     private var commandQueue: MTLCommandQueue?
@@ -232,7 +233,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
     private var pigmentTime: Float = 0
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    private var accessibilityObserver: NSObjectProtocol?
+    private var accessibilityObserver: NotificationObserverToken?
 
     override init(frame frameRect: NSRect, device: MTLDevice?) {
         let mtlDevice = device ?? MTLCreateSystemDefaultDevice()
@@ -249,15 +250,13 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
     }
 
     deinit {
-        if let accessibilityObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
-        }
+        accessibilityObserver?.invalidate()
     }
 
     private func observeReduceMotion() {
-        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        accessibilityObserver = NotificationObserverToken(
+            center: NSWorkspace.shared.notificationCenter,
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {

@@ -1,3 +1,4 @@
+import SkydiveSupport
 import AppKit
 import CoreGraphics
 import Foundation
@@ -31,7 +32,7 @@ public final class SystemSettingsAccessCoordinator {
     private var isTransitioningIn: Bool = false
     private var activeTransitionSourceKind: SkydivePermissionKind?
     @ObservationIgnored private let transitionController = SystemSettingsAccessoryTransitionController()
-    @ObservationIgnored private var workspaceObserver: NSObjectProtocol?
+    @ObservationIgnored private var workspaceObserver: NotificationObserverToken?
 
     public static let pendingResumeDefaultsKey = "skydive.pendingPermissionGuideAfterRestart"
     private static let activationSettleDelays: [Duration] = [.milliseconds(220), .milliseconds(320)]
@@ -257,10 +258,8 @@ public final class SystemSettingsAccessCoordinator {
         transitionController.cancel()
         isTransitioningIn = false
         launchGraceDeadline = nil
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            self.workspaceObserver = nil
-        }
+        workspaceObserver?.invalidate()
+        workspaceObserver = nil
 
         arrowWindow?.orderOut(nil)
         accessoryWindow?.orderOut(nil)
@@ -331,12 +330,12 @@ public final class SystemSettingsAccessCoordinator {
 
     private func startMonitoring() {
         if workspaceObserver == nil {
-            workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            workspaceObserver = NotificationObserverToken(
+                center: NSWorkspace.shared.notificationCenter,
                 forName: NSWorkspace.didActivateApplicationNotification,
-                object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.tick()
                 }
             }
