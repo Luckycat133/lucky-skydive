@@ -174,7 +174,7 @@ public enum FastLineCommandParser {
             return .action(.move(point: CGPoint(x: x, y: y), speed: nil))
 
         case "drag", "stroke":
-            let nums = tokenize(rest).compactMap(Double.init).filter(\.isFinite)
+            let nums = parseCoordinateNumbers(rest)
             guard nums.count >= 4, nums.count % 2 == 0 else {
                 return .plainText(trimmed)
             }
@@ -537,6 +537,25 @@ public enum FastLineCommandParser {
             }
         }
         return out
+    }
+
+    private static func parseCoordinateNumbers(_ rest: String) -> [Double] {
+        let tokens = tokenize(rest)
+        var nums: [Double] = []
+        nums.reserveCapacity(tokens.count)
+        for token in tokens {
+            let cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: "(),[]"))
+            guard !cleaned.isEmpty else { continue }
+            let parts = cleaned.split(separator: ",", omittingEmptySubsequences: false)
+            for part in parts {
+                let piece = part.trimmingCharacters(in: CharacterSet(charactersIn: "(),[] "))
+                guard let val = Double(piece), val.isFinite else {
+                    return []
+                }
+                nums.append(val)
+            }
+        }
+        return nums
     }
 
     private static func tokenize(_ s: String) -> [String] {

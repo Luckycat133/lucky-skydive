@@ -111,10 +111,10 @@ public enum SetOfMarksAnnotator {
         if drawCoordinateGrid && width >= 400 && height >= 300 {
             let maxX = gridAxisMaxX ?? width
             let maxY = gridAxisMaxY ?? height
-            let gridStroke = NSColor(calibratedRed: 0.92, green: 0.22, blue: 0.16, alpha: 0.15)
+            let gridStroke = NSColor(calibratedRed: 0.92, green: 0.22, blue: 0.16, alpha: 0.16)
             gridStroke.setStroke()
             let gridPath = NSBezierPath()
-            gridPath.lineWidth = 0.75
+            gridPath.lineWidth = 1.0
             for gx in stride(from: 100, to: maxX, by: 100) {
                 let px = (CGFloat(gx) / CGFloat(maxX)) * CGFloat(width)
                 gridPath.move(to: CGPoint(x: px.rounded() + 0.5, y: 0))
@@ -133,6 +133,10 @@ public enum SetOfMarksAnnotator {
                 .foregroundColor: NSColor.white
             ]
             let rulerBg = NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.14, alpha: 0.78)
+            let intersectionAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold),
+                .foregroundColor: NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.14, alpha: 0.58)
+            ]
             func drawRulerTag(_ text: String, x: CGFloat, y: CGFloat) {
                 let ns = text as NSString
                 let sz = ns.size(withAttributes: rulerAttrs)
@@ -153,6 +157,13 @@ public enum SetOfMarksAnnotator {
                 let py = (CGFloat(gy) / CGFloat(maxY)) * CGFloat(height)
                 drawRulerTag("\(gy)", x: 1, y: py - 6)
                 drawRulerTag("\(gy)", x: CGFloat(width) - 24, y: py - 6)
+            }
+            for gx in stride(from: 200, to: maxX, by: 200) {
+                let px = (CGFloat(gx) / CGFloat(maxX)) * CGFloat(width)
+                for gy in stride(from: 200, to: maxY, by: 200) {
+                    let py = (CGFloat(gy) / CGFloat(maxY)) * CGFloat(height)
+                    ("\(gx),\(gy)" as NSString).draw(at: CGPoint(x: px + 2, y: py + 1), withAttributes: intersectionAttrs)
+                }
             }
         }
 

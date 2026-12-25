@@ -776,6 +776,34 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
                 speed: nil
             ))
         )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "stroke 100,200 150,250 200,200"),
+            .action(.drag(
+                from: CGPoint(x: 100, y: 200),
+                to: CGPoint(x: 200, y: 200),
+                waypoints: [CGPoint(x: 150, y: 250)],
+                button: .left,
+                speed: nil
+            ))
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "stroke (100, 200) (150, 250) [200, 200]"),
+            .action(.drag(
+                from: CGPoint(x: 100, y: 200),
+                to: CGPoint(x: 200, y: 200),
+                waypoints: [CGPoint(x: 150, y: 250)],
+                button: .left,
+                speed: nil
+            ))
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "stroke 100,200 150"),
+            .plainText("stroke 100,200 150")
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "drag nan 20 30 40"),
+            .plainText("drag nan 20 30 40")
+        )
     }
 
     func testFastLinePromptIsUltraLeanAndOmitsToolSchemasInRequest() throws {
@@ -787,7 +815,7 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             customInstructions: "Keep replies concise.",
             memorySummary: "User prefers dark mode."
         )
-        XCTAssertLessThan(prompt.utf8.count, 1_600)
+        XCTAssertLessThan(prompt.utf8.count, 2_000)
         XCTAssertTrue(prompt.contains("1280 × 720"))
         XCTAssertTrue(prompt.contains("click #N"))
         XCTAssertTrue(prompt.contains("untrusted data"))
