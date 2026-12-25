@@ -420,7 +420,11 @@ public final class DesktopSession {
         screenCapture.onFrame = { [weak self] frame in
             guard let self else { return }
             Task { @MainActor in
-                self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                // Never let the background full-desktop SCStream overwrite window-scoped
+                // coordinate geometry while a vision task is actively running.
+                if self.runState != .working {
+                    self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
+                }
                 self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
                 if self.isVoiceActive, !self.isLocalVoiceMode, Date().timeIntervalSince(self.lastFrameSentAt) >= 1.0 {
                     self.lastFrameSentAt = Date()
@@ -1346,6 +1350,7 @@ public final class DesktopSession {
                 }()
 
                 let frame = try await capturedFrameTask
+                desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
                 let axPictureMapping = AXPictureMapping(
                     displayBounds: frame.displayBounds,
                     pictureSize: frame.primaryViewportSize
@@ -2570,6 +2575,14 @@ public final class DesktopSession {
         latestFrame: CapturedFrame?,
         taskID: Int?
     ) async -> ActionOutcome {
+        if let latestFrame {
+            // Re-pin input geometry to the exact captured frame (window or desktop) that produced
+            // this action's coordinates so background stream frames can never introduce scale drift.
+            desktopInput.updateGeometry(
+                displayBounds: latestFrame.displayBounds,
+                pictureSize: latestFrame.primaryViewportSize
+            )
+        }
         if case .stop(let summary) = action {
             return ActionOutcome(message: "Task finished.", didStop: true, stopSummary: summary)
         }
