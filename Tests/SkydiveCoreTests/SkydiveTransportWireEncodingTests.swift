@@ -27,7 +27,7 @@ final class SkydiveTransportWireEncodingTests: XCTestCase {
             id: UUID(),
             name: "Test",
             provider: .openAICompatible,
-            baseURL: "https://api.openai..com/v1](https://api.openai.com/v1)",
+            baseURL: "https://api.openai.com/v1",
             model: "gpt-4o",
             reasoningEffort: .medium
         )
