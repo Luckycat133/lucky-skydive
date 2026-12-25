@@ -18,6 +18,7 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
     private let lock = NSLock()
     private var activeLease: ClientLease?
     private var connectionToLeaseID: [ObjectIdentifier: UUID] = [:]
+    private var activeRegistrationGeneration: UUID?
 
     override init() {
         self.listener = NSXPCListener(machServiceName: SkydiveConstants.helperMachServiceName)
@@ -109,11 +110,21 @@ final class SkydiveHelperDaemon: NSObject, NSXPCListenerDelegate, SkydiveShortcu
                 reply(false, "Helper deallocated")
                 return
             }
+            let registrationGeneration = UUID()
+            self.activeRegistrationGeneration = registrationGeneration
             var capturedProblem: String?
-            self.hotKey.onProblem = { msg in capturedProblem = msg }
-            let ok = self.hotKey.register(registration.shortcut)
             self.hotKey.onProblem = { [weak self] msg in
-                self?.notifyClientRegistration(registered: false, problem: msg)
+                guard let self, self.activeRegistrationGeneration == registrationGeneration else {
+                    self?.notifyClientRegistration(registered: false, problem: msg)
+                    return
+                }
+                capturedProblem = msg
+            }
+            let ok = self.hotKey.register(registration.shortcut)
+            if self.activeRegistrationGeneration == registrationGeneration {
+                self.hotKey.onProblem = { [weak self] msg in
+                    self?.notifyClientRegistration(registered: false, problem: msg)
+                }
             }
             reply(ok, capturedProblem)
         }

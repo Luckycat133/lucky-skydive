@@ -78,7 +78,7 @@ public final class DesktopSession {
     /// Compact live session usage summary (`ProductUsage` / `SessionUsage`) derived from
     /// engine telemetry and the active provider model.
     public var sessionUsageSummary: SessionUsageSummary {
-        let timingSeconds = statistics.recentTimings.reduce(0.0) { $0 + ($1.totalMs / 1000.0) }
+        let timingSeconds = statistics.recentTimings.suffix(64).reduce(0.0) { $0 + ($1.totalMs / 1000.0) }
         let inFlightSeconds = activeTurnStartedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
         let activeSeconds = max(accumulatedActiveSeconds + inFlightSeconds, timingSeconds)
         return SessionUsageSummary.from(
