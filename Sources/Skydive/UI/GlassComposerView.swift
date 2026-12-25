@@ -20,6 +20,7 @@ struct GlassComposerView: View {
     var onOpenSettings: () -> Void
     var onOpenInspector: () -> Void
     var onOpenNotes: () -> Void
+    var onOpenHistory: () -> Void = {}
     var onHidePanel: () -> Void
     var onContentHeightChanged: ((CGFloat) -> Void)? = nil
 

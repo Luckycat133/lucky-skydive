@@ -16,16 +16,18 @@
 - **CUA 级单窗口优先截屏与零漂移点击定位**
   - **默认单窗口无阴影截屏**：默认仅截取当前目标应用窗口（`SCContentFilter(desktopIndependentWindow:)` + `ignoreShadowsSingleWindow = true`，彻底消除 macOS 窗口阴影偏移，并自动过滤后台透明叠层窗口）；支持 `list_windows` / `select_window` / `set_window_frame`、`capture_scope("window" | "desktop")` 按需切换全屏，以及 **2× 放大局部区域 `inspect_region` + `from_zoom` 精确坐标回映**。
   - **实时活体 `AXUIElement` 句柄与原文菜单直读**：每个 `[#id]` 保留活体 `AXUIElement`，点击前实时重查 `AXPosition`/`AXSize` 并直发 Quartz 桌面坐标（`0.0 px` 漂移）；提供 `set_value`（原生 `AXSetValue`）与 `list_menus` / `invoke_menu`（直接向模型透传应用原文菜单树，不做双语硬编码映射）。
-  - **视觉坐标兜底（`NORM1000` + `VisualTextSnapper`）**：Gemini / Qwen-VL 自动使用原生 `0..1000` 坐标系，并支持 `click X Y "按钮文字"` 语义吸附（0 ms AX + 约 125 ms 预热局部 Apple Vision OCR）。
-- **去过度封装的纯智能体驱动 Harness（无硬上限）**
-  - 完整 27 工具 JSON 协议 + 可选流式行指令模式（`fast_line_stream`），已彻底移除替模型做决定的正则拦截、暗中切模型旁路和硬编码宏编译，所有操作交由智能体自主决策。
-  - 保留 `focus_app` 窗口激活轮询断言、每步结构化 `AXStateDelta` 增量状态、`160×160` 局部 ROI 校验与 UTF-16 安全分段输入，无 25 步硬上限或暗中降质覆盖（**151/151** 单元测试）。
+  - **视觉坐标兜底（`NORM1000` + 画布内 100 刻度网格 + `VisualTextSnapper`）**：Gemini / Qwen-VL 自动使用原生 `0..1000` 坐标系，配合全画布浅色 100 刻度细网格与 200 刻度交叉坐标标签，以及 `click X Y "按钮文字"` 语义吸附（0 ms AX + 约 125 ms 预热局部 Apple Vision OCR）。
+  - **120Hz 连续平滑手绘与视觉终验门禁**：`DesktopInput` 内置 120Hz 密采样 `performSmoothDrag` 与容错多点 `stroke / drag` 自由笔迹指令，绘制类动作结束前强制二次截图视觉终验，避免漏笔或工具状态回退后误报 `Done`。
+- **精简纯智能体驱动 Harness（15 核心工具）与高命中率缓存**
+  - 默认 15 个核心工具（外加 3 个按需开启的屏幕批注工具）+ 可选流式行指令模式（`fast_line_stream`），彻底移除正则拦截与硬编码宏旁路，全部决策交还模型。
+  - 字节级静态 `systemPrompt`、`.sortedKeys` 确定性序列化、Anthropic **3 断点 `ephemeral` 提示词缓存（默认 `claude-sonnet-5-5` + Adaptive Thinking）**、OpenAI 粘性 `prompt_cache_key` 与 Freefall 风格 `8 → 4` 分块图片轮换池。
+  - 支持 macOS Cryptex 应用（如 Safari）与中文应用名自动发现、`AXStateDelta` 增量压缩、`160×160` 局部 ROI 校验与 UTF-16 安全分段输入，无 25 步硬上限（**172/172** 单元测试，0 告警）。
 - **原生 macOS 液态玻璃交互与完整多语言界面**
   - macOS 26 / 27 自动启用原生 `NSGlassEffectView` / `.glassEffect(...)`；macOS 14 / 15 与 Xcode 16 自动平滑降级至 `NSVisualEffectView` + `.regularMaterial`。
   - 完整多语言覆盖（简体中文 / English / 日本語 / 한국어），包含设置页、菜单栏、右键菜单与悬浮条；Sky 风格分区设置页、一键复制回复与异常内联恢复。
-- **不打断的双工语音与通用语音转写接口**
-  - 支持任意 OpenAI 兼容 `/v1/audio/transcriptions` 语音转写服务（本地 Qwen3-ASR、`whisper.cpp`、云端 Whisper 等，支持可选 API Key 与自由填写模型名），外加 Apple 本地离线识别兜底。
-  - 结合噪声逃逸 VAD、低能量门限、静音幻觉过滤与 `2.4×` 回声门限，做到后台执行操作的同时持续收音、不插话不误触发。
+- **边说边干活的双轨语音与通用语音转写接口**
+  - 后台持续执行桌面操作的同时，由独立无图语音伴侣在 ~1 秒内并行回应状态询问与纠偏，绝不阻塞操作链路；内置 CoreAudio HAL `-10868` 预检 + `AVCaptureSession` 录音兜底、异步启停麦克风与物理打字 VAD 防误触发。
+  - 支持任意 OpenAI 兼容 `/v1/audio/transcriptions` 语音转写服务（本地 Qwen3-ASR、`whisper.cpp`、云端 Whisper 等，支持可选 API Key 与自由填写模型名），外加 Apple 本地离线识别兜底，也可直连 OpenAI Realtime / Gemini Live WebSocket。
 - **原生桌面控制与安全守卫**
   - 支持点击、输入、快捷键、滚动、原生应用聚焦（`focus_app`）、桌面图形/文字批注与 **借用焦点自动归还**（唤醒提交后自动把焦点还给上一个应用）。
   - 双层 `SafetyGuardian` 安全拦截 + **连按两次 `Escape` 硬件级紧急停止**。

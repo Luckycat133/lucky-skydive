@@ -428,8 +428,25 @@ public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -
     return "<attached_file name=\"\(escapedName)\">[Binary file: \(attachment.mimeType), \(attachment.formattedByteCount)\(pathSuffix)]</attached_file>"
 }
 
+public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
+    let viewportSize = frame.primaryViewportSize
+    guard frame.displayBounds.width > 0, frame.displayBounds.height > 0,
+          viewportSize.width > 0, viewportSize.height > 0 else {
+        return frame.cursorLocation
+    }
+    let relativeX = (frame.cursorLocation.x - frame.displayBounds.minX) / frame.displayBounds.width
+    let relativeY = (frame.cursorLocation.y - frame.displayBounds.minY) / frame.displayBounds.height
+    let clampedX = min(max(relativeX, 0), 1)
+    let clampedY = min(max(relativeY, 0), 1)
+    return CGPoint(
+        x: (clampedX * viewportSize.width).rounded(),
+        y: (clampedY * viewportSize.height).rounded()
+    )
+}
+
 public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
     let viewportSize = input.frame.primaryViewportSize
+    let cursorPoint = pictureCursorPoint(for: input.frame)
     var contentBlocks: [[String: Any]] = []
     var textHeader = ""
     if let prompt = input.userPrompt, !prompt.isEmpty {
@@ -616,7 +633,8 @@ public static func buildOpenAIChatRequest(
     messages: [[String: Any]],
     modelOverride: String? = nil,
     omitReasoningEffort: Bool = false,
-    omitTools: Bool = false
+    omitTools: Bool = false,
+    promptCacheKey: String? = nil
 ) throws -> URLRequest {
     let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
     let endpointString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
@@ -638,6 +656,10 @@ public static func buildOpenAIChatRequest(
         for (key, value) in reasoningEffortPayload(for: profile, modelOverride: model) {
             body[key] = value
         }
+    }
+    if let key = promptCacheKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
+       base.lowercased().contains("api.openai.com") {
+        body["prompt_cache_key"] = key
     }
 
     var headers: [String: String] = [:]

@@ -378,6 +378,16 @@ public struct PermissionSidebarGuide: Equatable, Sendable {
         "Select the old Skydive row, click – to clear the previous signature, then drag Skydive in again."
     }
 
+    public var localizedExistingEntryRecoveryTitle: String {
+        Self.prefersChineseUI() ? "已列出但仍被阻止？" : existingEntryRecoveryTitle
+    }
+
+    public var localizedExistingEntryRecoveryMessage: String {
+        Self.prefersChineseUI()
+            ? "选中旧的 Skydive 条目，点击 – 清除之前的签名，然后重新拖入 Skydive。"
+            : existingEntryRecoveryMessage
+    }
+
     public var localizedHeadlineTitle: String {
         if Self.prefersChineseUI() {
             switch stage {

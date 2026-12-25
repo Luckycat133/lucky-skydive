@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added & Improved
+- **Anthropic `claude-sonnet-5-5` Adaptive Thinking & High-Hit-Rate Caching** (PR #2 by `@baily-zhang`): native Adaptive Thinking + `output_config.effort`, 3-breakpoint `cache_control: ephemeral`, OpenAI sticky `prompt_cache_key`, slimmed 15 core tools (+ 3 on-demand annotation tools), and Freefall-style `8 → 4` chunked rolling image pool.
+- **Dual-Track Voice Companion & CoreAudio Hardening** (PR #5 & PR #6 by `@baily-zhang`): parallel image-free voice companion responding while desktop automation runs uninterrupted, async non-blocking microphone start/stop, typing-induced VAD suppression, CoreAudio HAL `-10868` device pre-check + `AVCaptureSession` fallback, and TTS-end speech-preservation guard.
+- **120Hz Smooth Freehand Drawing & Visual Completion Gate**: continuous dense-sampled `performSmoothDrag`, tolerant multi-point `stroke`/`drag` coordinate parsing, 100-unit interior coordinate grid with 200-unit intersection labels (`SetOfMarksAnnotator`), post-draw visual verification gate before trusting `done`, deferred coordinate-only mid-batch layout guard, mid-task prose continuation nudge, and macOS Cryptex (`Safari.app`) + localized app discovery (`MacAppFocusController`).
+- **Lifecycle, Render & Security Hardening** (split from PR #7): RAII `NotificationObserverToken`/`NotificationObserverBag`, 60Hz `DrawingCanvasView` zero-Task timer loop, same-UID XPC & main-app bundle validation, `TaskStore` `0o700`/`0o600` + symlink/path-traversal protection, `SafetyGuardian` normalization, `DesktopAction` non-finite coordinate guard, `ParachuteCanopy.metal` division-by-zero guard, `CFGetTypeID` AX bridging, and `172/172` unit tests with 0 warnings.
+
 ### Security & Hardening
 - Added bounded TTL/capacity eviction to `GuardianDecisionClient.allowCache` and isolated ephemeral `URLSession` usage in `RealtimeVoiceTransport`.
 - Fixed `README.md` macOS 15+ badge label and added `plutil -lint` / `shellcheck` checks to `.github/workflows/ci.yml`.
