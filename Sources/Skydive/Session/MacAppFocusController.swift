@@ -349,13 +349,18 @@ public enum MacAppFocusController {
     }
 
     private static func findInstalledAppBundleURL(matching needle: String) async -> URL? {
+        if needle.contains("."), let direct = NSWorkspace.shared.urlForApplication(withBundleIdentifier: needle) {
+            return direct
+        }
         let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         return await Task.detached(priority: .userInitiated) {
             let searchDirs = [
                 URL(fileURLWithPath: "/Applications"),
                 homeApps,
                 URL(fileURLWithPath: "/System/Applications"),
-                URL(fileURLWithPath: "/System/Applications/Utilities")
+                URL(fileURLWithPath: "/System/Applications/Utilities"),
+                URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
+                URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications")
             ]
             var bestMatch: (url: URL, score: Int)?
             for dir in searchDirs {
@@ -365,13 +370,14 @@ public enum MacAppFocusController {
                     options: [.skipsHiddenFiles]
                 ) else { continue }
                 for url in contents where url.pathExtension.lowercased() == "app" {
-                    let localized = FileManager.default.displayName(atPath: url.path)
+                    let resolved = url.resolvingSymlinksInPath()
+                    let localized = FileManager.default.displayName(atPath: resolved.path)
                         .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored, .backwards])
-                    let bid = Bundle(url: url)?.bundleIdentifier
-                    let score = matchScore(queryLower: needle, name: localized, bundleID: bid, bundleURL: url)
+                    let bid = Bundle(url: resolved)?.bundleIdentifier
+                    let score = matchScore(queryLower: needle, name: localized, bundleID: bid, bundleURL: resolved)
                     if score > 0, (bestMatch == nil || score > bestMatch!.score) {
-                        bestMatch = (url, score)
-                        if score >= 100 { return url }
+                        bestMatch = (resolved, score)
+                        if score >= 100 { return resolved }
                     }
                 }
             }
