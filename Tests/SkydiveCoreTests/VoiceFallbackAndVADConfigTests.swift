@@ -741,6 +741,21 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
         XCTAssertEqual(splitter.append("key cmd+r\n"), ["hotkey cmd+r"])
         XCTAssertEqual(splitter.append("done \"完成\""), [])
         XCTAssertEqual(splitter.finish(), [#"done "完成""#])
+
+        // Glued `wait <ms>` + next verb when a streaming provider drops the newline
+        var gluedSplitter = StreamingLineSplitter()
+        XCTAssertEqual(
+            gluedSplitter.append("wait 3000focus \"Safari\"\n"),
+            ["wait 3000", #"focus "Safari""#]
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "wait 3000"),
+            .action(.sleep(milliseconds: 3000))
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: #"focus "Safari""#),
+            .action(.focusApp(name: "Safari"))
+        )
     }
 
     func testFastLinePromptIsUltraLeanAndOmitsToolSchemasInRequest() throws {

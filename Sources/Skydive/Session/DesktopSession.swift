@@ -1708,6 +1708,7 @@ public final class DesktopSession {
                                     try? await Task.sleep(for: .milliseconds(120))
                                     let layoutAfter = self.targetWindowLayoutSignature()
                                     if layoutAfter != layoutBefore {
+                                        outcome.pausedForLayoutChange = true
                                         outcome.feedback.append((
                                             "fast_layout_\(outcome.executedActions.count)",
                                             "layout_guard",
@@ -1731,28 +1732,46 @@ public final class DesktopSession {
                     do {
                         fastTurnResponse = try await turnTask.value
                         activeTurnTask = nil
-                    } catch is CancellationError {
+                    } catch {
+                        let isStreamCancellation = (error is CancellationError) || ((error as? URLError)?.code == .cancelled)
                         activeTurnTask = nil
                         activeTurnStartedAt = nil
-                        let partialDispatch = await dispatcherTask.value
-                        if partialDispatch.abortedByGuardian && !Task.isCancelled {
-                            stepPrompt = nil
-                            stepAttachments.removeAll()
-                            pendingToolFeedback = partialDispatch.feedback
-                            executedActionSummaries.append(contentsOf: partialDispatch.executedActions.map(\.humanSummary))
-                            continue
+                        if isStreamCancellation {
+                            let partialDispatch = await dispatcherTask.value
+                            if partialDispatch.shouldStop && !Task.isCancelled {
+                                executedActionSummaries.append(contentsOf: partialDispatch.executedActions.map(\.humanSummary))
+                                let finalSummary = partialDispatch.doneSummary ?? (partialDispatch.spokenLines.last ?? "Completed.")
+                                let alreadySpokeSame = !partialDispatch.spokenLines.isEmpty && (partialDispatch.spokenLines.last == finalSummary)
+                                await finishTaskSuccessfully(
+                                    taskRec: taskRec,
+                                    summary: finalSummary,
+                                    executedSteps: executedActionSummaries,
+                                    spokenTailOverride: alreadySpokeSame ? "" : nil
+                                )
+                                return
+                            }
+                            if (partialDispatch.pausedForLayoutChange || partialDispatch.abortedByGuardian) && !Task.isCancelled {
+                                statistics.turns += 1
+                                accumulatedActiveSeconds += max(0, Date().timeIntervalSince(turnStartedAt))
+                                stepPrompt = nil
+                                stepAttachments.removeAll()
+                                pendingToolFeedback = partialDispatch.feedback
+                                executedActionSummaries.append(contentsOf: partialDispatch.executedActions.map(\.humanSummary))
+                                lastTurnHadMutatingAction = true
+                                await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 220)
+                                continue
+                            }
+                            if interruptedForLiveSteering && !Task.isCancelled {
+                                interruptedForLiveSteering = false
+                                desktopInput.resetCancellation()
+                                pendingToolFeedback = partialDispatch.feedback
+                                executedActionSummaries.append(contentsOf: partialDispatch.executedActions.map(\.humanSummary))
+                                log.append(channel: .system, title: "Preempted fast stream for live steering")
+                                continue
+                            }
+                            throw CancellationError()
                         }
-                        if interruptedForLiveSteering && !Task.isCancelled {
-                            interruptedForLiveSteering = false
-                            desktopInput.resetCancellation()
-                            pendingToolFeedback = partialDispatch.feedback
-                            log.append(channel: .system, title: "Preempted fast stream for live steering")
-                            continue
-                        }
-                        throw CancellationError()
-                    } catch {
                         dispatcherTask.cancel()
-                        activeTurnTask = nil
                         if interruptedForLiveSteering && !Task.isCancelled {
                             interruptedForLiveSteering = false
                             desktopInput.resetCancellation()
@@ -2419,6 +2438,7 @@ public final class DesktopSession {
         var shouldStop = false
         var doneSummary: String?
         var abortedByGuardian = false
+        var pausedForLayoutChange = false
         var hadUngroundedRawClick = false
     }
 

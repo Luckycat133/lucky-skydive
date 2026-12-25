@@ -41,7 +41,7 @@ public struct StreamingLineSplitter: Sendable {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
             if trimmed.hasPrefix("```") { continue }
-            lines.append(trimmed)
+            lines.append(contentsOf: Self.splitGluedCommands(trimmed))
         }
         return lines
     }
@@ -56,7 +56,43 @@ public struct StreamingLineSplitter: Sendable {
         let trimmed = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
         buffer = ""
         guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { return [] }
-        return [trimmed]
+        return Self.splitGluedCommands(trimmed)
+    }
+
+    /// Recovers commands when a streaming provider drops the newline immediately after
+    /// `wait <ms>` (e.g. `wait 3000focus "Safari"` -> `["wait 3000", "focus \"Safari\""]`).
+    static func splitGluedCommands(_ line: String) -> [String] {
+        let knownVerbs = [
+            "say", "done", "click", "double", "right", "move", "drag", "scroll",
+            "type_into", "type", "menu", "press", "hotkey", "focus", "relaunch",
+            "quit", "open", "tile", "clip", "list_windows", "select_window",
+            "scope", "list_menus", "set_value", "window_frame", "wait", "annotate",
+            "clear_annotations"
+        ]
+        var remaining = line
+        var result: [String] = []
+        while remaining.lowercased().hasPrefix("wait ") {
+            let afterWait = remaining.dropFirst(5).drop(while: { $0 == " " || $0 == "\t" })
+            let digits = afterWait.prefix(while: { $0.isNumber })
+            guard !digits.isEmpty else { break }
+            let tail = afterWait.dropFirst(digits.count)
+            guard !tail.isEmpty else { break }
+            let tailTrimmed = String(tail).trimmingCharacters(in: .whitespaces)
+            let tailLower = tailTrimmed.lowercased()
+            let matchesVerb = knownVerbs.contains { v in
+                tailLower == v || tailLower.hasPrefix(v + " ") || tailLower.hasPrefix(v + "\"")
+            }
+            if matchesVerb {
+                result.append("wait \(digits)")
+                remaining = tailTrimmed
+            } else {
+                break
+            }
+        }
+        if !remaining.isEmpty {
+            result.append(remaining)
+        }
+        return result
     }
 
     private mutating func filterThinkTags(_ incoming: String) -> String {

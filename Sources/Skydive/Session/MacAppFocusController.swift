@@ -100,30 +100,7 @@ public enum MacAppFocusController {
         }
 
         // Not currently running — scan standard macOS app directories off the MainActor.
-        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-        let matchedBundleURL: URL? = await Task.detached(priority: .userInitiated) {
-            let searchDirs = [
-                URL(fileURLWithPath: "/Applications"),
-                homeApps,
-                URL(fileURLWithPath: "/System/Applications"),
-                URL(fileURLWithPath: "/System/Applications/Utilities")
-            ]
-            for dir in searchDirs {
-                guard let contents = try? FileManager.default.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: nil,
-                    options: [.skipsHiddenFiles]
-                ) else { continue }
-                for url in contents where url.pathExtension.lowercased() == "app" {
-                    let stem = url.deletingPathExtension().lastPathComponent.lowercased()
-                    let bid = (Bundle(url: url)?.bundleIdentifier ?? "").lowercased()
-                    if stem == needle || bid == needle || stem.contains(needle) || bid.contains(needle) {
-                        return url
-                    }
-                }
-            }
-            return nil
-        }.value
+        let matchedBundleURL = await findInstalledAppBundleURL(matching: needle)
 
         if let appURL = matchedBundleURL {
             let cfg = NSWorkspace.OpenConfiguration()
@@ -226,16 +203,35 @@ public enum MacAppFocusController {
             return "Blocked: only valid http:// or https:// URLs can be opened."
         }
         if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let needle = appName.lowercased()
-            let candidate = NSWorkspace.shared.runningApplications.first {
+            let needle = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let runningCandidate = NSWorkspace.shared.runningApplications.first {
                 matchScore(queryLower: needle, name: $0.localizedName, bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL) > 0
             }?.bundleURL
+            let candidate: URL?
+            if let runningCandidate {
+                candidate = runningCandidate
+            } else {
+                candidate = await findInstalledAppBundleURL(matching: needle)
+            }
             if let appURL = candidate {
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
                 do {
-                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
-                    return "OK: opened \(url.absoluteString) in \(appName)."
+                    let app = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
+                    let targetPID = app.processIdentifier
+                    for attempt in 0..<25 {
+                        let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+                        let hasWin = hasVisibleWindow(for: targetPID)
+                        if isFront && hasWin {
+                            break
+                        }
+                        if attempt == 10 {
+                            app.activate(options: [.activateAllWindows])
+                            unminimizeAndRaiseWindows(for: targetPID)
+                        }
+                        try? await Task.sleep(for: .milliseconds(40))
+                    }
+                    return "OK: opened \(url.absoluteString) in \(app.localizedName ?? appName)."
                 } catch {
                     return "Error opening URL in \(appName): \(error.localizedDescription)"
                 }
@@ -312,7 +308,7 @@ public enum MacAppFocusController {
         return "OK: arranged \(frontApp.localizedName ?? "window") → \(opName) (\(Int(targetRect.width))×\(Int(targetRect.height)))."
     }
 
-    public static func matchScore(
+    public nonisolated static func matchScore(
         queryLower needle: String,
         name rawName: String?,
         bundleID rawBundle: String?,
@@ -350,6 +346,37 @@ public enum MacAppFocusController {
             if !isMin { return true }
         }
         return false
+    }
+
+    private static func findInstalledAppBundleURL(matching needle: String) async -> URL? {
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        return await Task.detached(priority: .userInitiated) {
+            let searchDirs = [
+                URL(fileURLWithPath: "/Applications"),
+                homeApps,
+                URL(fileURLWithPath: "/System/Applications"),
+                URL(fileURLWithPath: "/System/Applications/Utilities")
+            ]
+            var bestMatch: (url: URL, score: Int)?
+            for dir in searchDirs {
+                guard let contents = try? FileManager.default.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                for url in contents where url.pathExtension.lowercased() == "app" {
+                    let localized = FileManager.default.displayName(atPath: url.path)
+                        .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored, .backwards])
+                    let bid = Bundle(url: url)?.bundleIdentifier
+                    let score = matchScore(queryLower: needle, name: localized, bundleID: bid, bundleURL: url)
+                    if score > 0, (bestMatch == nil || score > bestMatch!.score) {
+                        bestMatch = (url, score)
+                        if score >= 100 { return url }
+                    }
+                }
+            }
+            return bestMatch?.url
+        }.value
     }
 
     private static func unminimizeAndRaiseWindows(for pid: pid_t) {
