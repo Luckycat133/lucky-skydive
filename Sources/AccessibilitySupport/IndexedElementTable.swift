@@ -100,7 +100,7 @@ public enum IndexedElementTable {
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWin) == .success,
            let winRef = focusedWin,
            CFGetTypeID(winRef) == AXUIElementGetTypeID() {
-            rootElement = (winRef as! AXUIElement)
+            rootElement = unsafeBitCast(winRef, to: AXUIElement.self)
         } else {
             rootElement = appElement
         }
@@ -125,7 +125,7 @@ public enum IndexedElementTable {
 
             if let frame, frame.width >= 4, frame.height >= 4,
                interactiveRoles.contains(role) || !title.isEmpty {
-                if region == nil || region!.intersects(frame) {
+                if region == nil || region?.intersects(frame) == true {
                     collected.append(IndexedUIElement(role: role, title: title, frame: frame, isEnabled: enabled))
                 }
             }
@@ -172,8 +172,10 @@ public enum IndexedElementTable {
         }
         var point = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
+        let posValue = unsafeBitCast(posVal, to: AXValue.self)
+        let sizeValue = unsafeBitCast(sizeVal, to: AXValue.self)
+        guard AXValueGetValue(posValue, .cgPoint, &point),
+              AXValueGetValue(sizeValue, .cgSize, &size) else {
             return nil
         }
         return CGRect(origin: point, size: size)

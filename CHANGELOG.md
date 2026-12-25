@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security & Hardening
+- Scrubbed `Bearer` tokens, `api_key`, `x-api-key`, and credential values in `SessionDiagnosticsExporter` and `WebSocketLogModel`, and enforced `0o600` permissions on exported diagnostic files.
+- Enforced explicit `URLRequest` timeouts in `LocalQwenASRClient` and cached `DateFormatter` / `ISO8601DateFormatter` instances in `SessionDiagnosticsExporter`, `WebSocketLogModel`, and `DesktopRecording`.
+- Added `permissions: contents: read` and `'refactor/*'` push branch trigger to `.github/workflows/ci.yml`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

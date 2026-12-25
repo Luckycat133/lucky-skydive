@@ -78,6 +78,13 @@ public struct DisplayStripLayout: Equatable, Sendable {
 /// Composites a primary display image with a bottom thumbnail strip of all attached displays
 /// (red outline around the active mouse display), mirroring Skydive's `MultiDisplayComposition`.
 public enum MultiDisplayComposer {
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let backdropFillColor = CGColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 1.0)
+    private static let separatorFillColor = CGColor(red: 1, green: 1, blue: 1, alpha: 0.18)
+    private static let placeholderFillColor = CGColor(red: 0.16, green: 0.20, blue: 0.28, alpha: 1.0)
+    private static let pointerOutlineColor = CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
+    private static let primaryOutlineColor = CGColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.95)
+    private static let defaultOutlineColor = CGColor(red: 1, green: 1, blue: 1, alpha: 0.35)
     public static func computeLayout(
         primarySize: CGSize,
         displays: [LocalDisplayInfo],
@@ -159,21 +166,20 @@ public enum MultiDisplayComposer {
 
         let w = Int(layout.compositeSize.width)
         let h = Int(layout.compositeSize.height)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
             width: w,
             height: h,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: rgbColorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return nil
         }
 
         // Fill dark backdrop for the bottom thumbnail strip
-        ctx.setFillColor(CGColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 1.0))
+        ctx.setFillColor(backdropFillColor)
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
         // CGContext origin is bottom-left; draw primary display at top
@@ -181,7 +187,7 @@ public enum MultiDisplayComposer {
         ctx.draw(primaryImage, in: primaryDrawRect)
 
         // Subtle separator line
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.18))
+        ctx.setFillColor(separatorFillColor)
         ctx.fill(CGRect(x: 0, y: layout.stripHeight - 1, width: primarySize.width, height: 1))
 
         for slot in layout.slots {
@@ -202,7 +208,7 @@ public enum MultiDisplayComposer {
                 ctx.draw(thumbImg, in: drawRect)
                 ctx.restoreGState()
             } else {
-                ctx.setFillColor(CGColor(red: 0.16, green: 0.20, blue: 0.28, alpha: 1.0))
+                ctx.setFillColor(placeholderFillColor)
                 ctx.fill(drawRect)
             }
 
@@ -210,13 +216,13 @@ public enum MultiDisplayComposer {
             let borderPath = CGPath(roundedRect: drawRect.insetBy(dx: -1.5, dy: -1.5), cornerWidth: 7, cornerHeight: 7, transform: nil)
             ctx.addPath(borderPath)
             if slot.hasMousePointer {
-                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.23, blue: 0.19, alpha: 1.0))
+                ctx.setStrokeColor(pointerOutlineColor)
                 ctx.setLineWidth(3.0)
             } else if slot.isActivePrimary {
-                ctx.setStrokeColor(CGColor(red: 53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, alpha: 0.95))
+                ctx.setStrokeColor(primaryOutlineColor)
                 ctx.setLineWidth(2.2)
             } else {
-                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.35))
+                ctx.setStrokeColor(defaultOutlineColor)
                 ctx.setLineWidth(1.2)
             }
             ctx.strokePath()

@@ -99,7 +99,7 @@ public enum FocusTracker {
         guard err == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
             return nil
         }
-        return (value as! AXUIElement)
+        return unsafeBitCast(value, to: AXUIElement.self)
     }
 
     static func axString(_ element: AXUIElement, attribute: CFString) -> String? {
@@ -128,8 +128,10 @@ public enum FocusTracker {
 
         var point = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        let posValue = unsafeBitCast(posVal, to: AXValue.self)
+        let sizeValue = unsafeBitCast(sizeVal, to: AXValue.self)
+        guard AXValueGetValue(posValue, .cgPoint, &point),
+              AXValueGetValue(sizeValue, .cgSize, &size)
         else { return nil }
 
         return CGRect(origin: point, size: size)
