@@ -1,3 +1,4 @@
+import SkydiveSupport
 import AppKit
 import SwiftUI
 
@@ -255,7 +256,7 @@ public struct PermissionRowScreenFrameProbe: NSViewRepresentable {
 public final class PermissionRowScreenFrameProbeView: NSView {
     private var kind: SkydivePermissionKind = .screenRecording
     private weak var registry: PermissionRowSourceRegistry?
-    private var windowObservers: [NSObjectProtocol] = []
+    private let windowObservers = NotificationObserverBag()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -268,10 +269,7 @@ public final class PermissionRowScreenFrameProbeView: NSView {
     }
 
     deinit {
-        let observers = windowObservers
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        windowObservers.removeAll()
     }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
@@ -325,23 +323,20 @@ public final class PermissionRowScreenFrameProbeView: NSView {
             NSWindow.didChangeScreenNotification
         ]
         for name in names {
-            let token = NotificationCenter.default.addObserver(
+            windowObservers.observe(
+                center: .default,
                 forName: name,
                 object: targetWindow,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.reportCurrentScreenFrame()
                 }
             }
-            windowObservers.append(token)
         }
     }
 
     private func removeWindowObservers() {
-        for observer in windowObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
         windowObservers.removeAll()
     }
 }

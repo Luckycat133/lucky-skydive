@@ -109,23 +109,20 @@ public final class SkydiveCursorOverlay {
     private var cursorView: AgentCursorCanvasView?
     private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     private let systemCursorGuard = SystemCursorVisibilityGuard()
-    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
+    private var terminationObserver: NotificationObserverToken?
 
     public init() {
         let cursorGuard = systemCursorGuard
-        terminationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: nil
+        terminationObserver = NotificationObserverToken(
+            center: .default,
+            forName: NSApplication.willTerminateNotification
         ) { _ in
             cursorGuard.restoreIfNeeded()
         }
     }
 
     deinit {
-        if let observer = terminationObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        terminationObserver?.invalidate()
         systemCursorGuard.restoreIfNeeded()
     }
 

@@ -380,6 +380,20 @@ private final class DrawingCanvasView: NSView {
         drawings.count + inkStrokes.count
     }
 
+    deinit {
+        MainActor.assumeIsolated {
+            animationTimer?.invalidate()
+            animationTimer = nil
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopAnimations()
+        }
+    }
+
     func stopAnimations() {
         animationTimer?.invalidate()
         animationTimer = nil
@@ -504,11 +518,13 @@ private final class DrawingCanvasView: NSView {
 
     private func ensureAnimationTimer() {
         guard animationTimer == nil else { return }
-        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.stepInkAnimations()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        animationTimer = timer
     }
 
     private func stepInkAnimations() {

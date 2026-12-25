@@ -1,3 +1,4 @@
+import SkydiveSupport
 import AppKit
 import Foundation
 
@@ -25,13 +26,13 @@ public final class BorrowedFocusController {
     public private(set) var lastObservedExternalApp: BorrowedTarget?
     /// Maximum age for returning borrowed focus so stale targets from hours ago are never resurrected.
     public var maxBorrowAgeSeconds: TimeInterval = 300
-    private nonisolated(unsafe) var activationObserver: NSObjectProtocol?
+    private var activationObserver: NotificationObserverToken?
 
     public init() {
         recordIfExternal(NSWorkspace.shared.frontmostApplication, now: Date())
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        activationObserver = NotificationObserverToken(
+            center: NSWorkspace.shared.notificationCenter,
             forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
             queue: .main
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
@@ -42,15 +43,9 @@ public final class BorrowedFocusController {
             let name = app.localizedName
             let isRegular = (app.activationPolicy == .regular)
             let now = Date()
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.recordIfExternal(pid: pid, bundleIdentifier: bundleID, localizedName: name, isRegular: isRegular, now: now)
             }
-        }
-    }
-
-    deinit {
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
     }
 
