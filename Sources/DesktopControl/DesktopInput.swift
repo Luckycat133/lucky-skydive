@@ -130,6 +130,99 @@ public final class DesktopInput: @unchecked Sendable {
         review?.resume(returning: true)
     }
 
+    public func executeAtDesktopPoint(_ desktopPt: CGPoint, button: MouseButtonKind, count: ClickCountKind) async throws {
+        if checkCancelled() { throw SkydiveError.cancelled }
+        try await movePointer(to: desktopPt, explicitSpeed: nil)
+        if settings.clickReviewMilliseconds > 0 {
+            let approved = await runClickReview(
+                point: desktopPt,
+                durationMs: settings.clickReviewMilliseconds,
+                description: "\(button.rawValue.capitalized) click"
+            )
+            guard approved else { throw SkydiveError.cancelled }
+        }
+        try await performClick(at: desktopPt, button: button, count: count)
+    }
+
+    /// True background click via `CGEvent.postToPid(pid)` — zero cursor movement, zero focus steal.
+    @discardableResult
+    public func executeClickToPID(
+        at desktopPoint: CGPoint,
+        button: MouseButtonKind,
+        count: ClickCountKind,
+        pid: pid_t
+    ) async throws -> Bool {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard pid > 0 else { return false }
+        let desktopPt = desktopPoint
+        let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
+            switch button {
+            case .left: return (.leftMouseDown, .leftMouseUp, .left)
+            case .right: return (.rightMouseDown, .rightMouseUp, .right)
+            case .middle: return (.otherMouseDown, .otherMouseUp, .center)
+            }
+        }()
+        let totalClicks = Int(count.numericCount)
+        for clickIndex in 1...totalClicks {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            guard let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: desktopPt, mouseButton: cgButton),
+                  let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: desktopPt, mouseButton: cgButton) else {
+                return false
+            }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+            onSyntheticEventMarker?(true)
+            down.postToPid(pid)
+            onSyntheticEventMarker?(false)
+            try await Task.sleep(for: .milliseconds(max(16, settings.pressMilliseconds)))
+            onSyntheticEventMarker?(true)
+            up.postToPid(pid)
+            onSyntheticEventMarker?(false)
+            if clickIndex < totalClicks {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        return true
+    }
+
+    /// Instant desktop click that saves the user's current physical mouse position, clicks at `desktopPoint`,
+    /// and immediately restores the user's physical cursor so background/non-intrusive tasks never drag
+    /// the user's pointer away across the screen.
+    public func executeNonStealingDesktopClick(
+        at desktopPoint: CGPoint,
+        button: MouseButtonKind,
+        count: ClickCountKind
+    ) async throws {
+        if checkCancelled() { throw SkydiveError.cancelled }
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        let savedUserPoint = CGEvent(source: nil)?.location
+        let desktopPt = desktopPoint
+        onCursorClick?(desktopPt, button)
+        let totalClicks = Int(count.numericCount)
+        for clickIndex in 1...totalClicks {
+            if checkCancelled() { throw SkydiveError.cancelled }
+            postMouseButton(button: button, down: true, at: desktopPt, clickCount: Int64(clickIndex))
+            try await Task.sleep(for: .milliseconds(max(18, settings.pressMilliseconds)))
+            postMouseButton(button: button, down: false, at: desktopPt, clickCount: Int64(clickIndex))
+            if clickIndex < totalClicks {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        if let savedUserPoint {
+            onSyntheticEventMarker?(true)
+            CGWarpMouseCursorPosition(savedUserPoint)
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            onSyntheticEventMarker?(false)
+            lock.withLock { currentLocation = savedUserPoint }
+        }
+    }
+
     public func execute(_ action: DesktopAction) async throws {
         if checkCancelled() { throw SkydiveError.cancelled }
 
@@ -160,13 +253,11 @@ public final class DesktopInput: @unchecked Sendable {
             let startPt = desktopPoint(from: from)
             let endPt = desktopPoint(from: to)
             let midPts = waypoints.map { desktopPoint(from: $0) }
-            try await movePointer(to: startPt, explicitSpeed: nil)
-            postMouseButton(button: button, down: true, at: startPt, clickCount: 1)
-            for wp in midPts {
-                try await movePointer(to: wp, explicitSpeed: speed, draggingButton: button)
-            }
-            try await movePointer(to: endPt, explicitSpeed: speed, draggingButton: button)
-            postMouseButton(button: button, down: false, at: endPt, clickCount: 1)
+            try await performSmoothDrag(
+                points: [startPt] + midPts + [endPt],
+                button: button,
+                explicitSpeed: speed
+            )
 
         case .scroll(let dy, let dx, let at):
             if let at {
@@ -195,6 +286,24 @@ public final class DesktopInput: @unchecked Sendable {
 
         case .text(let string):
             try await typeText(string)
+
+        case .typeInto(_, let nearPoint, let text, let submit):
+            if let pt = nearPoint {
+                let target = desktopPoint(from: pt)
+                try await movePointer(to: target, explicitSpeed: nil)
+                try await performClick(at: target, button: .left, count: .single)
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            try await typeText(text)
+            if submit {
+                try await tapKey(named: "return")
+            }
+
+        case .invokeMenu(let path):
+            let result = Self.invokeMenuBarAction(path: path)
+            if !result.ok {
+                throw SkydiveError.invalidCommand(result.message)
+            }
 
         case .sleep(let ms):
             try await Task.sleep(for: .milliseconds(ms))
@@ -230,9 +339,70 @@ public final class DesktopInput: @unchecked Sendable {
         case .clearAnnotations(let id):
             onClearAnnotations?(id)
 
-        case .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
+        case .task, .vfs, .stop, .switchDisplay, .focusApp, .manageApp, .clickElement, .clickLabel, .openURL, .clipboard, .manageWindow, .inspectRegion, .listWindows, .selectWindow, .captureScope, .listMenus, .setValue, .setWindowFrame, .clickZoom:
             break
         }
+    }
+
+    private static func invokeMenuBarAction(path: [String]) -> (ok: Bool, message: String) {
+        let cleaned = path.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return (false, "Menu path is empty.") }
+        guard AXIsProcessTrusted() else { return (false, "Accessibility permission is not granted.") }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return (false, "No frontmost application found.")
+        }
+        let axApp = AXUIElementCreateApplication(frontApp.processIdentifier)
+        var menuBarRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBarRef else {
+            return (false, "Unable to read AXMenuBar.")
+        }
+        let menuBar = menuBarRef as! AXUIElement
+        var childrenRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              var current = childrenRef as? [AXUIElement], !current.isEmpty else {
+            return (false, "Menu bar has no items.")
+        }
+        var target: AXUIElement?
+        for (idx, segment) in cleaned.enumerated() {
+            let q = segment.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            var best: AXUIElement?
+            var bestScore = 0
+            for elem in current {
+                var titleRef: AnyObject?
+                let title = (AXUIElementCopyAttributeValue(elem, kAXTitleAttribute as CFString, &titleRef) == .success ? (titleRef as? String) : nil) ?? ""
+                let c = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                let score = c == q ? 100 : (c.hasPrefix(q) ? 70 : (c.contains(q) ? 55 : 0))
+                if score > bestScore { bestScore = score; best = elem }
+            }
+            guard let matched = best else { return (false, "Menu item \"\(segment)\" not found.") }
+            target = matched
+            if idx + 1 < cleaned.count {
+                var subRef: AnyObject?
+                if AXUIElementCopyAttributeValue(matched, kAXChildrenAttribute as CFString, &subRef) == .success,
+                   let subs = subRef as? [AXUIElement] {
+                    var nextList: [AXUIElement] = []
+                    for sub in subs {
+                        var roleRef: AnyObject?
+                        let role = (AXUIElementCopyAttributeValue(sub, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
+                        if role == (kAXMenuRole as String) {
+                            var itemsRef: AnyObject?
+                            if AXUIElementCopyAttributeValue(sub, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+                               let items = itemsRef as? [AXUIElement] {
+                                nextList = items
+                                break
+                            }
+                        }
+                    }
+                    current = nextList.isEmpty ? subs : nextList
+                } else {
+                    return (false, "Menu item \"\(segment)\" has no submenu.")
+                }
+            }
+        }
+        guard let item = target else { return (false, "No target menu item resolved.") }
+        let err = AXUIElementPerformAction(item, kAXPressAction as CFString)
+        return err == .success ? (true, "Invoked menu.") : (false, "AXPress failed (\(err.rawValue)).")
     }
 
     public func releaseAllHeldInputs() {
@@ -254,6 +424,29 @@ public final class DesktopInput: @unchecked Sendable {
     }
 
     // MARK: - Coordinate Mapping & Guard Rails
+
+    /// Pure testable coordinate transform mapping a click inside an `inspect_region` zoomed crop
+    /// directly back to exact Quartz desktop coordinates (supporting both pixel and `0..1000` modes).
+    public static func mapZoomPointToDesktop(
+        point: CGPoint,
+        zoomImageSize: CGSize,
+        zoomDesktopRect: CGRect,
+        isNorm1000: Bool
+    ) -> CGPoint {
+        let nx: CGFloat
+        let ny: CGFloat
+        if isNorm1000 {
+            nx = min(1.0, max(0.0, point.x / 1000.0))
+            ny = min(1.0, max(0.0, point.y / 1000.0))
+        } else {
+            nx = zoomImageSize.width > 0 ? min(1.0, max(0.0, point.x / zoomImageSize.width)) : 0.5
+            ny = zoomImageSize.height > 0 ? min(1.0, max(0.0, point.y / zoomImageSize.height)) : 0.5
+        }
+        return CGPoint(
+            x: (zoomDesktopRect.minX + nx * zoomDesktopRect.width).rounded(),
+            y: (zoomDesktopRect.minY + ny * zoomDesktopRect.height).rounded()
+        )
+    }
 
     public func desktopPoint(from picturePoint: CGPoint) -> CGPoint {
         lock.lock()
@@ -339,6 +532,67 @@ public final class DesktopInput: @unchecked Sendable {
             postMouseMove(to: pt, draggingButton: draggingButton)
             try await Task.sleep(nanoseconds: stepNs)
         }
+    }
+
+    /// Continuous smooth polyline drag for drawing (Preview Markup, Freeform, Canvas) and drag-and-drop.
+    /// Always emits dense `mouseDragged` events (~120Hz / <=6pt spacing) even in `.fast` mode so canvas apps
+    /// never drop strokes or draw jagged teleport jumps, with zero stop-start pause at intermediate vertices.
+    private func performSmoothDrag(
+        points: [CGPoint],
+        button: MouseButtonKind,
+        explicitSpeed: Double?
+    ) async throws {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("macOS is blocking keyboard and mouse events. Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard let first = points.first, let last = points.last else { return }
+
+        try await movePointer(to: first, explicitSpeed: nil)
+        postMouseButton(button: button, down: true, at: first, clickCount: 1)
+        try await Task.sleep(for: .milliseconds(16))
+
+        let dragRate: Double = {
+            if let explicitSpeed, explicitSpeed.isFinite, explicitSpeed >= 10.0 {
+                return explicitSpeed
+            }
+            switch settings.cursorSpeed {
+            case .fast: return 2200.0
+            case .balanced: return 1200.0
+            case .deliberate: return 650.0
+            }
+        }()
+
+        for segIdx in 0..<(points.count - 1) {
+            let p0 = points[segIdx]
+            let p1 = points[segIdx + 1]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let dist = hypot(dx, dy)
+            if dist < 0.5 { continue }
+
+            // Dense enough (~6pt per sample, capped per segment) for silky curves in drawing apps
+            let samplesByDist = Int(ceil(dist / 6.0))
+            let steps = max(2, min(48, samplesByDist))
+            let segDuration = min(0.65, max(0.012, dist / dragRate))
+            let stepNs = UInt64((segDuration / Double(steps)) * 1_000_000_000.0)
+
+            for i in 1...steps {
+                if checkCancelled() {
+                    postMouseButton(button: button, down: false, at: p0, clickCount: 1)
+                    throw SkydiveError.cancelled
+                }
+                let t = Double(i) / Double(steps)
+                let pt = CGPoint(x: p0.x + dx * t, y: p0.y + dy * t)
+                postMouseMove(to: pt, draggingButton: button)
+                if stepNs >= 1_500_000 {
+                    try await Task.sleep(nanoseconds: stepNs)
+                }
+            }
+        }
+
+        postMouseMove(to: last, draggingButton: button)
+        try await Task.sleep(for: .milliseconds(16))
+        postMouseButton(button: button, down: false, at: last, clickCount: 1)
     }
 
     private func postMouseMove(to point: CGPoint, draggingButton: MouseButtonKind?) {
@@ -433,6 +687,40 @@ public final class DesktopInput: @unchecked Sendable {
 
     // MARK: - Keyboard & Text Synthesis
 
+    /// Posts a keystroke (with optional modifier chord) directly to a background process via `CGEvent.postToPid`
+    /// without fronting the window or stealing keyboard focus from the user's active app.
+    @discardableResult
+    public func executeKeyToPID(keyName: String, modifiers: [String] = [], pid: pid_t) async throws -> Bool {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard pid > 0, let code = DesktopKeyMap.keyCode(for: keyName) else {
+            return false
+        }
+        var flags: CGEventFlags = []
+        for mod in modifiers {
+            if let flag = DesktopKeyMap.modifierFlag(for: mod) {
+                flags.insert(flag)
+            }
+        }
+        guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+        onSyntheticEventMarker?(true)
+        down.postToPid(pid)
+        onSyntheticEventMarker?(false)
+        try await Task.sleep(for: .milliseconds(max(16, settings.pressMilliseconds)))
+        onSyntheticEventMarker?(true)
+        up.postToPid(pid)
+        onSyntheticEventMarker?(false)
+        return true
+    }
+
     private func tapKey(named name: String) async throws {
         guard let code = DesktopKeyMap.keyCode(for: name) else {
             throw SkydiveError.invalidCommand("Unsupported key name: \(name)")
@@ -513,26 +801,55 @@ public final class DesktopInput: @unchecked Sendable {
                     try await Task.sleep(for: .milliseconds(ms))
                 }
             case .text(let chunk):
-                var utf16 = Array(chunk.utf16)
-                guard !utf16.isEmpty else { continue }
-                if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
-                    onSyntheticEventMarker?(true)
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                    onSyntheticEventMarker?(false)
-                }
-                let textDelay = settings.textEventMilliseconds
-                if textDelay > 0 {
-                    try await Task.sleep(for: .milliseconds(textDelay))
+                // macOS `CGEvent.keyboardSetUnicodeString` silently drops or truncates buffers
+                // exceeding 20 UTF-16 code units; emit Character-aligned chunks of ≤ 16 UTF-16 units.
+                for subchunk in Self.splitUTF16SafeChunks(chunk, maxUTF16Units: 16) {
+                    if checkCancelled() { throw SkydiveError.cancelled }
+                    var utf16 = Array(subchunk.utf16)
+                    guard !utf16.isEmpty else { continue }
+                    if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserData)
+                        onSyntheticEventMarker?(true)
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                        onSyntheticEventMarker?(false)
+                    }
+                    let textDelay = settings.textEventMilliseconds
+                    if textDelay > 0 {
+                        try await Task.sleep(for: .milliseconds(textDelay))
+                    }
                 }
             }
         }
         periodGuard.noteEmitted()
+    }
+
+    /// Splits arbitrary Unicode/CJK/emoji strings on `Character` boundaries so each slice stays
+    /// within macOS `CGEvent.keyboardSetUnicodeString`'s 20 UTF-16 code-unit HID limit.
+    public static func splitUTF16SafeChunks(_ text: String, maxUTF16Units: Int = 16) -> [String] {
+        let limit = max(2, maxUTF16Units)
+        var chunks: [String] = []
+        var current = ""
+        var currentUnits = 0
+        for ch in text {
+            let units = ch.utf16.count
+            if currentUnits > 0 && currentUnits + units > limit {
+                chunks.append(current)
+                current = String(ch)
+                currentUnits = units
+            } else {
+                current.append(ch)
+                currentUnits += units
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
     }
 
     private func postKeyEvent(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {

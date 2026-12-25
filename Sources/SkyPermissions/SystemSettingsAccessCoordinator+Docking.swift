@@ -301,6 +301,10 @@ public struct PermissionSidebarGuide: Equatable, Sendable {
     public var isDraggingApplication: Bool
     public var recoveryMode: Recovery?
 
+    public static func prefersChineseUI() -> Bool {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
+    }
+
     public init(
         permission: SkydivePermissionKind = .screenRecording,
         stage: Stage = .openingSettings,
@@ -372,6 +376,79 @@ public struct PermissionSidebarGuide: Equatable, Sendable {
 
     public var existingEntryRecoveryMessage: String {
         "Select the old Skydive row, click – to clear the previous signature, then drag Skydive in again."
+    }
+
+    public var localizedHeadlineTitle: String {
+        if Self.prefersChineseUI() {
+            switch stage {
+            case .openingSettings: return "正在打开系统设置"
+            case .awaitingDragOrToggle: return "授权 \(permission.title)"
+            case .authentication: return "确认 \(permission.title)"
+            case .granted: return "\(permission.title) 已授权"
+            }
+        }
+        switch stage {
+        case .openingSettings: return "Opening System Settings"
+        case .awaitingDragOrToggle: return "Enable \(permission.title)"
+        case .authentication: return "Confirm \(permission.title)"
+        case .granted: return "\(permission.title) Enabled"
+        }
+    }
+
+    public var localizedStatusSummary: String {
+        if Self.prefersChineseUI() {
+            switch stage {
+            case .openingSettings:
+                return "正在打开系统设置中的「隐私与安全性」…"
+            case .awaitingDragOrToggle:
+                return "将 Skydive 拖入列表，或打开开关。"
+            case .authentication:
+                return offersTouchID
+                    ? "使用触控 ID 完成授权。"
+                    : "输入 Mac 密码完成授权。"
+            case .granted:
+                return "\(permission.title) 已启用。"
+            }
+        }
+        return statusSummary
+    }
+
+    public var localizedSteps: [InstructionStep] {
+        if !Self.prefersChineseUI() {
+            return steps
+        }
+        let step1Completed = stage == .authentication || stage == .granted
+        let step1Active = stage == .openingSettings || stage == .awaitingDragOrToggle
+        let step2Completed = stage == .granted
+        let step2Active = stage == .authentication
+        let step3Completed = stage == .granted
+        let step3Active = stage == .granted
+
+        return [
+            InstructionStep(
+                id: 1,
+                title: "将 Skydive 拖入系统设置",
+                detail: "如果已在列表中，直接打开开关。",
+                isActive: step1Active,
+                isCompleted: step1Completed
+            ),
+            InstructionStep(
+                id: 2,
+                title: offersTouchID ? "使用触控 ID 确认" : "输入 Mac 密码",
+                detail: offersTouchID
+                    ? "系统提示修改隐私设置时轻触传感器。"
+                    : "系统提示时输入管理员密码。",
+                isActive: step2Active,
+                isCompleted: step2Completed
+            ),
+            InstructionStep(
+                id: 3,
+                title: "完成 — Skydive 自动恢复",
+                detail: "确认授权后无需重启。",
+                isActive: step3Active,
+                isCompleted: step3Completed
+            )
+        ]
     }
 
     public var steps: [InstructionStep] {

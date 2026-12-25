@@ -13,16 +13,19 @@
 
 ## 核心特性
 
-- **原生 macOS 液态玻璃交互（跨版本兼容）**
+- **CUA 级单窗口优先截屏与零漂移点击定位**
+  - **默认单窗口无阴影截屏**：默认仅截取当前目标应用窗口（`SCContentFilter(desktopIndependentWindow:)` + `ignoreShadowsSingleWindow = true`，彻底消除 macOS 窗口阴影偏移，并自动过滤后台透明叠层窗口）；支持 `list_windows` / `select_window` / `set_window_frame`、`capture_scope("window" | "desktop")` 按需切换全屏，以及 **2× 放大局部区域 `inspect_region` + `from_zoom` 精确坐标回映**。
+  - **实时活体 `AXUIElement` 句柄与原文菜单直读**：每个 `[#id]` 保留活体 `AXUIElement`，点击前实时重查 `AXPosition`/`AXSize` 并直发 Quartz 桌面坐标（`0.0 px` 漂移）；提供 `set_value`（原生 `AXSetValue`）与 `list_menus` / `invoke_menu`（直接向模型透传应用原文菜单树，不做双语硬编码映射）。
+  - **视觉坐标兜底（`NORM1000` + `VisualTextSnapper`）**：Gemini / Qwen-VL 自动使用原生 `0..1000` 坐标系，并支持 `click X Y "按钮文字"` 语义吸附（0 ms AX + 约 125 ms 预热局部 Apple Vision OCR）。
+- **去过度封装的纯智能体驱动 Harness（无硬上限）**
+  - 完整 27 工具 JSON 协议 + 可选流式行指令模式（`fast_line_stream`），已彻底移除替模型做决定的正则拦截、暗中切模型旁路和硬编码宏编译，所有操作交由智能体自主决策。
+  - 保留 `focus_app` 窗口激活轮询断言、每步结构化 `AXStateDelta` 增量状态、`160×160` 局部 ROI 校验与 UTF-16 安全分段输入，无 25 步硬上限或暗中降质覆盖（**151/151** 单元测试）。
+- **原生 macOS 液态玻璃交互与完整多语言界面**
   - macOS 26 / 27 自动启用原生 `NSGlassEffectView` / `.glassEffect(...)`；macOS 14 / 15 与 Xcode 16 自动平滑降级至 `NSVisualEffectView` + `.regularMaterial`。
-  - 顶部悬浮胶囊、实时五柱麦克风声波、点击/批注透明覆层、一键复制回复与异常内联恢复（**Retry** / **Switch Model & Retry**）。
-- **广泛的模型兼容与软件级特性模拟**
-  - 原生支持 **OpenAI 兼容接口**（OpenRouter、Ollama、LM Studio、MLX、vLLM、各类本地网关）、**Anthropic Messages**、以及 **OpenAI Realtime WebSocket**。
-  - **自动降级兼容**：遇到不支持原生 `tools` 的接口自动切换提示词 `<tool_call>` 工具调用；支持 `<think>` 推理强度提示词模拟、`[0..1]` 归一化坐标自适应，以及账号级配额耗尽（HTTP 429）快速失败并提示重置时间。
-  - **局部高清放大镜（`inspect_region`）+ 紧凑 AX 元素索引**：即使本地或免费视觉模型在 `1024px` 缩略图下看不清小按钮，也能按区域 1:1 裁剪 Retina 画面并附带 `[rN]` 无障碍控件坐标精准点击。
-- **拟双工语音与中途纠偏**
-  - 对接本地 `qwen-asr` 语音转写 + macOS 多语种语音播报（自动匹配中/英/日/韩系统音色）+ `2.4×` 回声门限防自激打断。
-  - 支持任务执行中随时语音或打字纠偏（`SteeringMailbox` 合并注入下一轮），以及随时切入队列等待。
+  - 完整多语言覆盖（简体中文 / English / 日本語 / 한국어），包含设置页、菜单栏、右键菜单与悬浮条；Sky 风格分区设置页、一键复制回复与异常内联恢复。
+- **不打断的双工语音与通用语音转写接口**
+  - 支持任意 OpenAI 兼容 `/v1/audio/transcriptions` 语音转写服务（本地 Qwen3-ASR、`whisper.cpp`、云端 Whisper 等，支持可选 API Key 与自由填写模型名），外加 Apple 本地离线识别兜底。
+  - 结合噪声逃逸 VAD、低能量门限、静音幻觉过滤与 `2.4×` 回声门限，做到后台执行操作的同时持续收音、不插话不误触发。
 - **原生桌面控制与安全守卫**
   - 支持点击、输入、快捷键、滚动、原生应用聚焦（`focus_app`）、桌面图形/文字批注与 **借用焦点自动归还**（唤醒提交后自动把焦点还给上一个应用）。
   - 双层 `SafetyGuardian` 安全拦截 + **连按两次 `Escape` 硬件级紧急停止**。
@@ -42,11 +45,14 @@ cd lucky-skydive
 ./scripts/doctor.sh
 ```
 
-### 2. 编译、测试并安装到 `~/Applications/Skydive.app`
+### 2. 编译、测试、安装或打包 DMG
 ```bash
 swift test
 ./scripts/bundle_app.sh --install
 open ~/Applications/Skydive.app
+
+# 可选：生成带 SHA-256 校验码的分发 DMG
+./scripts/package_dmg.sh
 ```
 
 > **签名提示**：为避免每次重新打包后 macOS 重复要求授予辅助功能 / 录屏权限，建议先运行 `./scripts/setup_local_signing_cert.sh` 创建本地签名证书；`bundle_app.sh` 默认 `auto` 会自动发现该证书，也可通过 `--sign <identity>` 或环境变量 `SKYDIVE_SIGN_IDENTITY` 显式指定。
@@ -66,7 +72,7 @@ open ~/Applications/Skydive.app
 | 场景 | 视觉 / 规划模型 | 语音转写 (ASR) | 实测体验说明 |
 | :--- | :--- | :--- | :--- |
 | **高性价比云端** | OpenAI / Claude / Gemini 兼容端点 | 本地 `qwen-asr` 或 Realtime | 响应快、工具调用稳定，推荐搭配 `1280px` 截图 |
-| **100% 本地离线（Apple Silicon）** | 本地 MLX / Ollama / LM Studio 视觉模型（如 Qwen3/4-VL、Gemma-4） | 本地 `qwen-asr` | 自动启用 `1024px / 0.62` JPEG 压缩与 `50s/95s` 宽松慢连接阈值，实测提速约 1.8× |
+| **100% 本地离线（Apple Silicon）** | 本地 MLX / Ollama / LM Studio 视觉模型（如 Qwen3/4-VL、Gemma-4） | 任意本地 OpenAI 兼容 STT（如 `qwen-asr` / `whisper.cpp`） | 严格遵循你在设置页配置的截图分辨率与画质，无暗中降质与步数上限，搭配 `NORM1000` + 局部 OCR 吸附精准点击 |
 | **零成本云端免费额度** | OpenRouter `:free` 视觉模型 + 本地兜底 | 本地 `qwen-asr` | 触达每日配额时快速失败并给出重置时刻，可在浮窗一键切换至本地模型重试 |
 
 ---

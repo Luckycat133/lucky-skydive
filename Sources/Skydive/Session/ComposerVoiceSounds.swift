@@ -1,68 +1,83 @@
 import AVFoundation
+import DesktopCapture
 import Foundation
 
 /// Procedural audio feedback chimes mirroring `Skydive.ComposerVoiceSounds` (`start.caf` / `end.caf`).
-@MainActor
-public final class ComposerVoiceSounds {
-    public enum Chime {
+///
+/// Chimes are pre-rendered once as in-memory WAVs and played with `AVAudioPlayer` on a private serial
+/// queue, so `play(_:)` never blocks the caller. (Starting an `AVAudioEngine` on the main thread could stall
+/// for seconds while Bluetooth headsets switch profiles, freezing the composer right when voice starts.)
+public final class ComposerVoiceSounds: @unchecked Sendable {
+    public enum Chime: Sendable {
         case voiceStart
         case voiceEnd
         case stop
         case confirm
     }
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
-    private var format: AVAudioFormat?
+    private let queue = DispatchQueue(label: "com.skydive.composer.sounds", qos: .userInitiated)
+    private let wavs: [Chime: Data]
+    /// Keeps the current player alive until it finishes or the next chime replaces it. Queue-confined.
+    private var activePlayer: AVAudioPlayer?
+    /// `AVAudioPlayer.delegate` is weak, so the releaser is kept here.
+    private let releaser = PlayerReleaser()
 
     public init() {
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)
-        self.format = fmt
-        if let fmt {
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: fmt)
+        wavs = [
+            .voiceStart: Self.renderWAV(notes: [(523.25, 0.08), (659.25, 0.11)]), // C5 -> E5 gentle lift
+            .voiceEnd: Self.renderWAV(notes: [(587.33, 0.08), (440.0, 0.12)]), // D5 -> A4 soft settle
+            .stop: Self.renderWAV(notes: [(392.0, 0.07), (329.63, 0.11)]), // G4 -> E4 stop tone
+            .confirm: Self.renderWAV(notes: [(659.25, 0.07), (783.99, 0.09)]), // E5 -> G5 crisp confirm
+        ]
+        releaser.onFinish = { [weak self] player in
+            guard let self else { return }
+            self.queue.async {
+                if self.activePlayer === player { self.activePlayer = nil }
+            }
         }
     }
 
     public func play(_ chime: Chime) {
-        guard let fmt = format else { return }
-        let notes: [(freq: Double, duration: Double)]
-        switch chime {
-        case .voiceStart:
-            notes = [(523.25, 0.08), (659.25, 0.11)] // C5 -> E5 gentle lift
-        case .voiceEnd:
-            notes = [(587.33, 0.08), (440.0, 0.12)] // D5 -> A4 soft settle
-        case .stop:
-            notes = [(392.0, 0.07), (329.63, 0.11)] // G4 -> E4 stop tone
-        case .confirm:
-            notes = [(659.25, 0.07), (783.99, 0.09)] // E5 -> G5 crisp confirm
+        guard let wav = wavs[chime] else { return }
+        queue.async { [self] in
+            activePlayer?.stop()
+            activePlayer = nil
+            guard let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) else { return }
+            player.delegate = releaser
+            player.prepareToPlay()
+            if player.play() {
+                activePlayer = player
+            }
         }
+    }
 
-        let sampleRate = fmt.sampleRate
-        let totalSamples = notes.reduce(0) { $0 + Int($1.duration * sampleRate) }
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalSamples)),
-              let samples = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(totalSamples)
-
-        var offset = 0
+    private static func renderWAV(notes: [(freq: Double, duration: Double)], sampleRate: Int = 44_100) -> Data {
+        let rate = Double(sampleRate)
+        var pcm = Data()
         for note in notes {
-            let count = Int(note.duration * sampleRate)
+            let count = Int(note.duration * rate)
             for i in 0..<count {
-                let t = Double(i) / sampleRate
+                let t = Double(i) / rate
                 let progress = Double(i) / Double(max(1, count))
                 let env = sin(progress * .pi)
                 let val = sin(2.0 * .pi * note.freq * t) * env * 0.16
-                samples[offset + i] = Float(val)
+                var sample = Int16(val * Double(Int16.max)).littleEndian
+                withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
             }
-            offset += count
         }
+        return WAVAudioEncoder.encodePCM16Mono(pcm, sampleRate: sampleRate)
+    }
+}
 
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        if !player.isPlaying {
-            player.play()
-        }
-        player.scheduleBuffer(buffer)
+/// Releases a finished chime player so its audio output resources aren't held until the next chime.
+private final class PlayerReleaser: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    var onFinish: ((AVAudioPlayer) -> Void)?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinish?(player)
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        onFinish?(player)
     }
 }

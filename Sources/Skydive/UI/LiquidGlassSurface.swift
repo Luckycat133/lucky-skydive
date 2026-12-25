@@ -230,6 +230,11 @@ private struct SkydiveNativeGlassModifier<S: InsettableShape>: ViewModifier {
     let tint: Color?
     let interactive: Bool
 
+    var specularRim: Bool = true
+    var shadowRadius: CGFloat = 18
+    var shadowY: CGFloat = 6
+    var shadowOpacity: Double = 0.14
+
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
@@ -237,7 +242,25 @@ private struct SkydiveNativeGlassModifier<S: InsettableShape>: ViewModifier {
             let base: Glass = (style == .clear) ? .clear : .regular
             let tinted: Glass = tint.map { base.tint($0) } ?? base
             let resolved: Glass = interactive ? tinted.interactive() : tinted
-            content.glassEffect(resolved, in: shape)
+            content
+                .glassEffect(resolved, in: shape)
+                .overlay {
+                    if specularRim {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.55),
+                                    Color.white.opacity(0.12)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+                .shadow(color: Color.black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
         } else {
             fallbackBody(content: content)
         }
@@ -261,9 +284,20 @@ private struct SkydiveNativeGlassModifier<S: InsettableShape>: ViewModifier {
                 .allowsHitTesting(false)
             }
             .overlay {
-                shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.9)
-                    .allowsHitTesting(false)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.52),
+                            Color.white.opacity(0.14)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.8
+                )
+                .allowsHitTesting(false)
             }
+            .shadow(color: Color.black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
     }
 }
 
@@ -273,7 +307,11 @@ extension View {
         style: LiquidGlassStyle = .regular,
         cornerRadius: CGFloat? = nil,
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        specularRim: Bool = true,
+        shadowRadius: CGFloat = 18,
+        shadowY: CGFloat = 6,
+        shadowOpacity: Double = 0.14
     ) -> some View {
         let isCapsuleShape = (S.self == Capsule.self || S.self == Circle.self)
         return modifier(
@@ -283,7 +321,11 @@ extension View {
                 cornerRadius: cornerRadius,
                 isCapsule: isCapsuleShape,
                 tint: tint,
-                interactive: interactive
+                interactive: interactive,
+                specularRim: specularRim,
+                shadowRadius: shadowRadius,
+                shadowY: shadowY,
+                shadowOpacity: shadowOpacity
             )
         )
     }
@@ -291,31 +333,65 @@ extension View {
     func skydiveGlassCapsule(
         style: LiquidGlassStyle = .regular,
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        specularRim: Bool = true,
+        shadowRadius: CGFloat = 18,
+        shadowY: CGFloat = 6,
+        shadowOpacity: Double = 0.14
     ) -> some View {
-        skydiveGlass(in: Capsule(), style: style, tint: tint, interactive: interactive)
+        skydiveGlass(
+            in: Capsule(),
+            style: style,
+            tint: tint,
+            interactive: interactive,
+            specularRim: specularRim,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY,
+            shadowOpacity: shadowOpacity
+        )
     }
 
     func skydiveGlassCircle(
         style: LiquidGlassStyle = .regular,
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        specularRim: Bool = true,
+        shadowRadius: CGFloat = 12,
+        shadowY: CGFloat = 4,
+        shadowOpacity: Double = 0.12
     ) -> some View {
-        skydiveGlass(in: Circle(), style: style, tint: tint, interactive: interactive)
+        skydiveGlass(
+            in: Circle(),
+            style: style,
+            tint: tint,
+            interactive: interactive,
+            specularRim: specularRim,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY,
+            shadowOpacity: shadowOpacity
+        )
     }
 
     func skydiveGlassRoundedRect(
         cornerRadius: CGFloat,
         style: LiquidGlassStyle = .regular,
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        specularRim: Bool = true,
+        shadowRadius: CGFloat = 18,
+        shadowY: CGFloat = 6,
+        shadowOpacity: Double = 0.14
     ) -> some View {
         skydiveGlass(
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
             style: style,
             cornerRadius: cornerRadius,
             tint: tint,
-            interactive: interactive
+            interactive: interactive,
+            specularRim: specularRim,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY,
+            shadowOpacity: shadowOpacity
         )
     }
 }

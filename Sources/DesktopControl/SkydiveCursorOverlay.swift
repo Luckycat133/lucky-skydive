@@ -206,6 +206,65 @@ public final class SkydiveCursorOverlay {
         let local = CGPoint(x: globalPoint.x - displayBounds.minX, y: globalPoint.y - displayBounds.minY)
         cursorView?.triggerRipple(at: local, isSecondary: button == .right)
     }
+
+    /// Displays a crisp, non-blocking Liquid-Glass highlight pulse around a target control's live bounding box.
+    /// When `isBackground == true`, reveals the highlight overlay WITHOUT hiding or moving the user's cursor.
+    public func triggerElementHighlight(rect globalRect: CGRect, label: String? = nil, isBackground: Bool = false) {
+        guard globalRect.width >= 2, globalRect.height >= 2 else { return }
+        if panel == nil {
+            if isBackground {
+                showHighlightOnly()
+            } else {
+                show()
+            }
+        } else if panel?.isVisible == false {
+            panel?.orderFrontRegardless()
+            cursorView?.setActive(true)
+        }
+        let localRect = CGRect(
+            x: globalRect.minX - displayBounds.minX,
+            y: globalRect.minY - displayBounds.minY,
+            width: globalRect.width,
+            height: globalRect.height
+        )
+        cursorView?.triggerElementHighlight(rect: localRect, label: label, isBackground: isBackground)
+    }
+
+    /// Brings up the transparent overlay canvas for background highlight pulses without hiding the system cursor.
+    private func showHighlightOnly(on screen: NSScreen? = NSScreen.main) {
+        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let targetScreen else { return }
+        if let num = targetScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            displayBounds = CGDisplayBounds(num.uint32Value)
+        }
+        if panel == nil {
+            let win = NSPanel(
+                contentRect: targetScreen.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)))
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            win.isReleasedWhenClosed = false
+
+            let view = AgentCursorCanvasView(frame: CGRect(origin: .zero, size: targetScreen.frame.size))
+            view.treatment = treatment
+            view.blossomMode = blossomMode
+            view.blossomAppearance = blossomAppearance
+            view.showsBlossomCompanion = showsBlossomCompanion
+            view.autoresizingMask = [.width, .height]
+            win.contentView = view
+            self.panel = win
+            self.cursorView = view
+        }
+        panel?.orderFrontRegardless()
+        cursorView?.setActive(true)
+    }
 }
 
 /// Spring-driven agent cursor kinematics mirroring `Skydive.SkydiveCursorMotion`:
@@ -340,6 +399,13 @@ private final class AgentCursorCanvasView: NSView {
         let isSecondary: Bool
     }
 
+    struct ElementHighlight {
+        let rect: CGRect
+        let label: String?
+        let startedAt: CFTimeInterval
+        let isBackground: Bool
+    }
+
     var treatment: CursorTreatment = .skydive {
         didSet { needsDisplay = true }
     }
@@ -360,11 +426,13 @@ private final class AgentCursorCanvasView: NSView {
     private var motion = SkydiveCursorMotion()
     private var hasInitializedPosition = false
     private var ripples: [Ripple] = []
+    private var highlights: [ElementHighlight] = []
     private var isActive = false
     private var timer: Timer?
     private var lastTick: CFTimeInterval = CACurrentMediaTime()
 
     private static let rippleDuration: CFTimeInterval = 0.68
+    private static let highlightDuration: CFTimeInterval = 0.72
 
     private var shouldPulseBlossomVoice: Bool {
         isActive
@@ -385,6 +453,7 @@ private final class AgentCursorCanvasView: NSView {
             hasInitializedPosition = false
             motion.trail.removeAll()
             ripples.removeAll()
+            highlights.removeAll()
             needsDisplay = true
         }
     }
@@ -404,6 +473,16 @@ private final class AgentCursorCanvasView: NSView {
         let now = CACurrentMediaTime()
         ripples.append(Ripple(point: pt, startedAt: now, isSecondary: isSecondary))
         motion.press(at: now)
+        needsDisplay = true
+        startTimerIfNeeded()
+    }
+
+    func triggerElementHighlight(rect: CGRect, label: String?, isBackground: Bool) {
+        let now = CACurrentMediaTime()
+        highlights.append(ElementHighlight(rect: rect, label: label, startedAt: now, isBackground: isBackground))
+        if highlights.count > 6 {
+            highlights.removeFirst(highlights.count - 6)
+        }
         needsDisplay = true
         startTimerIfNeeded()
     }
@@ -439,8 +518,9 @@ private final class AgentCursorCanvasView: NSView {
 
         motion.step(dt: dt, now: now)
         ripples.removeAll { now - $0.startedAt > Self.rippleDuration }
+        highlights.removeAll { now - $0.startedAt > Self.highlightDuration }
 
-        if motion.isSettled(at: now) && ripples.isEmpty && !shouldPulseBlossomVoice {
+        if motion.isSettled(at: now) && ripples.isEmpty && highlights.isEmpty && !shouldPulseBlossomVoice {
             // Land exactly on the target, draw one clean resting frame, then idle.
             motion.settle()
             needsDisplay = true
@@ -458,9 +538,10 @@ private final class AgentCursorCanvasView: NSView {
         ctx.setShouldAntialias(true)
         let now = CACurrentMediaTime()
 
+        drawElementHighlights(in: ctx, now: now)
         drawRipples(in: ctx, now: now)
 
-        guard treatment != .clickEffects else { return }
+        guard treatment != .clickEffects, hasInitializedPosition else { return }
 
         let (fillColor, strokeColor, glowColor, strokeWidth) = palette()
 
@@ -728,6 +809,37 @@ private final class AgentCursorCanvasView: NSView {
             ctx.fillEllipse(in: CGRect(x: node.point.x - r * 0.5, y: node.point.y - r * 0.5, width: r, height: r))
         }
         ctx.restoreGState()
+    }
+
+    /// Translucent icy-cyan Liquid-Glass highlight pulse around a targeted UI control (foreground or background AX).
+    private func drawElementHighlights(in ctx: CGContext, now: CFTimeInterval) {
+        for hl in highlights {
+            let p = CGFloat((now - hl.startedAt) / Self.highlightDuration)
+            guard p >= 0 && p <= 1 else { continue }
+            let attack = min(1.0, p / 0.14)
+            let fade = pow(1.0 - p, 1.35)
+            let alpha = attack * fade
+            let expand = (1.0 - pow(1.0 - min(1.0, p * 1.4), 3.0)) * 3.5
+            let box = hl.rect.insetBy(dx: -expand, dy: -expand)
+            let radius = min(10.0, max(5.0, min(box.width, box.height) * 0.28))
+
+            let tint = hl.isBackground
+                ? NSColor(red: 0.24, green: 0.78, blue: 0.96, alpha: 1)
+                : NSColor(red: 0.28, green: 0.56, blue: 1.0, alpha: 1)
+
+            ctx.saveGState()
+            let path = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            ctx.setFillColor(tint.withAlphaComponent(0.14 * alpha).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            ctx.setShadow(offset: .zero, blur: 10 * alpha, color: tint.withAlphaComponent(0.65 * alpha).cgColor)
+            ctx.setStrokeColor(NSColor(red: 0.85, green: 0.95, blue: 1.0, alpha: 0.92 * alpha).cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
     }
 
     /// Authentic double-concentric frosted sky-blue & white click ripple rings (matching welcome_extra_2.png).

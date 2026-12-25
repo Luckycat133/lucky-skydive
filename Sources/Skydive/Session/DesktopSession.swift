@@ -68,6 +68,8 @@ public final class DesktopSession {
     public var pausedTasks: [SessionTaskRecord] = []
     public var recentTasks: [SessionTaskRecord] = []
     public var savedNotes: [NoteFileRecord] = []
+    public var learnedKnowledge = LearnedKnowledgeSnapshot()
+    public let adaptiveMemory = AdaptiveMemoryStore()
     public var statusHeadline: String = "Ready"
     public var lastAssistantReply: String = ""
     public var noticeMessage: String?
@@ -109,10 +111,16 @@ public final class DesktopSession {
     let axInspector = UIElementTreeInspector()
     let guardianClient = GuardianDecisionClient()
     let localASRClient = LocalQwenASRClient()
-    let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: 850)
+    let appleSpeechRecognizer = AppleOfflineSpeechRecognizer()
+    let utteranceAccumulator = VoiceUtteranceAccumulator(sampleRate: 16_000, silenceCommitMs: LocalVoiceASRSettings.defaultSilenceCommitMs)
     let localSpeaker = LocalVoiceSpeaker()
     let metadataBuilder = PromptMetadataBuilder()
     public let borrowedFocus = BorrowedFocusController()
+    public private(set) var isPushToTalkKeyHeld: Bool = false
+    private var pushToTalkGlobalMonitor: Any?
+    private var pushToTalkLocalMonitor: Any?
+    private var pendingVoiceUtterances: [(pcm: Data, sampleRate: Int, generation: UInt64)] = []
+    private var voiceTranscriptionWorkerTask: Task<Void, Never>?
 
     var taskStore: TaskStore?
     var visionClient: VisionTurnClient?
@@ -160,6 +168,7 @@ public final class DesktopSession {
 
         self.taskStore = try? TaskStore()
         wireSubsystems()
+        VisualTextSnapper.warmUpAsync()
         Task {
             if let recovered = try? await taskStore?.recoverInterruptedTasks(), recovered > 0 {
                 self.log.append(
@@ -191,7 +200,72 @@ public final class DesktopSession {
         drawingOverlay.rasterSpeedMultiplier = preferences.drawingSpeedMultiplier
         cursorOverlay.treatment = preferences.cursorTreatment
         audioEngine.meter.updatePreset(preferences.blossomTiming)
-        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
+        audioEngine.meter.setSpeechThreshold(preferences.localVoiceASR.vadSpeechThreshold)
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
+        localSpeaker.configureNeuralTTS(
+            baseURL: preferences.localVoiceASR.ttsBaseURL,
+            model: preferences.localVoiceASR.ttsModel,
+            voice: preferences.localVoiceASR.ttsVoice
+        )
+        updatePushToTalkMonitors()
+    }
+
+    private func updatePushToTalkMonitors() {
+        let shouldMonitor = preferences.localVoiceASR.enabled && preferences.localVoiceASR.pushToTalkEnabled
+        if shouldMonitor {
+            guard pushToTalkGlobalMonitor == nil else { return }
+            let handler: @MainActor (NSEvent) -> Void = { [weak self] event in
+                self?.handlePushToTalkFlagsChanged(event)
+            }
+            pushToTalkGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
+                Task { @MainActor in handler(event) }
+            }
+            pushToTalkLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
+                Task { @MainActor in handler(event) }
+                return event
+            }
+        } else {
+            if let g = pushToTalkGlobalMonitor { NSEvent.removeMonitor(g); pushToTalkGlobalMonitor = nil }
+            if let l = pushToTalkLocalMonitor { NSEvent.removeMonitor(l); pushToTalkLocalMonitor = nil }
+            isPushToTalkKeyHeld = false
+        }
+    }
+
+    private func handlePushToTalkFlagsChanged(_ event: NSEvent) {
+        // Right Option key (`kVK_RightOption` = 61) for Hold-to-Talk without conflicting with Left Option shortcuts
+        guard event.keyCode == 61 else { return }
+        let optionDown = event.modifierFlags.contains(.option)
+        if optionDown && !isPushToTalkKeyHeld {
+            isPushToTalkKeyHeld = true
+            localSpeaker.stop()
+            if !isVoiceActive {
+                startLocalQwenVoiceMode()
+            } else {
+                utteranceAccumulator.reset()
+            }
+        } else if !optionDown && isPushToTalkKeyHeld {
+            isPushToTalkKeyHeld = false
+            if isVoiceActive && isLocalVoiceMode, let flushed = utteranceAccumulator.flushIfSpeech() {
+                enqueueLocalVoiceUtterance(pcm: flushed, sampleRate: 16_000, generation: localVoiceGeneration)
+            }
+        }
+    }
+
+    func enqueueLocalVoiceUtterance(pcm: Data, sampleRate: Int, generation: UInt64) {
+        pendingVoiceUtterances.append((pcm, sampleRate, generation))
+        guard voiceTranscriptionWorkerTask == nil else { return }
+        voiceTranscriptionWorkerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.voiceTranscriptionWorkerTask = nil }
+            while !self.pendingVoiceUtterances.isEmpty {
+                let next = self.pendingVoiceUtterances.removeFirst()
+                await self.handleLocalVoiceUtterance(
+                    next.pcm,
+                    sampleRate: next.sampleRate,
+                    capturedVoiceGeneration: next.generation
+                )
+            }
+        }
     }
 
     private func wireSubsystems() {
@@ -250,34 +324,66 @@ public final class DesktopSession {
             self?.annotationCount = count
         }
 
-        audioEngine.onMeterReading = { [weak self] reading in
+        audioEngine.onCaptureMeterReading = { [weak self] reading, captureGeneration in
             Task { @MainActor in
                 guard let self else { return }
+                // Drop readings from a capture that was stopped or replaced after this one was emitted
+                // (generation 0 is a meter reset, which is always safe to apply).
+                if captureGeneration != 0, !self.audioEngine.isCaptureCurrent(captureGeneration) { return }
+                // The async mic stop runs after stopVoiceMode returns, so late tap readings can still arrive.
+                // Never let them resurrect speaking state (that would defer TTS and barge in on replies).
+                guard self.isVoiceActive else {
+                    self.speechLevel = 0
+                    self.isUserSpeaking = false
+                    return
+                }
                 self.speechLevel = reading.level
                 let wasSpeaking = self.isUserSpeaking
                 self.isUserSpeaking = reading.isSpeaking
                 if !wasSpeaking && reading.isSpeaking {
+                    // Instant barge-in: user started speaking -> silence Skydive immediately and never talk over them
                     self.localSpeaker.stop()
                 }
             }
+        }
+        localSpeaker.shouldDeferSpeaking = { [weak self] in
+            guard let self else { return false }
+            return self.isUserSpeaking
+                || self.utteranceAccumulator.isCurrentlyInSpeech
+                || self.isPushToTalkKeyHeld
+                || self.isTranscribingLocalVoice
         }
         localSpeaker.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
             self.isAssistantSpeaking = speaking
             self.audioEngine.meter.setAssistantSpeaking(speaking)
+            if !speaking && !self.isUserSpeaking && !self.utteranceAccumulator.isCurrentlyInSpeech {
+                // Wipe idle speaker reverb tail ONLY when the user has not already started speaking
+                // (prevents swallowing the user's first words right after Skydive finishes talking).
+                self.utteranceAccumulator.reset()
+            }
         }
-        audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking in
+        audioEngine.onPCM16ChunkWithVAD = { [weak self] chunk, rate, isSpeaking, captureGeneration in
             guard let self else { return }
             Task { @MainActor in
+                // Late audio from a stopped/replaced capture (e.g. a 24kHz realtime session right before a 16kHz
+                // local one) must never reach the new session's accumulator or transceiver.
+                guard self.isVoiceActive, self.audioEngine.isCaptureCurrent(captureGeneration) else { return }
                 if self.isLocalVoiceMode {
-                    guard !self.isTranscribingLocalVoice else { return }
+                    guard rate == 16_000 else { return }
                     let capturedGen = self.localVoiceGeneration
-                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: isSpeaking) {
-                        await self.handleLocalVoiceUtterance(
-                            completedPCM,
-                            sampleRate: rate,
-                            capturedVoiceGeneration: capturedGen
-                        )
+                    let effectiveSpeaking: Bool
+                    if self.preferences.localVoiceASR.pushToTalkEnabled {
+                        effectiveSpeaking = self.isPushToTalkKeyHeld
+                    } else {
+                        effectiveSpeaking = isSpeaking
+                    }
+                    let wasInSpeech = self.utteranceAccumulator.isCurrentlyInSpeech
+                    if let completedPCM = self.utteranceAccumulator.append(pcm16Chunk: chunk, isSpeaking: effectiveSpeaking) {
+                        self.enqueueLocalVoiceUtterance(pcm: completedPCM, sampleRate: rate, generation: capturedGen)
+                    } else if wasInSpeech && !self.utteranceAccumulator.isCurrentlyInSpeech && !effectiveSpeaking {
+                        // Brief noise/non-speech ended without producing an utterance -> safe to flush deferred assistant reply
+                        self.localSpeaker.flushDeferredIfUserSilent()
                     }
                 } else {
                     await self.realtimeTransceiver?.sendMicrophonePCM16(chunk, sampleRate: rate)
@@ -314,6 +420,11 @@ public final class DesktopSession {
         }
         physicalMonitor.onPacingTab = { [weak self] in
             self?.continuePendingClick()
+        }
+        // Runs on the event-tap thread: capture the thread-safe meter, not the main-actor session.
+        let meter = audioEngine.meter
+        physicalMonitor.onPhysicalKeyDown = {
+            meter.notifyPhysicalKeystroke()
         }
 
         agentLink.onStopShortcut = { [weak self] in
@@ -499,7 +610,7 @@ public final class DesktopSession {
         noticeMessage = nil
         pendingIssueRecovery = nil
         if runState != .working {
-            statusHeadline = isVoiceActive ? (isLocalVoiceMode ? "Listening (Qwen3-ASR)…" : "Listening…") : "Ready"
+            statusHeadline = isVoiceActive ? L10n.t("status.listening", lang: preferences.appLanguage) : L10n.t("status.ready", lang: preferences.appLanguage)
         }
         log.append(channel: .system, title: "Started new conversation", detail: "Cleared multi-turn chat history.")
     }
@@ -536,6 +647,8 @@ public final class DesktopSession {
         localSpeaker.stop()
         steeringMailbox.clear()
         pendingRegionCropAttachments.removeAll()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
         activeRunTask?.cancel()
         activeRunTask = nil
         resolveGuardianApproval(false)
@@ -549,6 +662,7 @@ public final class DesktopSession {
 
         if let active = activeTask {
             activeTask = nil
+            lastTaskEndedCleanly = false
             Task {
                 try? await taskStore?.updateTask(id: active.id, state: .paused, completionSummary: reason)
                 await reloadTasksAndNotes()
@@ -557,7 +671,7 @@ public final class DesktopSession {
 
         if isVoiceActive {
             runState = .listening
-            statusHeadline = isLocalVoiceMode ? "Listening (Qwen3-ASR)…" : "Listening…"
+            statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
         } else {
             runState = .idle
             statusHeadline = reason

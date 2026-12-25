@@ -142,14 +142,27 @@ extension DesktopSession {
                     runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary()
                 )
 
-                try self.audioEngine.start(targetSampleRate: profile.provider.audioSampleRate)
+                // Voice may have been stopped (or restarted) while the screen capture was starting.
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
+                // Audio startup runs off the main actor. If this start goes stale while it runs, whoever made it
+                // stale (stopVoiceMode / a new start) already queued its own stop or start after this one.
+                try await self.audioEngine.startAsync(
+                    targetSampleRate: profile.provider.audioSampleRate,
+                    enableVoiceProcessing: self.preferences.localVoiceASR.enableVoiceProcessing
+                )
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
                 try await transceiver.connect(systemPrompt: systemPrompt, pictureSize: frame.primaryViewportSize) { [weak self] event in
                     Task { @MainActor in
-                        self?.handleRealtimeEvent(event)
+                        // Drop late events from a stopped/replaced session (they could otherwise touch the
+                        // audio engine while a new session's mic is still starting).
+                        guard let self, self.realtimeTransceiver === transceiver else { return }
+                        self.handleRealtimeEvent(event)
                     }
                 }
             } catch {
+                guard self.isRealtimeVoiceStartCurrent(transceiver) else { return }
                 self.stopVoiceMode(playSound: false)
+                self.pendingIssueRecovery = nil
                 self.noticeMessage = "Couldn’t start voice: \(error.localizedDescription)"
                 self.runState = .error
                 self.log.append(channel: .error, title: "Voice startup failed", detail: error.localizedDescription)
@@ -157,58 +170,88 @@ extension DesktopSession {
         }
     }
 
+    /// True while `transceiver`'s realtime voice start is still the active one (not stopped or replaced).
+    private func isRealtimeVoiceStartCurrent(_ transceiver: RealtimeVoiceTransceiver) -> Bool {
+        isVoiceActive && !isLocalVoiceMode && realtimeTransceiver === transceiver
+    }
+
+    /// True while the local voice start with `generation` is still the active one (not stopped or replaced).
+    private func isLocalVoiceStartCurrent(_ generation: UInt64) -> Bool {
+        localVoiceGeneration == generation && isVoiceActive && isLocalVoiceMode
+    }
+
     func startLocalQwenVoiceMode() {
         localVoiceGeneration &+= 1
         let generation = localVoiceGeneration
         let wasWorking = (runState == .working)
+        // Play before the mic opens so the chime isn't picked up as speech.
         sounds.play(.voiceStart)
         utteranceAccumulator.reset()
-        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMilliseconds)
+        utteranceAccumulator.updateSilenceCommitMs(preferences.localVoiceASR.silenceCommitMs)
         isVoiceActive = true
         isLocalVoiceMode = true
         isTranscribingLocalVoice = false
         if !wasWorking {
-            runState = .listening
-            statusHeadline = "Listening (Qwen3-ASR)…"
+            // Show the capsule right away; the mic can take seconds to open (e.g. Bluetooth HFP).
+            runState = .connecting
+            statusHeadline = "Starting microphone…"
             glassForm = .collapsed
             desktopInput.resetCancellation()
         }
         noticeMessage = nil
 
-        do {
-            try audioEngine.start(targetSampleRate: 16_000, enablePlayback: false)
-            log.append(
-                channel: .system,
-                title: "Local Qwen3-ASR voice listening",
-                detail: "Endpoint: \(preferences.localVoiceASR.baseURL) (\(preferences.localVoiceASR.model)) → \(preferences.activeProfile.model)"
-            )
-        } catch {
-            stopVoiceMode(playSound: false)
-            noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
-            if !wasWorking {
-                runState = .error
-            }
-            log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
-            return
-        }
-
-        // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
         let asrSettings = preferences.localVoiceASR
+        let activeModelName = preferences.activeProfile.model
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Voice may have been stopped before this task ran; checking and enqueueing must stay in one
+            // synchronous step. If the start goes stale later, whoever made it stale queues its own stop/start.
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
+            do {
+                try await self.audioEngine.startAsync(
+                    targetSampleRate: 16_000,
+                    enablePlayback: false,
+                    enableVoiceProcessing: asrSettings.enableVoiceProcessing
+                )
+            } catch {
+                guard self.isLocalVoiceStartCurrent(generation) else { return }
+                self.stopVoiceMode(playSound: false)
+                // Drop any older task-failure recovery so the notice shows a single, unambiguous Retry.
+                self.pendingIssueRecovery = nil
+                self.noticeMessage = "Couldn’t start microphone: \(error.localizedDescription)"
+                if self.runState != .working {
+                    self.runState = .error
+                }
+                self.log.append(channel: .error, title: "Local voice startup failed", detail: error.localizedDescription)
+                return
+            }
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
+
+            if self.runState == .connecting {
+                self.runState = .listening
+                self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
+            }
+            let vpioLabel = self.audioEngine.isVoiceProcessingActive ? " · Apple Voice Isolation ON" : ""
+            self.log.append(
+                channel: .system,
+                title: "Local Qwen3-ASR voice listening",
+                detail: "Endpoint: \(asrSettings.baseURL) (\(asrSettings.model)) → \(activeModelName)\(vpioLabel)"
+            )
+
+            // Proactively verify / auto-start local Qwen3-ASR server so transcription never fails silently after speaking.
             let quickHealth = await self.localASRClient.checkHealth(baseURL: asrSettings.baseURL)
             guard !quickHealth.isReachable else { return }
-            guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+            guard self.isLocalVoiceStartCurrent(generation) else { return }
 
             if asrSettings.autoStartLocalServer {
                 if self.runState != .working {
                     self.statusHeadline = "Starting Qwen3-ASR…"
                 }
                 let warmed = await self.localASRClient.ensureServerReady(settings: asrSettings)
-                guard self.localVoiceGeneration == generation, self.isVoiceActive, self.isLocalVoiceMode else { return }
+                guard self.isLocalVoiceStartCurrent(generation) else { return }
                 if warmed.isReachable {
                     if self.runState != .working && !self.isTranscribingLocalVoice {
-                        self.statusHeadline = "Listening (Qwen3-ASR)…"
+                        self.statusHeadline = L10n.t("status.listening", lang: self.preferences.appLanguage)
                     }
                     self.log.append(channel: .system, title: "Qwen3-ASR ready", detail: warmed.detail)
                 } else {
@@ -241,6 +284,71 @@ extension DesktopSession {
         )
     }
 
+    /// Applies speaker-echo rejection and optional wake-word gating before submitting a local voice transcript.
+    func commitFilteredLocalVoiceTranscript(_ rawTranscript: String, priorHeadline: String) {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        func restoreIdleHeadline() {
+            if isVoiceActive && runState != .working {
+                statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
+            } else if runState == .working {
+                statusHeadline = priorHeadline
+            }
+            // No new command was accepted (noise/echo/filler) -> flush any deferred reply once user is silent
+            localSpeaker.flushDeferredIfUserSilent()
+        }
+        guard !trimmed.isEmpty else {
+            restoreIdleHeadline()
+            return
+        }
+
+        let secondsSinceTTS = localSpeaker.isSpeaking
+            ? 0
+            : Date().timeIntervalSince(localSpeaker.lastSpokeAt)
+        if LocalVoiceCommitPolicy.isLikelySelfEcho(
+            transcript: trimmed,
+            lastAssistantSpokenText: localSpeaker.lastSpokenText,
+            secondsSinceAssistantSpoke: secondsSinceTTS
+        ) {
+            log.append(
+                channel: .system,
+                title: "Ignored speaker echo",
+                detail: "Filtered recent TTS playback: “\(trimmed)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
+        let expectingConfirmation = pendingGuardianAssessment != nil
+            || Date().timeIntervalSince(lastAssistantAskedQuestionAt) < 20
+        if LocalVoiceCommitPolicy.isMeaninglessVoiceFiller(trimmed, expectingConfirmation: expectingConfirmation) {
+            log.append(
+                channel: .system,
+                title: "Ignored short voice filler / silence hallucination",
+                detail: "Filtered non-command utterance: “\(trimmed)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
+        let wakeWord = preferences.localVoiceASR.wakeWord
+        guard let filtered = LocalVoiceCommitPolicy.applyWakeWordFilter(
+            transcript: trimmed,
+            wakeWord: wakeWord,
+            isWorking: runState == .working
+        ) else {
+            log.append(
+                channel: .system,
+                title: "Ignored background voice (wake word required)",
+                detail: "Heard “\(trimmed)” without wake word “\(wakeWord)”"
+            )
+            restoreIdleHeadline()
+            return
+        }
+
+        log.append(channel: .user, title: "🎙️ \(filtered)")
+        submitPrompt(filtered, source: .voice)
+    }
+
     func handleLocalVoiceUtterance(
         _ pcm16Data: Data,
         sampleRate: Int,
@@ -249,21 +357,44 @@ extension DesktopSession {
     ) async {
         guard !pcm16Data.isEmpty else { return }
         let capturedGen = capturedVoiceGeneration ?? localVoiceGeneration
+        let activeTranscriptionGen = localVoiceGeneration
         let isManualFlush = manualFlushTeardownGeneration != nil
         let priorHeadline = statusHeadline
         isTranscribingLocalVoice = true
         if runState != .working {
-            statusHeadline = "Transcribing voice (Qwen3-ASR)…"
+            statusHeadline = L10n.t("status.transcribing", lang: preferences.appLanguage)
         }
-        defer { isTranscribingLocalVoice = false }
+        // Speculative parallel screen-capture warmup: start capture while Qwen3-ASR transcribes (~200ms)
+        // so the live screenshot is already hot in memory the millisecond ASR returns.
+        if screenCapture.currentLatestFrame == nil {
+            let warmupCfg = preferences.captureSettings
+            Task { @MainActor [weak self] in
+                guard let self, self.screenCapture.currentLatestFrame == nil else { return }
+                try? await self.screenCapture.start(settings: warmupCfg)
+            }
+        }
+        defer {
+            if localVoiceGeneration == activeTranscriptionGen {
+                isTranscribingLocalVoice = false
+            }
+        }
 
         do {
-            let transcript = try await localASRClient.transcribe(
+            let learnedHotwords = await adaptiveMemory.topHotwords(limit: 18)
+            let asrContextPrompt = LocalVoiceCommitPolicy.buildASRContextPrompt(
+                runningAppsSummary: MacAppFocusController.runningGUIAppsPromptSummary(),
+                activeWindowTitle: FocusTracker.captureCurrentFocus()?.windowTitle,
+                activeModelName: preferences.activeProfile.model,
+                learnedHotwords: learnedHotwords
+            )
+            let rawTranscript = try await localASRClient.transcribe(
                 pcm16Data: pcm16Data,
                 sampleRate: sampleRate,
                 settings: preferences.localVoiceASR,
-                contextPrompt: ""
+                contextPrompt: asrContextPrompt,
+                apiKey: preferences.sttAPIKey()
             )
+            let transcript = await adaptiveMemory.applyASRCorrections(to: rawTranscript)
             let teardownValid = manualFlushTeardownGeneration.map {
                 teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
             } ?? true
@@ -277,16 +408,10 @@ extension DesktopSession {
             ) else {
                 return
             }
-            guard !transcript.isEmpty else {
-                if isVoiceActive && runState != .working {
-                    statusHeadline = "Listening (Qwen3-ASR)…"
-                } else if runState == .working {
-                    statusHeadline = priorHeadline
-                }
-                return
+            if localVoiceGeneration == activeTranscriptionGen {
+                isTranscribingLocalVoice = false
             }
-            log.append(channel: .user, title: "🎙️ \(transcript)")
-            submitPrompt(transcript, source: .voice)
+            commitFilteredLocalVoiceTranscript(transcript, priorHeadline: priorHeadline)
         } catch {
             let teardownValid = manualFlushTeardownGeneration.map {
                 teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
@@ -301,10 +426,99 @@ extension DesktopSession {
             ) else {
                 return
             }
+
+            var appleSpeechAuthorized = false
+            if preferences.localVoiceASR.allowAppleOfflineFallback {
+                if AppleOfflineSpeechRecognizer.authorizationStatus() == .notDetermined {
+                    appleSpeechAuthorized = await AppleOfflineSpeechRecognizer.requestAuthorizationIfNeeded()
+                    let postAuthTeardownValid = manualFlushTeardownGeneration.map {
+                        teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
+                    } ?? true
+                    guard Self.shouldCommitLocalVoiceTranscript(
+                        isVoiceActive: isVoiceActive,
+                        isLocalVoiceMode: isLocalVoiceMode,
+                        currentVoiceGeneration: localVoiceGeneration,
+                        capturedVoiceGeneration: capturedGen,
+                        isManualFlush: isManualFlush,
+                        teardownStillValid: postAuthTeardownValid
+                    ) else {
+                        return
+                    }
+                } else {
+                    appleSpeechAuthorized = AppleOfflineSpeechRecognizer.isAuthorized()
+                }
+            }
+
+            if preferences.localVoiceASR.allowAppleOfflineFallback && appleSpeechAuthorized {
+                if runState != .working {
+                    statusHeadline = L10n.t("status.transcribing", lang: preferences.appLanguage)
+                }
+                let wavData = WAVAudioEncoder.encodePCM16Mono(pcm16Data, sampleRate: sampleRate)
+                do {
+                    let fallbackTranscript = try await appleSpeechRecognizer.transcribe(
+                        wavData: wavData,
+                        language: preferences.localVoiceASR.language
+                    )
+                    let postFallbackTeardownValid = manualFlushTeardownGeneration.map {
+                        teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
+                    } ?? true
+                    guard Self.shouldCommitLocalVoiceTranscript(
+                        isVoiceActive: isVoiceActive,
+                        isLocalVoiceMode: isLocalVoiceMode,
+                        currentVoiceGeneration: localVoiceGeneration,
+                        capturedVoiceGeneration: capturedGen,
+                        isManualFlush: isManualFlush,
+                        teardownStillValid: postFallbackTeardownValid
+                    ) else {
+                        return
+                    }
+                    log.append(
+                        channel: .system,
+                        title: "Qwen3-ASR unavailable — fell back to Apple On-Device Speech",
+                        detail: "Primary error: \(error.localizedDescription)"
+                    )
+                    let rawFallback = fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = await adaptiveMemory.applyASRCorrections(to: rawFallback)
+                    if localVoiceGeneration == activeTranscriptionGen {
+                        isTranscribingLocalVoice = false
+                    }
+                    commitFilteredLocalVoiceTranscript(trimmed, priorHeadline: priorHeadline)
+                    return
+                } catch let fallbackError {
+                    let catchTeardownValid = manualFlushTeardownGeneration.map {
+                        teardownGuard.shouldExecuteTeardown(forCapturedGeneration: $0)
+                    } ?? true
+                    guard Self.shouldCommitLocalVoiceTranscript(
+                        isVoiceActive: isVoiceActive,
+                        isLocalVoiceMode: isLocalVoiceMode,
+                        currentVoiceGeneration: localVoiceGeneration,
+                        capturedVoiceGeneration: capturedGen,
+                        isManualFlush: isManualFlush,
+                        teardownStillValid: catchTeardownValid
+                    ) else {
+                        return
+                    }
+                    if !(fallbackError is CancellationError) {
+                        noticeMessage = fallbackError.localizedDescription
+                        log.append(
+                            channel: .error,
+                            title: "Qwen3-ASR & Apple Speech fallback failed",
+                            detail: "Qwen3-ASR: \(error.localizedDescription) · Apple Speech: \(fallbackError.localizedDescription)"
+                        )
+                    }
+                    if isVoiceActive && runState != .working {
+                        statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
+                    } else if runState == .working {
+                        statusHeadline = priorHeadline
+                    }
+                    return
+                }
+            }
+
             noticeMessage = error.localizedDescription
             log.append(channel: .error, title: "Qwen3-ASR transcription failed", detail: error.localizedDescription)
             if isVoiceActive && runState != .working {
-                statusHeadline = "Listening (Qwen3-ASR)…"
+                statusHeadline = L10n.t("status.listening", lang: preferences.appLanguage)
             } else if runState == .working {
                 statusHeadline = priorHeadline
             }
@@ -326,7 +540,7 @@ extension DesktopSession {
         isUserSpeaking = false
         utteranceAccumulator.reset()
         localSpeaker.stop()
-        audioEngine.stop()
+        audioEngine.stopAsync()
         if !isTaskRunning {
             cursorOverlay.hide()
             cursorOverlay.restoreSystemCursorIfNeeded()
@@ -504,6 +718,99 @@ extension DesktopSession {
         voiceToolWorkerID = nil
         isExecutingVoiceTool = false
         refreshAgentActing()
+    }
+
+    /// Decoupled dual-track voice companion ("talk while working"):
+    /// Sends a lightweight image-free, tool-free turn (~1s) so Skydive answers status questions or
+    /// chit-chat aloud immediately WITHOUT pausing the background vision/CUA execution loop, and
+    /// routes genuine course-corrections / stops cleanly.
+    func launchMidRunVoiceCompanion(utterance text: String, attachments: [ComposerAttachment]) {
+        activeVoiceCompanionTask?.cancel()
+        let profile = preferences.activeProfile
+        let apiKey = preferences.apiKey(for: profile.id)
+        let goal = currentGoalPrompt
+        let activeApp = latestAXAppContext
+        let recent = Array(recentExecutedActionsForVoice.suffix(4))
+        let headline = statusHeadline
+        let speakAllowed = preferences.localVoiceASR.speakReplies
+
+        activeVoiceCompanionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let decision: VisionTurnClient.VoiceCompanionDecision
+            do {
+                decision = try await VisionTurnClient.sendLightweightVoiceCompanionTurn(
+                    profile: profile,
+                    apiKey: apiKey,
+                    userUtterance: text,
+                    goal: goal,
+                    activeApp: activeApp,
+                    recentSteps: recent,
+                    currentHeadline: headline
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Clean deterministic fallback if companion endpoint is slow/unreachable
+                let fallbackIntent = LocalVoiceCommitPolicy.classifyMidRunVoiceIntent(text)
+                switch fallbackIntent {
+                case .hardStop:
+                    decision = .init(action: .stop, spokenReply: "")
+                case .redirectCorrection:
+                    decision = .init(action: .preempt, spokenReply: "")
+                case .statusQuestion:
+                    decision = .init(action: .chat, spokenReply: "")
+                case .additiveFollowUp:
+                    decision = .init(action: .steer, spokenReply: "")
+                }
+            }
+            guard !Task.isCancelled, self.runState == .working else { return }
+
+            if !decision.spokenReply.isEmpty {
+                self.lastAssistantReply = decision.spokenReply
+                self.log.append(
+                    channel: .assistant,
+                    title: "💬 [\(decision.action.rawValue)] \(decision.spokenReply)"
+                )
+                if speakAllowed && self.isVoiceActive {
+                    self.localSpeaker.enqueue(decision.spokenReply)
+                }
+            }
+
+            switch decision.action {
+            case .chat:
+                // Background worker keeps running completely undisturbed!
+                if !decision.spokenReply.isEmpty {
+                    self.noticeMessage = nil
+                } else {
+                    self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                }
+
+            case .steer:
+                self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                if self.currentGoalPrompt.isEmpty {
+                    self.currentGoalPrompt = text
+                } else {
+                    self.currentGoalPrompt += "\nAdditional user instruction: \(text)"
+                }
+                self.noticeMessage = "\(L10n.t("status.queuedNext", lang: self.preferences.appLanguage)) \(String(text.prefix(40)))"
+
+            case .preempt:
+                self.steeringMailbox.enqueue(text, source: .voice, attachments: attachments)
+                self.interruptedForLiveSteering = true
+                self.desktopInput.cancelAndReleaseAll()
+                self.activeTurnTask?.cancel()
+                if self.currentGoalPrompt.isEmpty {
+                    self.currentGoalPrompt = text
+                } else {
+                    self.currentGoalPrompt += "\nLive user correction: \(text)"
+                }
+                self.statusHeadline = "\(L10n.t("status.steering", lang: self.preferences.appLanguage)) \(String(text.prefix(48)))"
+                self.noticeMessage = self.steeringMailbox.queueReminderText() ?? L10n.t("status.redirecting", lang: self.preferences.appLanguage)
+
+            case .stop:
+                self.stopCurrentTaskKeepVoice(reason: "Stopped by voice: \(text)")
+                self.noticeMessage = "Stopped — still listening."
+            }
+        }
     }
 
     func resumeVoiceToolsAfterUserTurn() {

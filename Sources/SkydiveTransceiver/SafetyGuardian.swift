@@ -217,10 +217,21 @@ public enum SafetyGuardian {
     public static func isMutatingAction(_ action: DesktopAction) -> Bool {
         switch action {
         case .move, .scroll, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .inspectRegion:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .focusApp, .manageWindow, .inspectRegion,
+             .listWindows, .captureScope, .listMenus:
             return false
-        case .click, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .confirm:
+        case .clipboard(let op):
+            switch op {
+            case .read: return false
+            case .write: return true
+            }
+        case .openURL:
             return true
+        case .click, .clickElement, .clickLabel, .drag, .press, .holdKey, .holdMouse, .hotkey, .symbolicHotKey, .text, .typeInto, .invokeMenu, .confirm,
+             .selectWindow, .setValue, .setWindowFrame, .clickZoom:
+            return true
+        case .manageApp(_, let op):
+            return op != .focus
         }
     }
 
@@ -297,8 +308,46 @@ public enum SafetyGuardian {
         // Passive & annotation commands are always safe
         switch action {
         case .move, .sleep, .release, .draw, .ink, .clearAnnotations,
-             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay:
+             .cancelConfirmation, .task, .vfs, .stop, .switchDisplay, .manageWindow,
+             .listWindows, .captureScope, .listMenus:
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive action")
+        case .openURL(let rawURL, _):
+            guard let parsed = URL(string: rawURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                return GuardianAssessment(
+                    verdict: .blocked,
+                    actionSummary: summary,
+                    reason: "Only http:// and https:// URLs with a valid host are allowed in open_url.",
+                    riskCategory: "unsafe_url_scheme"
+                )
+            }
+            return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Safe web URL navigation")
+        case .clipboard(let op):
+            switch op {
+            case .read:
+                if focus?.isSecureInputEnabled == true || strictness == .strict {
+                    return GuardianAssessment(
+                        verdict: .requiresApproval,
+                        actionSummary: summary,
+                        reason: "Reading the clipboard requires approval in strict mode or during Secure Input.",
+                        riskCategory: "clipboard_privacy"
+                    )
+                }
+                return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Clipboard read")
+            case .write(let text):
+                let lower = text.lowercased()
+                if let hit = destructivePatterns.first(where: { lower.contains($0) }) {
+                    return GuardianAssessment(
+                        verdict: .requiresApproval,
+                        actionSummary: summary,
+                        reason: "Clipboard write contains potentially destructive pattern \"\(hit)\".",
+                        riskCategory: "destructive_command"
+                    )
+                }
+                return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Clipboard write")
+            }
         case .focusApp(let appName):
             if strictness == .strict {
                 let lower = appName.lowercased()
@@ -313,6 +362,19 @@ public enum SafetyGuardian {
                 }
             }
             return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive app switch")
+        case .manageApp(let appName, let op):
+            if op == .focus {
+                return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Non-destructive app switch")
+            }
+            if strictness == .strict {
+                return GuardianAssessment(
+                    verdict: .requiresApproval,
+                    actionSummary: summary,
+                    reason: "Strict safety mode requires confirmation before \(op.rawValue)ing \"\(appName)\".",
+                    riskCategory: "app_lifecycle"
+                )
+            }
+            return GuardianAssessment(verdict: .allowed, actionSummary: summary, reason: "Graceful app \(op.rawValue)")
         default:
             break
         }

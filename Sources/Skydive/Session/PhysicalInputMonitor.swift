@@ -16,6 +16,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var onDoubleEscape: (() -> Void)?
     public var onPhysicalInterruption: ((String) -> Void)?
     public var onPacingTab: (() -> Void)?
+    /// Called on the event-tap thread for every real (non-synthetic, non-autorepeat) physical keyDown.
+    public var onPhysicalKeyDown: (@Sendable () -> Void)?
 
     public var isAgentOperating: Bool {
         get { lock.withLock { _isAgentOperating } }
@@ -57,6 +59,8 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private var _tabSwallowGeneration: UInt64 = 0
     private var lastEscapeTime: TimeInterval = 0
     private var lastPhysicalPointerPoint: CGPoint?
+    private var lastSyntheticMouseTime: TimeInterval = 0
+    private var lastSyntheticMousePoint: CGPoint?
     private var lastPacingTabTimestamp: CGEventTimestamp = 0
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -229,13 +233,30 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
             return
         }
 
-        // Ignore Skydive's own synthetic CGEvent actions
+        // Ignore Skydive's own synthetic CGEvent actions, while keeping `lastPhysicalPointerPoint`
+        // synchronized with the agent's cursor position so a subsequent coalesced WindowServer
+        // `mouseMoved` event never looks like a giant physical jump by the user.
         if event.getIntegerValueField(.eventSourceUserData) == DesktopInput.syntheticEventUserData {
+            if type == .mouseMoved || type == .leftMouseDown || type == .rightMouseDown ||
+                type == .leftMouseUp || type == .rightMouseUp ||
+                type == .leftMouseDragged || type == .rightMouseDragged {
+                let loc = event.location
+                let now = ProcessInfo.processInfo.systemUptime
+                lock.withLock {
+                    lastPhysicalPointerPoint = loc
+                    lastSyntheticMousePoint = loc
+                    lastSyntheticMouseTime = now
+                }
+            }
             return
         }
 
         switch type {
         case .keyDown:
+            // Held-key autorepeat makes no click sound; ignoring it keeps VAD usable while a key is held.
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                onPhysicalKeyDown?()
+            }
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             if keyCode == kVK_Escape {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -269,7 +290,23 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
                 return
             }
             let pt = event.location
+            let deltaX = event.getIntegerValueField(.mouseEventDeltaX)
+            let deltaY = event.getIntegerValueField(.mouseEventDeltaY)
+            let now = ProcessInfo.processInfo.systemUptime
             let movedSignificantly = lock.withLock { () -> Bool in
+                // WindowServer frequently emits a coalesced zero-delta mouseMoved echo immediately
+                // after synthetic CGEvent cursor moves; absorb it without falsely tripping takeover.
+                if deltaX == 0 && deltaY == 0,
+                   now - lastSyntheticMouseTime < 0.25 {
+                    lastPhysicalPointerPoint = pt
+                    return false
+                }
+                if let synthPt = lastSyntheticMousePoint,
+                   now - lastSyntheticMouseTime < 0.25,
+                   hypot(pt.x - synthPt.x, pt.y - synthPt.y) <= 24.0 {
+                    lastPhysicalPointerPoint = pt
+                    return false
+                }
                 defer { lastPhysicalPointerPoint = pt }
                 guard let prev = lastPhysicalPointerPoint else { return false }
                 return hypot(pt.x - prev.x, pt.y - prev.y) > 18.0

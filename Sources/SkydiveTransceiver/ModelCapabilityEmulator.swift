@@ -226,6 +226,10 @@ public enum ModelCapabilityEmulator {
             return .move(point: scale(pt), speed: speed)
         case .click(let btn, let count, let maybePt):
             return .click(button: btn, count: count, point: maybePt.map(scale))
+        case .clickLabel(let text, let maybePt, let btn, let count):
+            return .clickLabel(text: text, nearPoint: maybePt.map(scale), button: btn, count: count)
+        case .typeInto(let target, let maybePt, let text, let submit):
+            return .typeInto(targetText: target, nearPoint: maybePt.map(scale), text: text, submit: submit)
         case .drag(let from, let to, let waypoints, let btn, let speed):
             let allPts = [from, to] + waypoints
             guard allUnitNormalized(allPts) else { return action }
@@ -265,6 +269,75 @@ public enum ModelCapabilityEmulator {
         }
     }
 
+    /// Coordinate space spoken by the vision model:
+    /// - `.norm1000` (`0..1000` normalized grid, Freefall / Gemini / Qwen-VL native post-training space)
+    /// - `.pixels` (raw picture pixels, default for Claude / GPT)
+    public enum ModelCoordinateSpace: String, Equatable, Sendable {
+        case pixels
+        case norm1000
+    }
+
+    /// Auto-selects the model's native grounding coordinate space so Gemini & Qwen-VL models
+    /// never suffer 16:9 vertical stretch drift when estimating coordinates.
+    public static func preferredCoordinateSpace(forModel model: String) -> ModelCoordinateSpace {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("gemini") || lower.contains("qwen") {
+            return .norm1000
+        }
+        return .pixels
+    }
+
+    /// Converts coordinates emitted in the `0..1000` normalized grid (`[0, 999]` → `[0, size-1]`)
+    /// into exact picture pixels before passing to `DesktopInput` or `VisualTextSnapper`.
+    public static func convertFromNorm1000(
+        action: DesktopAction,
+        pictureSize: CGSize
+    ) -> DesktopAction {
+        guard pictureSize.width >= 100, pictureSize.height >= 100 else { return action }
+        func mapPt(_ pt: CGPoint) -> CGPoint {
+            // If model emitted 0..1 fractional coords, adapt those too
+            if pt.x >= 0 && pt.x <= 1.0 && pt.y >= 0 && pt.y <= 1.0 && ((pt.x > 0 && pt.x < 1.0) || (pt.y > 0 && pt.y < 1.0)) {
+                return CGPoint(x: (pt.x * pictureSize.width).rounded(), y: (pt.y * pictureSize.height).rounded())
+            }
+            let cx = min(999.0, max(0.0, pt.x)) / 1000.0 * pictureSize.width
+            let cy = min(999.0, max(0.0, pt.y)) / 1000.0 * pictureSize.height
+            return CGPoint(x: min(pictureSize.width - 1, max(0, cx)).rounded(),
+                           y: min(pictureSize.height - 1, max(0, cy)).rounded())
+        }
+        switch action {
+        case .move(let pt, let speed):
+            return .move(point: mapPt(pt), speed: speed)
+        case .click(let btn, let count, let maybePt):
+            return .click(button: btn, count: count, point: maybePt.map(mapPt))
+        case .clickLabel(let text, let maybePt, let btn, let count):
+            return .clickLabel(text: text, nearPoint: maybePt.map(mapPt), button: btn, count: count)
+        case .typeInto(let target, let maybePt, let text, let submit):
+            return .typeInto(targetText: target, nearPoint: maybePt.map(mapPt), text: text, submit: submit)
+        case .drag(let from, let to, let waypoints, let btn, let speed):
+            return .drag(from: mapPt(from), to: mapPt(to), waypoints: waypoints.map(mapPt), button: btn, speed: speed)
+        case .scroll(let dy, let dx, let maybeAt):
+            return .scroll(deltaY: dy, deltaX: dx, at: maybeAt.map(mapPt))
+        case .confirm(let ms, let pt, let desc):
+            return .confirm(milliseconds: ms, point: mapPt(pt), description: desc)
+        case .draw(var drawing):
+            drawing.points = drawing.points.map(mapPt)
+            if let r = drawing.radius, r > 0 {
+                drawing.radius = (min(1000.0, r) / 1000.0 * min(pictureSize.width, pictureSize.height)).rounded()
+            }
+            return .draw(drawing)
+        case .ink(var stroke):
+            stroke.points = stroke.points.map(mapPt)
+            return .ink(stroke)
+        case .inspectRegion(let x, let y, let w, let h):
+            let p = mapPt(CGPoint(x: x, y: y))
+            let pw = max(24, (min(1000.0, max(0, w)) / 1000.0 * pictureSize.width).rounded())
+            let ph = max(24, (min(1000.0, max(0, h)) / 1000.0 * pictureSize.height).rounded())
+            return .inspectRegion(x: p.x, y: p.y, width: pw, height: ph)
+        default:
+            return action
+        }
+    }
+
     /// Strips stray web-gateway citation markers (e.g. `[cite: 1]`, `[cite: 1, 2]`) from assistant
     /// replies before HUD rendering and TTS playback while keeping Markdown links and code indices intact.
     public static func sanitizeDisplayReply(_ text: String) -> String {
@@ -281,5 +354,192 @@ public enum ModelCapabilityEmulator {
             .replacingOccurrences(of: " .", with: ".")
             .replacingOccurrences(of: " 。", with: "。")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Formats attachments for text-only Accessibility fallback mode so image attachments are
+    /// explicitly marked as omitted while text/file attachments remain preserved.
+    public static func formatAttachmentsForTextOnlyModel(_ attachments: [ComposerAttachment]) -> String {
+        guard !attachments.isEmpty else { return "" }
+        return attachments.map { attachment in
+            if attachment.kind == .image {
+                return "[Attached image: \(attachment.displayName) (\(attachment.formattedByteCount)) — omitted in text-only Accessibility mode]"
+            }
+            return VisionTurnClient.formatAttachedFileBlock(for: attachment)
+        }.joined(separator: "\n\n")
+    }
+
+    /// Extracts emulated tool-call payloads from OSS model text outputs, tolerating
+    /// `<tool_call>`, `<function_call>`, `[TOOL_CALL]` tags, nested fenced JSON, trailing
+    /// commas, stringified `arguments`, and `parameters` aliases.
+    public static func extractEmulatedToolCallPayloads(from text: String) -> [(name: String, arguments: [String: Any])] {
+        guard !text.isEmpty else { return [] }
+        let blocks = extractTaggedPayloads(from: text)
+        guard !blocks.isEmpty else { return [] }
+
+        var results: [(name: String, arguments: [String: Any])] = []
+        for rawBlock in blocks {
+            let normalized = stripFencesAndTrailingCommas(rawBlock)
+            guard let data = normalized.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) else {
+                continue
+            }
+            let items: [[String: Any]]
+            if let dict = parsed as? [String: Any] {
+                if let list = dict["tool_calls"] as? [[String: Any]] {
+                    items = list
+                } else {
+                    items = [dict]
+                }
+            } else if let arr = parsed as? [[String: Any]] {
+                items = arr
+            } else {
+                continue
+            }
+
+            for item in items {
+                if let fn = item["function"] as? [String: Any],
+                   let rawName = fn["name"] as? String {
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    let rawArgs = fn["arguments"] ?? fn["parameters"] ?? [:]
+                    results.append((name: name, arguments: decodeEmulatedArguments(rawArgs)))
+                } else if let rawName = (item["name"] as? String) ?? (item["tool"] as? String) {
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    let rawArgs = item["arguments"] ?? item["parameters"] ?? item["args"] ?? item["input"] ?? [:]
+                    results.append((name: name, arguments: decodeEmulatedArguments(rawArgs)))
+                }
+            }
+        }
+        return results
+    }
+
+    public struct TaggedBlock: Sendable {
+        public let fullRange: Range<String.Index>
+        public let innerPayload: String
+
+        public init(fullRange: Range<String.Index>, innerPayload: String) {
+            self.fullRange = fullRange
+            self.innerPayload = innerPayload
+        }
+    }
+
+    /// Scans `<tool_call>...</tool_call>`, `<function_call>...</function_call>`, and
+    /// `[TOOL_CALL]...[/TOOL_CALL]` blocks in document order using linear case-insensitive
+    /// `String.range(of:)` without backtracking regexes.
+    public static func scanTaggedBlocks(in text: String) -> [TaggedBlock] {
+        let tagPairs: [(open: String, close: String)] = [
+            ("<tool_call>", "</tool_call>"),
+            ("<function_call>", "</function_call>"),
+            ("[TOOL_CALL]", "[/TOOL_CALL]")
+        ]
+
+        var blocks: [TaggedBlock] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            var earliestMatch: (openRange: Range<String.Index>, closeTag: String)?
+            for pair in tagPairs {
+                guard let foundOpen = text.range(of: pair.open, options: .caseInsensitive, range: cursor..<text.endIndex) else {
+                    continue
+                }
+                if earliestMatch == nil || foundOpen.lowerBound < earliestMatch!.openRange.lowerBound {
+                    earliestMatch = (foundOpen, pair.close)
+                }
+            }
+
+            guard let match = earliestMatch else { break }
+            if let closeRange = text.range(of: match.closeTag, options: .caseInsensitive, range: match.openRange.upperBound..<text.endIndex) {
+                let payload = String(text[match.openRange.upperBound..<closeRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                blocks.append(TaggedBlock(
+                    fullRange: match.openRange.lowerBound..<closeRange.upperBound,
+                    innerPayload: payload
+                ))
+                cursor = closeRange.upperBound
+            } else {
+                cursor = match.openRange.upperBound
+            }
+        }
+        return blocks
+    }
+
+    private static func extractTaggedPayloads(from text: String) -> [String] {
+        scanTaggedBlocks(in: text)
+            .map(\.innerPayload)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func stripFencesAndTrailingCommas(_ raw: String) -> String {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = candidate.range(of: "```") {
+            let afterOpen = open.upperBound
+            let bodyStart: String.Index
+            if let nl = candidate[afterOpen...].firstIndex(of: "\n") {
+                bodyStart = candidate.index(after: nl)
+            } else {
+                bodyStart = afterOpen
+            }
+            if let close = candidate.range(of: "```", range: bodyStart..<candidate.endIndex) {
+                candidate = String(candidate[bodyStart..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let start = candidate.firstIndex(where: { $0 == "{" || $0 == "[" }),
+           let end = candidate.lastIndex(where: { $0 == "}" || $0 == "]" }),
+           start <= end {
+            candidate = String(candidate[start...end])
+        }
+        return removeTrailingCommasOutsideStrings(candidate)
+    }
+
+    private static func removeTrailingCommasOutsideStrings(_ json: String) -> String {
+        var out = ""
+        out.reserveCapacity(json.count)
+        var inString = false
+        var escaped = false
+        var idx = json.startIndex
+        while idx < json.endIndex {
+            let ch = json[idx]
+            if inString {
+                out.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else if ch == "\"" {
+                inString = true
+                out.append(ch)
+            } else if ch == "," {
+                var lookahead = json.index(after: idx)
+                while lookahead < json.endIndex && json[lookahead].isWhitespace {
+                    lookahead = json.index(after: lookahead)
+                }
+                if lookahead < json.endIndex && (json[lookahead] == "}" || json[lookahead] == "]") {
+                    // Omit trailing comma before closing brace/bracket.
+                } else {
+                    out.append(ch)
+                }
+            } else {
+                out.append(ch)
+            }
+            idx = json.index(after: idx)
+        }
+        return out
+    }
+
+    private static func decodeEmulatedArguments(_ raw: Any) -> [String: Any] {
+        if let dict = raw as? [String: Any] {
+            return dict
+        }
+        if let str = raw as? String {
+            let cleaned = stripFencesAndTrailingCommas(str)
+            if let data = cleaned.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return dict
+            }
+        }
+        return [:]
     }
 }

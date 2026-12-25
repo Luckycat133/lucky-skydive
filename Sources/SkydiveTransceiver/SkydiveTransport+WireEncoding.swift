@@ -6,7 +6,17 @@ import SkydiveSupport
 extension VisionTurnClient {
 // MARK: - OpenAI-Compatible Chat Completions Vision + Tools
 
-func sendOpenAICompatibleTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+func sendOpenAICompatibleTurn(
+    systemPrompt: String,
+    input: ConversationStepInput,
+    onTextDelta: (@Sendable (String) -> Void)? = nil,
+    harnessMode: ExecutionHarnessMode = .standardTools,
+    onLine: (@Sendable (String) -> Void)? = nil,
+    effortOverride: ReasoningEffort? = nil,
+    modelOverride: String? = nil,
+    omitImage: Bool = false,
+    includeAnnotationTools: Bool = false
+) async throws -> ModelTurnResponse {
     let startTs = SessionTimestamp()
     let viewportSize = input.frame.primaryViewportSize
     var activeModel = resolvedOpenAIModel ?? profile.model
@@ -746,7 +756,13 @@ private func pruneOldAnthropicImages() {
 
 // MARK: - Anthropic Messages API Vision + Tools
 
-func sendAnthropicTurn(systemPrompt: String, input: ConversationStepInput) async throws -> ModelTurnResponse {
+func sendAnthropicTurn(
+    systemPrompt: String,
+    input: ConversationStepInput,
+    effortOverride: ReasoningEffort? = nil,
+    omitImage: Bool = false,
+    includeAnnotationTools: Bool = false
+) async throws -> ModelTurnResponse {
     let startTs = SessionTimestamp()
     let viewportSize = input.frame.primaryViewportSize
 

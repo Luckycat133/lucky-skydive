@@ -16,7 +16,7 @@ public final class DraggableApplicationView: NSView, NSDraggingSource {
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let subtitleLabel = NSTextField(labelWithString: "Drag into System Settings")
+    private let subtitleLabel = NSTextField(labelWithString: PermissionSidebarGuide.prefersChineseUI() ? "拖入系统设置列表" : "Drag into System Settings")
     private let directionImageView = NSImageView()
     private let gripImageView = NSImageView()
 
@@ -454,7 +454,7 @@ private struct SystemSettingsAccessoryContentView: View {
                 Spacer(minLength: 4)
 
                 CorePermissionPill(
-                    label: "Screen",
+                    label: PermissionSidebarGuide.prefersChineseUI() ? "录屏" : "Screen",
                     symbol: "rectangle.dashed.badge.record",
                     isGranted: snapshot.screenRecording,
                     isActive: guide.permission == .screenRecording
@@ -463,7 +463,7 @@ private struct SystemSettingsAccessoryContentView: View {
                 }
 
                 CorePermissionPill(
-                    label: "Control",
+                    label: PermissionSidebarGuide.prefersChineseUI() ? "控制" : "Control",
                     symbol: "accessibility",
                     isGranted: snapshot.accessibility,
                     isActive: guide.permission == .accessibility
@@ -484,9 +484,9 @@ private struct SystemSettingsAccessoryContentView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(guide.headlineTitle)
+                    Text(guide.localizedHeadlineTitle)
                         .font(.system(size: 14.5, weight: .bold))
-                    Text(guide.statusSummary)
+                    Text(guide.localizedStatusSummary)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(guide.stage == .granted ? .green : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -498,7 +498,7 @@ private struct SystemSettingsAccessoryContentView: View {
                     Image(systemName: "checkmark.seal.fill")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.green)
-                    Text("Access confirmed — continuing automatically…")
+                    Text(PermissionSidebarGuide.prefersChineseUI() ? "授权已确认 — 正在自动继续…" : "Access confirmed — continuing automatically…")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
@@ -549,14 +549,14 @@ public struct PermissionGuideBackButton: View {
             HStack(spacing: 4) {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 10.5, weight: .bold))
-                Text("Back")
+                Text(PermissionSidebarGuide.prefersChineseUI() ? "返回" : "Back")
                     .font(.system(size: 11.5, weight: .semibold))
             }
         }
         .skydiveSecondaryGlassButton()
         .buttonBorderShape(.capsule)
         .controlSize(.small)
-        .help("Close guide and return to Skydive")
+        .help(PermissionSidebarGuide.prefersChineseUI() ? "关闭引导并返回 Skydive" : "Close guide and return to Skydive")
     }
 }
 
@@ -623,7 +623,7 @@ public struct SidebarInstructions: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            ForEach(guide.steps) { step in
+            ForEach(guide.localizedSteps) { step in
                 HStack(alignment: .top, spacing: 9) {
                     stepBadge(for: step)
 
@@ -666,7 +666,7 @@ public struct SidebarInstructions: View {
                     HStack(spacing: 5) {
                         Image(systemName: "wrench.and.screwdriver")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text(guide.existingEntryRecoveryTitle)
+                        Text(guide.localizedExistingEntryRecoveryTitle)
                             .font(.system(size: 11, weight: .semibold))
                         Spacer(minLength: 4)
                         Image(systemName: guide.showsExistingEntryRecovery ? "chevron.up" : "chevron.down")
@@ -678,21 +678,21 @@ public struct SidebarInstructions: View {
 
                 if guide.showsExistingEntryRecovery {
                     VStack(alignment: .leading, spacing: 7) {
-                        Text(guide.existingEntryRecoveryMessage)
+                        Text(guide.localizedExistingEntryRecoveryMessage)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
                         HStack(spacing: 6) {
                             Button(action: onResetStaleEntry) {
-                                Label("Clear Stale Entry", systemImage: "arrow.counterclockwise")
+                                Label(PermissionSidebarGuide.prefersChineseUI() ? "清除旧签名记录" : "Clear Stale Entry", systemImage: "arrow.counterclockwise")
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .skydiveSecondaryGlassButton()
                             .controlSize(.mini)
 
                             Button(action: onRevealInFinder) {
-                                Label("Reveal App", systemImage: "folder")
+                                Label(PermissionSidebarGuide.prefersChineseUI() ? "在访达中显示" : "Reveal App", systemImage: "folder")
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .skydiveSecondaryGlassButton()
