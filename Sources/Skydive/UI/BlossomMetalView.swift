@@ -218,7 +218,7 @@ final class BlossomHostView: MTKView, MTKViewDelegate {
     var targetSpeech: Float = 0
     var targetOrb: Float = 1
     var showsCenterMark: Float = 1
-    var accentRGBA = SIMD4<Float>(53.0 / 255.0, green: 102.0 / 255.0, blue: 240.0 / 255.0, 1.0)
+    var accentRGBA = SIMD4<Float>(53.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0, 1.0)
     var reactsToPointer = true
 
     private var commandQueue: MTLCommandQueue?
