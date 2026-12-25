@@ -1260,6 +1260,7 @@ public final class DesktopSession {
             var previousClickROIFingerprint: LocalROIFingerprint?
             var lastTurnHadMutatingAction = false
             var consecutiveDoneDeferrals = 0
+            var consecutiveProseNudges = 0
 
             var step = 0
             while !Task.isCancelled {
@@ -1883,7 +1884,31 @@ public final class DesktopSession {
                         continue
                     }
 
-                    let pureTextAnswer = dispatch.executedActions.isEmpty && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
+                    let isPureFirstTurnQA = executedActionSummaries.isEmpty
+                        && dispatch.executedActions.isEmpty
+                        && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
+                    let isMidTaskProseWithoutDone = !executedActionSummaries.isEmpty
+                        && dispatch.executedActions.isEmpty
+                        && !dispatch.shouldStop
+                        && (!dispatch.plainTextLines.isEmpty || !dispatch.spokenLines.isEmpty)
+                    if isMidTaskProseWithoutDone && consecutiveProseNudges < 2 {
+                        consecutiveProseNudges += 1
+                        pendingToolFeedback.append((
+                            "nudge_\(step)",
+                            "continue_execution",
+                            "Do not stop mid-task with advice prose. Emit concrete single-line commands to finish the user's goal right now (or press escape if a tool/mode is stuck), and only emit `done \"summary\"` once the goal is visually complete."
+                        ))
+                        log.append(
+                            channel: .system,
+                            title: "Nudged model to continue executing",
+                            detail: "Mid-task turn returned prose without commands or done — continuing loop (\(consecutiveProseNudges)/2)."
+                        )
+                        continue
+                    }
+                    if !dispatch.executedActions.isEmpty {
+                        consecutiveProseNudges = 0
+                    }
+                    let pureTextAnswer = isPureFirstTurnQA || (isMidTaskProseWithoutDone && consecutiveProseNudges >= 2)
                     // Verification guard: if the model performed a blind, ungrounded raw-pixel click
                     // (not AX/OCR-snapped) AND also emitted `done` in the very same turn, capture a
                     // fresh post-click screenshot to verify the screen actually reacted before trusting `done`
