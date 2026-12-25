@@ -157,12 +157,19 @@ public struct GuardianAssessment: Sendable, Equatable, Identifiable {
 /// Guards against irreversible actions, destructive shell input, and Secure Input / password fields at 0ms latency.
 public enum SafetyGuardian {
     private static let destructivePatterns: [String] = [
-        "rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "diskutil erase",
+        "rm -rf", "rm -fr", "sudo", "mkfs", "dd if=", "diskutil erase",
         "git push --force", "git push -f", "git reset --hard",
         "drop table", "drop database", "truncate table",
         "shutdown", "reboot", "killall", "tccutil reset",
-        "curl ", "wget ", "| sh", "| bash"
+        "curl", "wget", "| sh", "| bash", "| zsh"
     ]
+
+    private static func normalizeForSafetyCheck(_ text: String) -> String {
+        let folded = text.precomposedStringWithCompatibilityMapping.lowercased()
+        return folded.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
 
     private static let sensitiveApps: Set<String> = [
         "com.apple.keychainaccess",
@@ -393,8 +400,8 @@ public enum SafetyGuardian {
 
         // Check destructive text commands
         if case .text(let typed) = action {
-            let lower = typed.lowercased()
-            if let hit = destructivePatterns.first(where: { lower.contains($0) }) {
+            let normalizedTyped = normalizeForSafetyCheck(typed)
+            if let hit = destructivePatterns.first(where: { normalizedTyped.contains($0) }) {
                 return GuardianAssessment(
                     verdict: .requiresApproval,
                     actionSummary: summary,
