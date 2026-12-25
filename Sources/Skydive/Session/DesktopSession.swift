@@ -1265,6 +1265,7 @@ public final class DesktopSession {
             var lastTurnHadMutatingAction = false
             var consecutiveDoneDeferrals = 0
             var consecutiveProseNudges = 0
+            var consecutiveEmptyTurns = 0
 
             var step = 0
             while !Task.isCancelled {
@@ -1912,6 +1913,7 @@ public final class DesktopSession {
                     }
                     if !dispatch.executedActions.isEmpty {
                         consecutiveProseNudges = 0
+                        consecutiveEmptyTurns = 0
                     }
                     let pureTextAnswer = isPureFirstTurnQA || (isMidTaskProseWithoutDone && consecutiveProseNudges >= 2)
                     // Verification guard: if the model performed a blind, ungrounded raw-pixel click
@@ -1987,6 +1989,15 @@ public final class DesktopSession {
                             spokenTailOverride: alreadySpokeSame ? "" : nil
                         )
                         return
+                    }
+
+                    if dispatch.executedActions.isEmpty {
+                        consecutiveEmptyTurns += 1
+                        if consecutiveEmptyTurns >= 3 {
+                            throw SkydiveError.wire("Model returned \(consecutiveEmptyTurns) consecutive empty turns without actions — stopping to prevent runaway loop.")
+                        }
+                        try? await Task.sleep(for: .milliseconds(500))
+                        continue
                     }
 
                     let needsFastSettle = dispatch.executedActions.contains { action in
