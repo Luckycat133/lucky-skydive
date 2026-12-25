@@ -359,8 +359,7 @@ public enum MacAppFocusController {
                 homeApps,
                 URL(fileURLWithPath: "/System/Applications"),
                 URL(fileURLWithPath: "/System/Applications/Utilities"),
-                URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
-                URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications")
+                URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications")
             ]
             var bestMatch: (url: URL, score: Int)?
             for dir in searchDirs {
