@@ -1661,6 +1661,21 @@ public final class DesktopSession {
                                 let action: DesktopAction = (coordSpace == .norm1000)
                                     ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: frame.primaryViewportSize)
                                     : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: frame.primaryViewportSize)
+                                if outcome.layoutChangedSinceCapture && Self.requiresFreshCoordinates(action) {
+                                    outcome.pausedForLayoutChange = true
+                                    outcome.feedback.append((
+                                        "fast_layout_\(outcome.executedActions.count + 1)",
+                                        "layout_guard",
+                                        "Batch paused before \(action.humanSummary): window layout changed earlier in this turn — re-observing fresh UI."
+                                    ))
+                                    self.log.append(
+                                        channel: .system,
+                                        title: "Deferred mid-batch layout guard",
+                                        detail: "Paused before coordinate-dependent \(action.humanSummary) after earlier layout change."
+                                    )
+                                    self.activeTurnTask?.cancel()
+                                    break lineLoop
+                                }
                                 if !outcome.didLogTTFA {
                                     outcome.didLogTTFA = true
                                     let ttfaMs = Int(captureTs.elapsedMilliseconds(to: SessionTimestamp()))
@@ -1705,22 +1720,12 @@ public final class DesktopSession {
                                     break lineLoop
                                 }
                                 if let layoutBefore {
-                                    try? await Task.sleep(for: .milliseconds(120))
+                                    try? await Task.sleep(for: .milliseconds(90))
                                     let layoutAfter = self.targetWindowLayoutSignature()
                                     if layoutAfter != layoutBefore {
-                                        outcome.pausedForLayoutChange = true
-                                        outcome.feedback.append((
-                                            "fast_layout_\(outcome.executedActions.count)",
-                                            "layout_guard",
-                                            "Batch paused: window layout changed after \(action.humanSummary) — re-observing fresh UI."
-                                        ))
-                                        self.log.append(
-                                            channel: .system,
-                                            title: "Mid-batch layout change detected",
-                                            detail: "Paused remaining queued actions after \(action.humanSummary) so next step uses fresh coordinates."
-                                        )
-                                        self.activeTurnTask?.cancel()
-                                        break lineLoop
+                                        // Mark layout stale without aborting coordinate-free follow-ups (`hotkey`, `type`, `wait`, `done`)
+                                        // in the same turn; only pause if a later coordinate-based action arrives.
+                                        outcome.layoutChangedSinceCapture = true
                                     }
                                 }
                             }
@@ -2438,6 +2443,7 @@ public final class DesktopSession {
         var shouldStop = false
         var doneSummary: String?
         var abortedByGuardian = false
+        var layoutChangedSinceCapture = false
         var pausedForLayoutChange = false
         var hadUngroundedRawClick = false
     }
@@ -2460,6 +2466,21 @@ public final class DesktopSession {
         switch action {
         case .invokeMenu, .focusApp, .selectWindow, .openURL, .setWindowFrame, .manageWindow:
             return true
+        default:
+            return false
+        }
+    }
+
+    private static func requiresFreshCoordinates(_ action: DesktopAction) -> Bool {
+        switch action {
+        case .click(_, _, let pt):
+            return pt != nil
+        case .clickElement, .clickLabel, .move, .drag, .inspectRegion, .setValue:
+            return true
+        case .typeInto(_, let nearPt, _, _):
+            return nearPt != nil
+        case .scroll(_, _, let at):
+            return at != nil
         default:
             return false
         }

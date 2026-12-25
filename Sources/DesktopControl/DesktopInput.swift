@@ -253,13 +253,11 @@ public final class DesktopInput: @unchecked Sendable {
             let startPt = desktopPoint(from: from)
             let endPt = desktopPoint(from: to)
             let midPts = waypoints.map { desktopPoint(from: $0) }
-            try await movePointer(to: startPt, explicitSpeed: nil)
-            postMouseButton(button: button, down: true, at: startPt, clickCount: 1)
-            for wp in midPts {
-                try await movePointer(to: wp, explicitSpeed: speed, draggingButton: button)
-            }
-            try await movePointer(to: endPt, explicitSpeed: speed, draggingButton: button)
-            postMouseButton(button: button, down: false, at: endPt, clickCount: 1)
+            try await performSmoothDrag(
+                points: [startPt] + midPts + [endPt],
+                button: button,
+                explicitSpeed: speed
+            )
 
         case .scroll(let dy, let dx, let at):
             if let at {
@@ -534,6 +532,67 @@ public final class DesktopInput: @unchecked Sendable {
             postMouseMove(to: pt, draggingButton: draggingButton)
             try await Task.sleep(nanoseconds: stepNs)
         }
+    }
+
+    /// Continuous smooth polyline drag for drawing (Preview Markup, Freeform, Canvas) and drag-and-drop.
+    /// Always emits dense `mouseDragged` events (~120Hz / <=6pt spacing) even in `.fast` mode so canvas apps
+    /// never drop strokes or draw jagged teleport jumps, with zero stop-start pause at intermediate vertices.
+    private func performSmoothDrag(
+        points: [CGPoint],
+        button: MouseButtonKind,
+        explicitSpeed: Double?
+    ) async throws {
+        guard AXIsProcessTrusted() else {
+            throw SkydiveError.permissionDenied("macOS is blocking keyboard and mouse events. Allow Skydive in System Settings → Privacy & Security → Accessibility.")
+        }
+        guard let first = points.first, let last = points.last else { return }
+
+        try await movePointer(to: first, explicitSpeed: nil)
+        postMouseButton(button: button, down: true, at: first, clickCount: 1)
+        try await Task.sleep(for: .milliseconds(16))
+
+        let dragRate: Double = {
+            if let explicitSpeed, explicitSpeed.isFinite, explicitSpeed >= 10.0 {
+                return explicitSpeed
+            }
+            switch settings.cursorSpeed {
+            case .fast: return 2200.0
+            case .balanced: return 1200.0
+            case .deliberate: return 650.0
+            }
+        }()
+
+        for segIdx in 0..<(points.count - 1) {
+            let p0 = points[segIdx]
+            let p1 = points[segIdx + 1]
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let dist = hypot(dx, dy)
+            if dist < 0.5 { continue }
+
+            // Dense enough (~6pt per sample, capped per segment) for silky curves in drawing apps
+            let samplesByDist = Int(ceil(dist / 6.0))
+            let steps = max(2, min(48, samplesByDist))
+            let segDuration = min(0.65, max(0.012, dist / dragRate))
+            let stepNs = UInt64((segDuration / Double(steps)) * 1_000_000_000.0)
+
+            for i in 1...steps {
+                if checkCancelled() {
+                    postMouseButton(button: button, down: false, at: p0, clickCount: 1)
+                    throw SkydiveError.cancelled
+                }
+                let t = Double(i) / Double(steps)
+                let pt = CGPoint(x: p0.x + dx * t, y: p0.y + dy * t)
+                postMouseMove(to: pt, draggingButton: button)
+                if stepNs >= 1_500_000 {
+                    try await Task.sleep(nanoseconds: stepNs)
+                }
+            }
+        }
+
+        postMouseMove(to: last, draggingButton: button)
+        try await Task.sleep(for: .milliseconds(16))
+        postMouseButton(button: button, down: false, at: last, clickCount: 1)
     }
 
     private func postMouseMove(to point: CGPoint, draggingButton: MouseButtonKind?) {

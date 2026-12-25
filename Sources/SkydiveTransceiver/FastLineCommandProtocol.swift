@@ -63,7 +63,7 @@ public struct StreamingLineSplitter: Sendable {
     /// `wait <ms>` (e.g. `wait 3000focus "Safari"` -> `["wait 3000", "focus \"Safari\""]`).
     static func splitGluedCommands(_ line: String) -> [String] {
         let knownVerbs = [
-            "say", "done", "click", "double", "right", "move", "drag", "scroll",
+            "say", "done", "click", "double", "right", "move", "drag", "stroke", "scroll",
             "type_into", "type", "menu", "press", "hotkey", "focus", "relaunch",
             "quit", "open", "tile", "clip", "list_windows", "select_window",
             "scope", "list_menus", "set_value", "window_frame", "wait", "annotate",
@@ -173,19 +173,24 @@ public enum FastLineCommandParser {
             }
             return .action(.move(point: CGPoint(x: x, y: y), speed: nil))
 
-        case "drag":
-            let tokens = tokenize(rest)
-            guard tokens.count >= 4,
-                  let x1 = Double(tokens[0]),
-                  let y1 = Double(tokens[1]),
-                  let x2 = Double(tokens[2]),
-                  let y2 = Double(tokens[3]) else {
+        case "drag", "stroke":
+            let nums = tokenize(rest).compactMap(Double.init).filter(\.isFinite)
+            guard nums.count >= 4, nums.count % 2 == 0 else {
                 return .plainText(trimmed)
             }
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(nums.count / 2)
+            for i in stride(from: 0, to: nums.count, by: 2) {
+                pts.append(CGPoint(x: nums[i], y: nums[i + 1]))
+            }
+            guard let first = pts.first, let last = pts.last else {
+                return .plainText(trimmed)
+            }
+            let mids = pts.count > 2 ? Array(pts[1..<(pts.count - 1)]) : []
             return .action(.drag(
-                from: CGPoint(x: x1, y: y1),
-                to: CGPoint(x: x2, y: y2),
-                waypoints: [],
+                from: first,
+                to: last,
+                waypoints: mids,
                 button: .left,
                 speed: nil
             ))

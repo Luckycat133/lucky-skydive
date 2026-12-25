@@ -756,6 +756,26 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             FastLineCommandParser.parse(line: #"focus "Safari""#),
             .action(.focusApp(name: "Safari"))
         )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "stroke 100 100 150 120 200 100 250 140"),
+            .action(.drag(
+                from: CGPoint(x: 100, y: 100),
+                to: CGPoint(x: 250, y: 140),
+                waypoints: [CGPoint(x: 150, y: 120), CGPoint(x: 200, y: 100)],
+                button: .left,
+                speed: nil
+            ))
+        )
+        XCTAssertEqual(
+            FastLineCommandParser.parse(line: "drag 10 20 30 40 50 60"),
+            .action(.drag(
+                from: CGPoint(x: 10, y: 20),
+                to: CGPoint(x: 50, y: 60),
+                waypoints: [CGPoint(x: 30, y: 40)],
+                button: .left,
+                speed: nil
+            ))
+        )
     }
 
     func testFastLinePromptIsUltraLeanAndOmitsToolSchemasInRequest() throws {
