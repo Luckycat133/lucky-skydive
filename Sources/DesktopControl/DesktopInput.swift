@@ -549,15 +549,15 @@ public final class DesktopInput: @unchecked Sendable {
 
         try await movePointer(to: first, explicitSpeed: nil)
         postMouseButton(button: button, down: true, at: first, clickCount: 1)
-        try await Task.sleep(for: .milliseconds(16))
+        try await Task.sleep(for: .milliseconds(12))
 
         let dragRate: Double = {
             if let explicitSpeed, explicitSpeed.isFinite, explicitSpeed >= 10.0 {
                 return explicitSpeed
             }
             switch settings.cursorSpeed {
-            case .fast: return 2200.0
-            case .balanced: return 1200.0
+            case .fast: return 3600.0
+            case .balanced: return 1450.0
             case .deliberate: return 650.0
             }
         }()
@@ -570,10 +570,10 @@ public final class DesktopInput: @unchecked Sendable {
             let dist = hypot(dx, dy)
             if dist < 0.5 { continue }
 
-            // Dense enough (~6pt per sample, capped per segment) for silky curves in drawing apps
-            let samplesByDist = Int(ceil(dist / 6.0))
-            let steps = max(2, min(48, samplesByDist))
-            let segDuration = min(0.65, max(0.012, dist / dragRate))
+            // Dense enough (~7pt per sample, capped per segment) for silky curves in drawing apps
+            let samplesByDist = Int(ceil(dist / 7.0))
+            let steps = max(2, min(40, samplesByDist))
+            let segDuration = min(0.28, max(0.010, dist / dragRate))
             let stepNs = UInt64((segDuration / Double(steps)) * 1_000_000_000.0)
 
             for i in 1...steps {
@@ -591,7 +591,7 @@ public final class DesktopInput: @unchecked Sendable {
         }
 
         postMouseMove(to: last, draggingButton: button)
-        try await Task.sleep(for: .milliseconds(16))
+        try await Task.sleep(for: .milliseconds(12))
         postMouseButton(button: button, down: false, at: last, clickCount: 1)
     }
 
