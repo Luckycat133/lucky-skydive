@@ -1696,6 +1696,9 @@ public final class DesktopSession {
                                     taskID: currentTaskID
                                 )
                                 outcome.executedActions.append(action)
+                                if case .drag = action {
+                                    outcome.hadVisualDragOrDrawing = true
+                                }
                                 if !actionResult.wasGrounded {
                                     outcome.hadUngroundedRawClick = true
                                 }
@@ -1839,6 +1842,9 @@ public final class DesktopSession {
                                         taskID: currentTaskID
                                     )
                                     dispatch.executedActions.append(action)
+                                    if case .drag = action {
+                                        dispatch.hadVisualDragOrDrawing = true
+                                    }
                                     if !actionResult.wasGrounded {
                                         dispatch.hadUngroundedRawClick = true
                                     }
@@ -1883,7 +1889,25 @@ public final class DesktopSession {
                     // fresh post-click screenshot to verify the screen actually reacted before trusting `done`
                     // (at most once consecutively so idempotent clicks never loop).
                     var allowFastDone = dispatch.shouldStop
-                    if allowFastDone && dispatch.hadUngroundedRawClick && consecutiveDoneDeferrals == 0 {
+                    if allowFastDone && dispatch.hadVisualDragOrDrawing && consecutiveDoneDeferrals == 0 {
+                        // Visual completion gate: never trust `done` emitted in the same turn as
+                        // canvas/drawing drags without showing the model the fresh post-draw screenshot
+                        // so missing shapes, tool-reset drops, or misalignments are caught and fixed.
+                        await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 200)
+                        allowFastDone = false
+                        consecutiveDoneDeferrals += 1
+                        lastTurnHadMutatingAction = true
+                        pendingToolFeedback.append((
+                            "verify_draw_\(step)",
+                            "post_draw_visual_check",
+                            "Visual verification required before done: carefully inspect the fresh screenshot to confirm EVERY requested element, color, and alignment is actually visible on the canvas (note: diagram apps like Excalidraw reset tools to Select after 1 shape unless locked with Q or re-selected). Fix any missing or misaligned strokes now, or emit done once visually confirmed."
+                        ))
+                        log.append(
+                            channel: .system,
+                            title: "Deferred done for post-draw visual verification",
+                            detail: "Capturing fresh post-drawing frame before trusting done so the model verifies the rendered result."
+                        )
+                    } else if allowFastDone && dispatch.hadUngroundedRawClick && consecutiveDoneDeferrals == 0 {
                         await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 200)
                         let postFrame: CapturedFrame?
                         if let cached = screenCapture.currentLatestFrame,
@@ -1910,7 +1934,7 @@ public final class DesktopSession {
                         } else {
                             consecutiveDoneDeferrals = 0
                         }
-                    } else if !dispatch.hadUngroundedRawClick {
+                    } else if !dispatch.hadUngroundedRawClick && !dispatch.hadVisualDragOrDrawing {
                         consecutiveDoneDeferrals = 0
                     }
 
@@ -2446,6 +2470,7 @@ public final class DesktopSession {
         var layoutChangedSinceCapture = false
         var pausedForLayoutChange = false
         var hadUngroundedRawClick = false
+        var hadVisualDragOrDrawing = false
     }
 
     struct ActionOutcome {
