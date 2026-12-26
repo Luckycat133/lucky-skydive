@@ -56,3 +56,10 @@ Want to improve compatibility for a new local or cloud model (e.g., Ollama, LM S
 - [ ] No hardcoded API keys, local user paths, private ports, or personal certificate names
 - [ ] `SafetyGuardian` guardrails remain fail-closed and unbypassed
 - [ ] Docs (`README.md`, `CHANGELOG.md`, `docs/`) updated when user-facing behavior changes
+
+## Hygiene & Security Checks
+
+- Run `./scripts/doctor.sh` before filing issues to verify toolchain and endpoint hygiene.
+- Keep all credentials in `0600` `~/Library/Application Support/Skydive/credentials.json` or environment variables.
+- Confirm no personal paths, private endpoints, or unverified benchmark numbers enter docs or tests.
+- See [Community Launch Kit](docs/COMMUNITY_LAUNCH.md) for non-hype release & announcement templates.
