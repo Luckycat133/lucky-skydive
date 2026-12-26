@@ -19,9 +19,8 @@ flowchart LR
     Session --> TTS
 
     subgraph Perception["macOS Perception"]
-        Capture["ScreenCaptureKit + MultiDisplayComposer + SetOfMarksAnnotator"]
-        Snapper["VisualTextSnapper (0ms AX + ~125ms Local-Crop Vision OCR)"]
-        AX["UIElementTreeInspector (Electron AX + Multi-Window)"]
+        Capture["ScreenCaptureKit + MultiDisplayComposer"]
+        AX["UIElementTreeInspector + AXTreeCache"]
         Apps["MacAppFocusController (Running Apps)"]
     end
 
@@ -58,11 +57,11 @@ flowchart LR
 | --- | --- | --- |
 | `SkydiveSupport` | `GlobalShortcut.swift`, `XPCProtocol.swift`, `SkydiveAttachments.swift`, `SessionTimestamp.swift` | Hotkeys, XPC interfaces, attachment downscaling/truncation, AVAS timing primitives |
 | `SkyPermissions` | `PermissionManager.swift`, `SystemSettingsAccessoryWindow.swift`, `FolderGuidePanel.swift` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion |
-| `AccessibilitySupport` | `UIElementTree.swift`, `MenuBarNavigator.swift`, `FocusTracker.swift`, `IndexedElementTable.swift` | TTL-cached single-window & multi-window `AXUIElement` snapshots (Electron `AXManualAccessibility`) with `LiveAXElementHandle` live-frame re-query & `AXSetValue`, `AXPictureMapping`, raw verbatim `MenuBarNavigator` (`list_menus` + `invoke_menu`), `AXStateDelta` diffs, regular-app `WindowPinResolver`, `setWindowFrame` |
-| `DesktopCapture` | `ScreenCaptureEngine.swift`, `SetOfMarksAnnotator.swift`, `VisualTextSnapper.swift`, `FrameChangeFingerprint.swift`, `MultiDisplayComposer.swift`, `DesktopAudioEngine.swift`, `LocalQwenASRClient.swift` | Default shadow-free single-window (`ignoreShadowsSingleWindow = true`) + on-demand full-desktop `ScreenCaptureKit` capture, `NORM1000`/pixel rulers, `SecureFieldMask`, 0 ms AX + pre-warmed local-crop Apple Vision OCR text snapping, `160×160` `LocalROIFingerprint`, `.inputRanDry`-safe PCM16 resampling, generic OpenAI-compatible STT + language-aware TTS |
-| `DesktopControl` | `DesktopAction.swift`, `DesktopInput.swift`, `DesktopDrawingOverlay.swift`, `SkydiveCursorOverlay.swift` | 27-tool CUA action set (`clickElement`, `setValue`, `clickZoom`, `listWindows`, `selectWindow`, `captureScope`, `setWindowFrame`, `listMenus`, `invokeMenu`, `typeInto`, `clickLabel`, `focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`), exact desktop-point + zoom-to-desktop mapping (`mapZoomPointToDesktop`), UTF-16 safe chunked typing, smooth pointer motion, glass overlays |
-| `SkydiveTransceiver` | `SkydiveTransport.swift`, `FastLineCommandProtocol.swift`, `ConversationHistoryManager.swift`, `ModelCapabilityEmulator.swift`, `RealtimeVoiceTransport.swift`, `SafetyGuardian.swift`, `TaskStore.swift`, `AdaptiveMemoryStore.swift` | True SSE streaming + Fast Line-Command protocol (zero regex bypasses or hidden sidecar routers), `NORM1000` / `<tool_call>` / `<think>` emulation, Two-Layer Safety Guardian, SQLite persistence |
-| `Skydive` | `DesktopSession.swift`, `DesktopSession+Voice.swift`, `PhysicalInputMonitor.swift`, `BorrowedFocusController.swift`, `GlassComposerView.swift`, `SettingsWindow.swift`, `SkydiveL10n.swift`, 5 `.metal` shaders | Window-first uncapped session orchestration, 2× `inspect_region` zoom crops, synthetic-echo-safe physical input takeover, native macOS 26/27 Liquid Glass UI (`en`/`zh-Hans`/`ja`/`ko`), Metal rendering, Onboarding, Practice Lab, Inspector, Sky-style Settings |
+| `AccessibilitySupport` | `UIElementTree.swift`, `FocusTracker.swift` | TTL-cached `AXUIElement` snapshots, Secure Input detection, window pinning |
+| `DesktopCapture` | `ScreenCaptureEngine.swift`, `MultiDisplayComposer.swift`, `DesktopAudioEngine.swift`, `LocalQwenASRClient.swift` | ScreenCaptureKit streaming, multi-display thumbnail strip, `.inputRanDry`-safe PCM16 resampling, Qwen3-ASR + language-aware TTS |
+| `DesktopControl` | `DesktopAction.swift`, `DesktopInput.swift`, `DesktopDrawingOverlay.swift`, `SkydiveCursorOverlay.swift` | 23 actions (incl. `focus_app`, `switch_display`, `task`, `vfs`, `ink`), smooth logarithmic pointer motion, glass overlays |
+| `SkydiveTransceiver` | `SkydiveTransport.swift`, `ConversationHistoryManager.swift`, `ModelCapabilityEmulator.swift`, `RealtimeVoiceTransport.swift`, `SafetyGuardian.swift`, `TaskStore.swift`, `SessionDiagnosticsCore.swift` | Multi-provider HTTP/WebSocket transports, OpenAI-feature emulation, Two-Layer Safety Guardian, SQLite persistence, transport-aware latency diagnostics |
+| `Skydive` | `DesktopSession.swift` (+ `Actions`, `GuardedActions`, `MemoryAndCrop`, `VisionLoop`, `Voice`), `BorrowedFocusController.swift`, `MacAppFocusController.swift`, `GlassComposerView.swift`, `ComposerFlightPhysics.swift` (+ `FlightCarrier`, `SubmittedInk`), `OnboardingWelcomeDemoStage.swift` (+ `CADViewport`, `Overlays`), `OnboardingPracticeLab.swift` (+ `ExpenseAndCalendar`, `DuplicatesAndPoster`, `PodcastFlyerVideo`), `GlassMicrophoneWaveform.swift`, 5 `.metal` shaders | Native macOS 26/27 Liquid Glass UI, Metal rendering, Onboarding, Practice Lab, Inspector, Settings |
 | `SkydiveHelper` | `main.swift` | Background XPC LaunchAgent for global launcher wake shortcut |
 
 ## Key Engineering Invariants

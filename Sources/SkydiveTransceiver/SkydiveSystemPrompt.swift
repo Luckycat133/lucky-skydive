@@ -311,6 +311,15 @@ public enum SkydiveToolSchemas {
                 ["x", "y", "width", "height"]
             ),
             (
+                "manage_window",
+                "Minimize, deminiaturize, zoom, close, or focus a window by window_id.",
+                [
+                    "window_id": ["type": "integer"],
+                    "action": ["type": "string", "enum": ["minimize", "deminiaturize", "zoom", "close", "focus"]]
+                ],
+                ["window_id", "action"]
+            ),
+            (
                 "finish_task",
                 "Finish task with concise plain-text summary.",
                 ["summary": ["type": "string"]],

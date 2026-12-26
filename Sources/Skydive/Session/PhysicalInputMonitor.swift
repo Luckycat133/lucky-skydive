@@ -22,11 +22,10 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var isAgentOperating: Bool {
         get { lock.withLock { _isAgentOperating } }
         set {
-            let currentCursor = newValue ? CGEvent(source: nil)?.location : nil
             lock.withLock {
                 _isAgentOperating = newValue
-                if let currentCursor {
-                    lastPhysicalPointerPoint = currentCursor
+                if !newValue {
+                    lastPhysicalPointerPoint = nil
                 }
             }
         }
@@ -35,13 +34,21 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var isClickReviewPending: Bool {
         get { lock.withLock { _isClickReviewPending } }
         set {
-            lock.withLock { _isClickReviewPending = newValue }
+            let generation: UInt64 = lock.withLock {
+                _isClickReviewPending = newValue
+                _tabSwallowGeneration &+= 1
+                return _tabSwallowGeneration
+            }
+            let applyTap: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                let currentGeneration = self.lock.withLock { self._tabSwallowGeneration }
+                guard currentGeneration == generation else { return }
+                self.updateTabSwallowTap()
+            }
             if Thread.isMainThread {
-                updateTabSwallowTap()
+                MainActor.assumeIsolated(applyTap)
             } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.updateTabSwallowTap()
-                }
+                DispatchQueue.main.async { applyTap() }
             }
         }
     }
@@ -49,6 +56,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var _isAgentOperating = false
     private var _isClickReviewPending = false
+    private var _tabSwallowGeneration: UInt64 = 0
     private var lastEscapeTime: TimeInterval = 0
     private var lastPhysicalPointerPoint: CGPoint?
     private var lastSyntheticMouseTime: TimeInterval = 0
@@ -106,6 +114,10 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
 
     public func stop() {
         teardownTabSwallowTap()
+        lock.withLock {
+            lastPhysicalPointerPoint = nil
+            lastPacingTabTimestamp = 0
+        }
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)

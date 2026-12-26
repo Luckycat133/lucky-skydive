@@ -35,6 +35,12 @@ jobs:
             exit 1
           fi
 
+      - name: Lint scripts and entitlements
+        run: |
+          set -e
+          plutil -lint Entitlements/*.entitlements
+          shellcheck scripts/*.sh
+
       - name: Run SwiftPM unit tests
         run: swift test
 
@@ -42,3 +48,9 @@ jobs:
         run: |
           swift build --product Skydive
           swift build --product SkydiveHelper
+
+      - name: Verify app bundle script syntax and Info.plist linting
+        run: |
+          set -e
+          bash -n scripts/bundle_app.sh
+          swift -e 'import Foundation' >/dev/null

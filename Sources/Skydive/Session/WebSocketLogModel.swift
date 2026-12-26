@@ -51,19 +51,9 @@ public struct SessionLogEntry: Identifiable, Hashable, Sendable {
         return formatter
     }()
 
-    private static let sensitivePatterns: [NSRegularExpression] = [
-        #"Bearer\s+[A-Za-z0-9._~+/=-]+"#,
-        #"(api[_-]?key|x-api-key|authorization|token|password|secret)\s*[:=]\s*['\"]?[^\s,'\"&;]+['\"]?"#
-    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
-
     public static func scrubSensitiveText(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        var scrubbed = SecretRedactor.redact(text)
-        for regex in sensitivePatterns {
-            let range = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
-            scrubbed = regex.stringByReplacingMatches(in: scrubbed, range: range, withTemplate: "[REDACTED]")
-        }
-        return scrubbed
+        return SecretRedactor.redact(text)
     }
 
     /// Compact single-line JSON rendering used by the Inspector's Raw mode when no

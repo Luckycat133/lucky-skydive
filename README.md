@@ -4,9 +4,9 @@
 
 [![macOS SwiftPM CI](https://github.com/Luckycat133/lucky-skydive/actions/workflows/ci.yml/badge.svg)](https://github.com/Luckycat133/lucky-skydive/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20%7C%20Liquid%20Glass%2026%2F27-0A84FF)](docs/ARCHITECTURE.md)
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20%7C%20Liquid%20Glass%2026%2F27-0A84FF)](docs/ARCHITECTURE.md)
 
-An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal clean-room recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass with automatic macOS 14–15 fallback.
+An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / SwiftUI / AppKit / Metal clean-room recreation of **Skydive** — a real-time voice, vision, screen-annotation, and computer-use desktop agent designed for macOS 26/27 Liquid Glass with automatic fallback on macOS 15.
 
 > Independent clean-room open-source project — not affiliated with Apple or OpenAI. See [DISCLAIMER.md](DISCLAIMER.md).
 
@@ -17,18 +17,20 @@ An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / Swi
 
 ## Highlights
 
+- **Simulated Full-Duplex Voice + Dual-Track Companion + Native Realtime APIs**:
+  - Pair **any** non-realtime LLM with 100% free local **Qwen3-ASR** (`--idle-unload-minutes 10`) or any OpenAI-compatible `/v1/audio/transcriptions` endpoint + automatic CJK/EN/JA/KO `LocalVoiceSpeaker` + echo-guarded `MicrophoneMeter` instant barge-in + live `GlassMicrophoneWaveform` + mid-batch steering interruption.
+  - Speak naturally **while** Skydive runs desktop actions in the background: a parallel image-free voice companion responds to status checks/chit-chat in ~1s and routes mid-run steering cleanly without blocking the desktop loop, backed by CoreAudio HAL `-10868` device pre-check + `AVCaptureSession` fallback, async mic startup, and typing-induced VAD suppression.
+  - Have an OpenAI or Gemini API key? Switch directly to native **OpenAI Realtime GA WebSocket** or **Google Gemini Live WebSocket**.
 - **CUA-Grade Window-First Capture & Zero-Drift Click/Drawing Grounding**:
   - **Window-scoped capture by default**: captures only the active target window via `SCContentFilter(desktopIndependentWindow:)` with `ignoreShadowsSingleWindow = true` (0 px drop-shadow coordinate shift), filters out transparent background overlays (`.accessory` processes), and exposes `list_windows`, `select_window`, `set_window_frame`, `capture_scope("window" | "desktop")`, and **2× upscaled `inspect_region` + `from_zoom` click re-mapping**.
   - **Live snapshot-bound `AXUIElement` handles & background delivery**: retains live `AXUIElement` references per `[#id]`, re-queries live `AXPosition`/`AXSize` right before clicking (`0.0 px` drift via `DesktopInput.executeAtDesktopPoint`), executes background-first AX (`AXPress` / `AXShowMenu` / `AXSetValue`) + `CGEvent.postToPid` clicks/keystrokes without stealing focus or cursor, and reads raw verbatim menu bars (`list_menus` + `invoke_menu`, no translation tables).
   - **Visual grounding (`NORM1000` + Interior Coordinate Grid + `VisualTextSnapper`)**: auto-switches Gemini & Qwen-VL families to `0..1000` normalized coordinates with faint 100-unit interior hairline gridlines + 200-unit intersection labels (`SetOfMarksAnnotator`), plus semantic `click X Y "label"` snapping (0 ms AX + ~125 ms pre-warmed local-crop Apple Vision OCR).
   - **Smooth 120Hz Freehand Drawing & Visual Completion Gate**: continuous dense-sampled `performSmoothDrag` (`stroke / drag X1 Y1 X2 Y2 [X3 Y3 ...]` with tolerant space/comma/paren coordinate parsing) + post-draw visual verification before trusting `done` + deferred coordinate-only mid-batch layout guard.
-- **Lean Agent-Driven Harness (15 Core Tools) & High-Hit-Rate Prompt Caching**:
-  - Slimmed **15 core tools** (+ 3 on-demand screen-annotation tools) alongside opt-in pipelined SSE line-command mode (`fast_line_stream`) — every user request goes directly to the model with zero regex command hijacking or silent model swapping.
+- **Model-Agnostic OpenAI-Feature Emulation (`ModelCapabilityEmulator`) & Prompt Caching**:
+  - Automatic prompt-injected `<tool_call>` fallback for endpoints that reject native JSON `tools`, plus a slimmed **15 core tools** (+ 3 on-demand screen-annotation tools) and opt-in pipelined SSE line-command mode (`fast_line_stream`) with zero regex command hijacking or silent model swapping.
+  - Prompt-level reasoning-effort emulation (`<think>` separation) for models without wire `reasoning_effort` / `thinking`, automatic unit-normalized `[0..1]` coordinate adaptation, strict `:free`-only OpenRouter failover, and fast daily-quota reset-time diagnostics.
   - Byte-static `systemPrompt` (`includeVolatileGeometry: false`), `.sortedKeys` JSON serialization, Anthropic **3-breakpoint `cache_control: ephemeral`** (`claude-sonnet-5-5` default with Adaptive Thinking), OpenAI sticky `prompt_cache_key`, and Freefall-style `8 → 4` chunked rolling image pool.
   - Execution-time `focus_app` activation polling (including macOS Sequoia/Tahoe/26–27 Cryptex apps like Safari and localized app display names), structured `AXStateDelta.compactTreeUpdate` diffs, `160×160` `LocalROIFingerprint` post-click checks, UTF-16 safe chunked Unicode typing, and **no artificial step caps** (**172/172** unit tests, 0 warnings).
-- **Dual-Track "Talk While Working" Voice + Generic OpenAI-Compatible STT**:
-  - Speak naturally **while** Skydive runs desktop actions in the background: a parallel image-free voice companion responds to status checks/chit-chat in ~1s and routes mid-run steering cleanly without blocking the desktop loop, backed by CoreAudio HAL `-10868` device pre-check + `AVCaptureSession` fallback, async mic startup, and typing-induced VAD suppression.
-  - Pair **any** non-realtime LLM with any OpenAI-compatible `/v1/audio/transcriptions` speech-to-text endpoint (local **Qwen3-ASR**, `whisper.cpp`, Whisper API, or Apple on-device offline fallback), or switch directly to native **OpenAI Realtime GA WebSocket** / **Google Gemini Live WebSocket**.
 - **Native macOS 26/27 Liquid Glass, 5 Runtime Metal Shaders & Full Localization**:
   - 6-petal icy-cyan `BlossomSurface.metal`, `ParachuteCanopy.metal`, `DockMotionBlur.metal`, `ReceiptPaper.metal`, `SubmittedInk.metal`, bright 3-state Dock tile, crisp 6-petal Menu Bar template icon, full multi-language UI & menus (`English`, `简体中文`, `日本語`, `한국어`), calm Sky-style Settings, `BorrowedFocusController` focus return, and native `focus_app` Space switching.
 - **Defense-in-Depth Safety (`SafetyGuardian`)**:
@@ -52,9 +54,6 @@ swift test
 # 3. Build, sign with certificate-anchored Designated Requirement, and install
 ./scripts/bundle_app.sh --install
 open ~/Applications/Skydive.app
-
-# 4. Optional: package a distributable compressed DMG with SHA-256 checksum
-./scripts/package_dmg.sh
 ```
 
 Grant **Screen Recording**, **Accessibility**, and **Microphone** to `~/Applications/Skydive.app` **once** — subsequent rebuilds with `./scripts/bundle_app.sh --install` keep those permissions permanently.
@@ -80,10 +79,10 @@ Structured into eight Swift Package Manager targets inspired by [REA (`morluto/r
 | `SkydiveSupport` | Global `CarbonHotKey`, XPC shortcut protocols, AVAS timestamps, `ComposerAttachment` queue, `SessionUsageSummary` |
 | `SkyPermissions` | Screen Recording / Accessibility / Microphone checks, docked Liquid Glass drag-to-approve companion, `FolderGuidePanel`, matched-geometry flying transitions |
 | `AccessibilitySupport` | TTL-cached `AXTreeCache`, `AXUIElement` tree pruning, Secure Input detection, `WindowPinResolver` |
-| `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `SetOfMarksAnnotator` (with `NORM1000` / pixel rulers & `SecureFieldMask`), `VisualTextSnapper` (0 ms AX + pre-warmed local-crop Apple Vision OCR), `.inputRanDry`-safe `DesktopAudioEngine`, generic OpenAI-compatible STT client, `LocalVoiceSpeaker`, `DesktopRecording` |
-| `DesktopControl` | 15 core CUA actions (+ 3 on-demand annotation tools), foreground/background `DesktopInput` with 120Hz smooth multi-point `performSmoothDrag` & `CGEvent.postToPid` non-stealing clicks/keys, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` element highlight pulse |
-| `SkydiveTransceiver` | `VisionTurnClient` (true SSE streaming, 3-breakpoint Anthropic / sticky OpenAI caching, `8 → 4` rolling image pool), `FastLineCommandProtocol` (`stroke`/`drag` multi-point), `ConversationHistoryManager`, `ModelCapabilityEmulator` (`NORM1000` / `<tool_call>` / `<think>`), `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, hardened SQLite3 `TaskStore`, `AdaptiveMemoryStore` |
-| `Skydive` | Liquid Glass Composer & Platters, `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` (dual-track voice companion + post-draw visual completion gate) + `BorrowedFocusController` + `MacAppFocusController` (Cryptex & localized apps), 5 Metal shaders, localized Sky-style Settings (`en`/`zh-Hans`/`ja`/`ko`), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**172/172** unit tests) |
+| `DesktopCapture` | `ScreenCaptureKit` streaming, `MultiDisplayComposer`, `SetOfMarksAnnotator` (`NORM1000` / pixel rulers & `SecureFieldMask`), `VisualTextSnapper` (0 ms AX + pre-warmed Vision OCR), `.inputRanDry`-safe `DesktopAudioEngine`, `LocalQwenASRClient` & generic OpenAI-compatible STT, language-aware `LocalVoiceSpeaker`, `DesktopRecording` |
+| `DesktopControl` | 15 core CUA actions (+ 3 on-demand annotation tools, plus `focus_app`, `inspect_region`, `switch_display`, `task`, `vfs`, `ink`, `toggle_voice_over`), smooth logarithmic & 120Hz multi-point `DesktopInput` + `CGEvent.postToPid`, `DesktopDrawingOverlay`, `SkydiveCursorOverlay` |
+| `SkydiveTransceiver` | `VisionTurnClient` (SSE streaming, 3-breakpoint Anthropic / sticky OpenAI caching, `8 → 4` rolling image pool), `FastLineCommandProtocol`, `ConversationHistoryManager`, `ModelCapabilityEmulator` (`NORM1000` / `<tool_call>` / `<think>`), `RealtimeVoiceTransceiver`, Two-Layer `SafetyGuardian`, hardened SQLite3 `TaskStore`, `AdaptiveMemoryStore`, `SlowConnectionDetector` |
+| `Skydive` | Liquid Glass Composer (`GlassComposerView` + `ActivityPlatters`, `Controls`, `GuardianCard`), `GlassMicrophoneWaveform`, `ConversationHistoryView`, `DesktopSession` (+ `Actions`, `GuardedActions`, `MemoryAndCrop`, `VisionLoop`, `Voice` extensions & dual-track voice companion) + `BorrowedFocusController` + `MacAppFocusController`, `ComposerFlightPhysics`, 5 Metal shaders, localized Sky-style Settings (`en`/`zh-Hans`/`ja`/`ko`), Inspector, Notes, 13-step Onboarding & 7 Practice mini-apps (**172/172** unit tests) |
 | `SkydiveHelper` | Background XPC LaunchAgent daemon for global launcher shortcut |
 
 ## Safety & Control

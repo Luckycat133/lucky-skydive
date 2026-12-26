@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if ! ([[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] && [[ "$VERSION" != *".."* ]]); then
+if ! { [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] && [[ "$VERSION" != *".."* ]]; }; then
   echo "Error: invalid version '$VERSION'. Expected [A-Za-z0-9][A-Za-z0-9._+-]* without '..'." >&2
   exit 1
 fi

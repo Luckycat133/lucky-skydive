@@ -102,7 +102,7 @@ public final class LauncherPanelController {
             }
         )
         let hosting = NSHostingView(rootView: contentView)
-        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.sizingOptions = NSHostingSizingOptions.intrinsicContentSize
         hosting.wantsLayer = true
         hosting.layer?.isOpaque = false
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
