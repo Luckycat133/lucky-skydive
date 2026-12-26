@@ -182,6 +182,17 @@ final class Track3SessionIntegrationTests: XCTestCase {
         XCTAssertEqual(oaiBody["prompt_cache_key"] as? String, "session-cache-123")
     }
 
+    func testFastModeDesktopInputSettingsDefaults() {
+        let fastSettings = DesktopInputSettings(
+            cursorSpeed: .fast,
+            pressMilliseconds: 20,
+            textEventMilliseconds: 4
+        )
+        XCTAssertEqual(fastSettings.cursorSpeed, .fast)
+        XCTAssertEqual(fastSettings.pressMilliseconds, 20)
+        XCTAssertEqual(fastSettings.textEventMilliseconds, 4)
+    }
+
     func testFreefallChunked8To4ImagePoolAndVoiceCompanionParser() {
         // 1. Freefall-style 8->4 chunked image rolling pool
         func makeImageTurn(_ n: Int) -> [String: Any] {

@@ -183,7 +183,8 @@ public final class DesktopInput: @unchecked Sendable {
             up.postToPid(pid)
             onSyntheticEventMarker?(false)
             if clickIndex < totalClicks {
-                try await Task.sleep(for: .milliseconds(50))
+                let gapMs = settings.cursorSpeed == .fast ? 25 : 50
+                try await Task.sleep(for: .milliseconds(gapMs))
             }
         }
         return true
@@ -211,7 +212,8 @@ public final class DesktopInput: @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(max(18, settings.pressMilliseconds)))
             postMouseButton(button: button, down: false, at: desktopPt, clickCount: Int64(clickIndex))
             if clickIndex < totalClicks {
-                try await Task.sleep(for: .milliseconds(50))
+                let gapMs = settings.cursorSpeed == .fast ? 25 : 50
+                try await Task.sleep(for: .milliseconds(gapMs))
             }
         }
         if let savedUserPoint {
@@ -549,7 +551,8 @@ public final class DesktopInput: @unchecked Sendable {
 
         try await movePointer(to: first, explicitSpeed: nil)
         postMouseButton(button: button, down: true, at: first, clickCount: 1)
-        try await Task.sleep(for: .milliseconds(12))
+        let dragHoldMs = settings.cursorSpeed == .fast ? 4 : 12
+        try await Task.sleep(for: .milliseconds(dragHoldMs))
 
         let dragRate: Double = {
             if let explicitSpeed, explicitSpeed.isFinite, explicitSpeed >= 10.0 {
@@ -591,7 +594,7 @@ public final class DesktopInput: @unchecked Sendable {
         }
 
         postMouseMove(to: last, draggingButton: button)
-        try await Task.sleep(for: .milliseconds(12))
+        try await Task.sleep(for: .milliseconds(dragHoldMs))
         postMouseButton(button: button, down: false, at: last, clickCount: 1)
     }
 
@@ -796,6 +799,12 @@ public final class DesktopInput: @unchecked Sendable {
             switch step {
             case .key(let name):
                 try await tapKey(named: name)
+                if name == "return" || name == "enter" {
+                    let textDelay = settings.textEventMilliseconds
+                    if textDelay > 0 {
+                        try await Task.sleep(for: .milliseconds(textDelay))
+                    }
+                }
             case .pause(let ms):
                 if ms > 0 {
                     try await Task.sleep(for: .milliseconds(ms))
