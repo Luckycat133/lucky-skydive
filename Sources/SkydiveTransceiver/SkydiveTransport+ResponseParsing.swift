@@ -23,6 +23,51 @@ public static func parseToolCallCompatible(
 ) -> DesktopAction? {
     let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+    if normalizedName == "list_windows" {
+        return .listWindows
+    }
+
+    if normalizedName == "select_window" {
+        if let wid = (arguments["window_id"] as? Int) ?? (arguments["window_id"] as? NSNumber)?.intValue, wid > 0 {
+            return .selectWindow(windowID: UInt32(wid))
+        }
+        return nil
+    }
+
+    if normalizedName == "capture_scope" {
+        let scope = ((arguments["scope"] as? String) ?? "window").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return .captureScope(desktop: scope == "desktop" || scope == "full" || scope == "screen")
+    }
+
+    if normalizedName == "list_menus" {
+        return .listMenus
+    }
+
+    if normalizedName == "set_value" {
+        if let eid = (arguments["element_id"] as? Int) ?? (arguments["element_id"] as? NSNumber)?.intValue,
+           let val = arguments["value"] as? String {
+            return .setValue(elementID: eid, value: val)
+        }
+        return nil
+    }
+
+    if normalizedName == "set_window_frame" {
+        if let x = num(arguments["x"]), let y = num(arguments["y"]),
+           let w = num(arguments["width"]), let h = num(arguments["height"]) {
+            return .setWindowFrame(x: x, y: y, width: w, height: h)
+        }
+        return nil
+    }
+
+    if normalizedName == "click_mouse", (arguments["from_zoom"] as? Bool) == true,
+       let x = num(arguments["x"]), let y = num(arguments["y"]) {
+        let btnRaw = (arguments["button"] as? String)?.lowercased() ?? "left"
+        let btn: MouseButtonKind = btnRaw == "right" ? .right : (btnRaw == "middle" ? .middle : .left)
+        let cntRaw = (arguments["click_type"] as? String)?.lowercased() ?? "single"
+        let cnt: ClickCountKind = cntRaw == "double" ? .double : (cntRaw == "triple" ? .triple : .single)
+        return .clickZoom(button: btn, count: cnt, point: CGPoint(x: x, y: y))
+    }
+
     if normalizedName == "task_complete" || normalizedName == "complete_task" {
         let summary = (arguments["summary"] as? String)
             ?? (arguments["message"] as? String)
@@ -133,57 +178,97 @@ public static func extractInlineActions(from text: String, pictureSize: CGSize) 
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return [] }
 
-    var actions: [DesktopAction] = []
-    var fencedRanges: [Range<String.Index>] = []
+    var positionedBlocks: [(location: String.Index, actions: [DesktopAction])] = []
+    var excludedRanges: [Range<String.Index>] = []
 
-    // Parse Qwen/Hermes `<tool_call>{...}</tool_call>` XML blocks first when present
-    var xmlSearch = trimmed.startIndex
-    while let openTag = trimmed.range(of: "<tool_call>", range: xmlSearch..<trimmed.endIndex),
-          let closeTag = trimmed.range(of: "</tool_call>", range: openTag.upperBound..<trimmed.endIndex) {
-        fencedRanges.append(openTag.lowerBound..<closeTag.upperBound)
-        let payload = String(trimmed[openTag.upperBound..<closeTag.lowerBound])
-        actions.append(contentsOf: parseJSONToolCallsBlock(payload, pictureSize: pictureSize))
-        xmlSearch = closeTag.upperBound
+    // 1. Scan all tagged blocks (`<tool_call>`, `<function_call>`, `[TOOL_CALL]`) using linear
+    // case-insensitive `String.range(of:)` and record their exact ranges in `excludedRanges`.
+    let taggedBlocks = ModelCapabilityEmulator.scanTaggedBlocks(in: trimmed)
+    let taggedRanges = taggedBlocks.map(\.fullRange)
+    excludedRanges.append(contentsOf: taggedRanges)
+
+    for block in taggedBlocks {
+        let taggedSlice = String(trimmed[block.fullRange])
+        let payloads = ModelCapabilityEmulator.extractEmulatedToolCallPayloads(from: taggedSlice)
+        var blockActions: [DesktopAction] = []
+        if !payloads.isEmpty {
+            for payload in payloads {
+                if let action = parseToolCallCompatible(name: payload.name, arguments: payload.arguments, pictureSize: pictureSize) {
+                    blockActions.append(action)
+                }
+            }
+        } else if !block.innerPayload.isEmpty {
+            blockActions.append(contentsOf: parseJSONToolCallsBlock(block.innerPayload, pictureSize: pictureSize))
+        }
+        if !blockActions.isEmpty {
+            positionedBlocks.append((block.fullRange.lowerBound, blockActions))
+        }
     }
 
-    // Parse fenced code blocks first
+    // 2. Scan fenced code blocks, skipping any fence that overlaps or falls inside a tagged block.
     var searchStart = trimmed.startIndex
     while let openRange = trimmed.range(of: "```", range: searchStart..<trimmed.endIndex) {
+        if let containingTag = taggedRanges.first(where: { $0.contains(openRange.lowerBound) }) {
+            searchStart = containingTag.upperBound
+            continue
+        }
         guard let closeRange = trimmed.range(of: "```", range: openRange.upperBound..<trimmed.endIndex) else {
             break
         }
-        fencedRanges.append(openRange.lowerBound..<closeRange.upperBound)
+        let fenceRange = openRange.lowerBound..<closeRange.upperBound
+        searchStart = closeRange.upperBound
+        excludedRanges.append(fenceRange)
+
+        if taggedRanges.contains(where: { $0.overlaps(fenceRange) }) {
+            continue
+        }
+
         let inner = String(trimmed[openRange.upperBound..<closeRange.lowerBound])
         let firstNewline = inner.firstIndex(of: "\n")
         let langTag = firstNewline.map { String(inner[..<$0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
         let body = firstNewline.map { String(inner[inner.index(after: $0)...]) } ?? inner
 
+        var fenceActions: [DesktopAction] = []
         if langTag == "json" {
-            actions.append(contentsOf: parseJSONToolCallsBlock(body, pictureSize: pictureSize))
+            fenceActions.append(contentsOf: parseJSONToolCallsBlock(body, pictureSize: pictureSize))
         } else if langTag == "skydive" || langTag == "dsl" || langTag.isEmpty || langTag == "text" || langTag == "plaintext" {
             for rawLine in body.components(separatedBy: .newlines) {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("//") else { continue }
                 if let fnAction = parseFunctionStyleCall(line, pictureSize: pictureSize) {
-                    actions.append(fnAction)
+                    fenceActions.append(fnAction)
                 } else if let lineAction = DesktopCommandParser.parseSingleLine(line, pictureSize: pictureSize) {
-                    actions.append(lineAction)
+                    fenceActions.append(lineAction)
                 }
             }
         }
-        searchStart = closeRange.upperBound
+        if !fenceActions.isEmpty {
+            positionedBlocks.append((fenceRange.lowerBound, fenceActions))
+        }
     }
 
-    // Also scan non-fenced text for unambiguous function calls (`draw_on_screen(...)`, `click(...)`,
-    // `task_complete(...)`) and unambiguous coordinate-bearing DSL lines in mixed prose.
+    positionedBlocks.sort { $0.location < $1.location }
+    var actions = positionedBlocks.flatMap(\.actions)
+
+    // 3. Sort and merge `excludedRanges` before building `outsideText` so cursor never rewinds.
+    excludedRanges.sort { $0.lowerBound < $1.lowerBound }
+    var mergedExcluded: [Range<String.Index>] = []
+    for range in excludedRanges {
+        if let last = mergedExcluded.last, range.lowerBound <= last.upperBound {
+            mergedExcluded[mergedExcluded.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+        } else {
+            mergedExcluded.append(range)
+        }
+    }
+
     var outsideText = ""
     var cursor = trimmed.startIndex
-    for range in fencedRanges {
+    for range in mergedExcluded {
         if cursor < range.lowerBound {
             outsideText.append(contentsOf: trimmed[cursor..<range.lowerBound])
             outsideText.append("\n")
         }
-        cursor = range.upperBound
+        cursor = max(cursor, range.upperBound)
     }
     if cursor < trimmed.endIndex {
         outsideText.append(contentsOf: trimmed[cursor..<trimmed.endIndex])

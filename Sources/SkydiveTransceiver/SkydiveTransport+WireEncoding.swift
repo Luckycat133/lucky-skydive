@@ -456,6 +456,19 @@ public static func reasoningEffortPayload(
         resolvedEffort = profile.effectiveReasoningEffort
     }
     guard let effortValue = resolvedEffort.openAIReasoningEffortValue else {
+        if resolvedEffort == .none {
+            let slug = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .split(separator: "/")
+                .last
+                .map(String.init) ?? model.lowercased()
+            // Hybrid-thinking models (Qwen3/Qwen4/QwQ, GPT-5.1+) enable thinking by default when
+            // `reasoning_effort` is omitted, so `.none` / Instant must explicitly send `"none"`.
+            let explicitNonePrefixes = ["qwen3", "qwen4", "qwq", "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4"]
+            if explicitNonePrefixes.contains(where: { slug.hasPrefix($0) }) {
+                return ["reasoning_effort": "none"]
+            }
+        }
         return [:]
     }
     return ["reasoning_effort": effortValue]
@@ -668,39 +681,66 @@ public static func extractProviderErrorMessage(from data: Data, statusCode: Int,
     }
 
     public static func buildAnthropicMessagesRequest(
-    profile: EngineProfile,
-    apiKey: String,
-    systemPrompt: String,
-    messages: [[String: Any]],
-    omitThinking: Bool = false
-) throws -> URLRequest {
-    let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
-    guard let url = URL(string: endpointString) else {
-        throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
-    }
-
-    var body: [String: Any] = [
-        "model": profile.model,
-        "system": systemPrompt,
-        "tools": SkydiveToolSchemas.anthropicTools(),
-        "messages": messages
-    ]
-    if omitThinking {
-        body["max_tokens"] = 1200
-    } else {
-        for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
-            body[key] = value
+        profile: EngineProfile,
+        apiKey: String,
+        systemPrompt: String,
+        messages: [[String: Any]],
+        omitThinking: Bool = false
+    ) throws -> URLRequest {
+        let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
+        guard let url = URL(string: endpointString) else {
+            throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
         }
-    }
 
-    var headers: [String: String] = ["anthropic-version": "2023-06-01"]
-    let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !trimmedKey.isEmpty {
-        headers["x-api-key"] = trimmedKey
+        var tools = SkydiveToolSchemas.anthropicTools()
+        if !tools.isEmpty {
+            var lastTool = tools[tools.count - 1]
+            lastTool["cache_control"] = ["type": "ephemeral"]
+            tools[tools.count - 1] = lastTool
+        }
+
+        // Attach a rolling ephemeral cache breakpoint to the previous user turn so multi-turn
+        // Anthropic conversations hit 85–95% prompt cache across system + tools + prior history.
+        var cachedMessages = messages
+        let userIndices = cachedMessages.indices.filter { (cachedMessages[$0]["role"] as? String) == "user" }
+        if userIndices.count >= 2 {
+            let prevUserIdx = userIndices[userIndices.count - 2]
+            if var blocks = cachedMessages[prevUserIdx]["content"] as? [[String: Any]], !blocks.isEmpty {
+                var lastBlock = blocks[blocks.count - 1]
+                lastBlock["cache_control"] = ["type": "ephemeral"]
+                blocks[blocks.count - 1] = lastBlock
+                cachedMessages[prevUserIdx]["content"] = blocks
+            }
+        }
+
+        let systemBlocks: [[String: Any]] = [[
+            "type": "text",
+            "text": systemPrompt,
+            "cache_control": ["type": "ephemeral"]
+        ]]
+
+        var body: [String: Any] = [
+            "model": profile.model,
+            "system": systemBlocks,
+            "tools": tools,
+            "messages": cachedMessages
+        ]
+        if omitThinking {
+            body["max_tokens"] = 1200
+        } else {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+                body[key] = value
+            }
+        }
+
+        var headers: [String: String] = ["anthropic-version": "2023-06-01"]
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            headers["x-api-key"] = trimmedKey
+        }
+        return try makeJSONHTTPRequest(url: url, body: body, headers: headers)
     }
-    return try makeJSONHTTPRequest(url: url, body: body, headers: headers)
-}
 
 public static func buildOpenAIChatRequest(
     profile: EngineProfile,
