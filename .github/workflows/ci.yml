@@ -39,6 +39,7 @@ jobs:
         run: |
           set -e
           plutil -lint Entitlements/*.entitlements
+          command -v shellcheck >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install shellcheck
           shellcheck scripts/*.sh
 
       - name: Run SwiftPM unit tests
