@@ -534,7 +534,7 @@ public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
 
 public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
     let viewportSize = input.frame.primaryViewportSize
-    _ = pictureCursorPoint(for: input.frame)
+    let pictureCursor = pictureCursorPoint(for: input.frame)
     var contentBlocks: [[String: Any]] = []
     var textHeader = ""
     if let prompt = input.userPrompt, !prompt.isEmpty {
@@ -547,7 +547,7 @@ public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput
         textHeader += "Attached images (following the live screenshot): \(imageAttachmentNames.joined(separator: ", "))\n\n"
     }
     textHeader += """
-    Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(input.frame.cursorLocation.x)), \(Int(input.frame.cursorLocation.y)))
+    Display: \(Int(viewportSize.width))x\(Int(viewportSize.height)) | Cursor: (\(Int(pictureCursor.x)), \(Int(pictureCursor.y)))
     Accessibility context:
     \(input.accessibilityText)
     """
