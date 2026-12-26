@@ -430,6 +430,25 @@ public enum AnthropicThinkingMode: Equatable, Sendable {
     }
 
     
+public static func isAnthropicThinkingSignatureError(statusCode: Int, responseBody: Data) -> Bool {
+    guard statusCode == 400 || statusCode == 422 else { return false }
+    let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+    return lower.contains("bound to a different conversation")
+        || lower.contains("prefix_mismatch_behavior")
+        || (lower.contains("invalid") && lower.contains("signature") && (lower.contains("thinking") || lower.contains("redacted_thinking")))
+        || (lower.contains("signature") && lower.contains("thinking block"))
+        || (lower.contains("invalid") && lower.contains("data") && lower.contains("redacted_thinking"))
+        || (lower.contains("thinking") && lower.contains("cannot be modified"))
+}
+
+public static func isAnthropicUnsupportedThinkingConfigError(statusCode: Int, responseBody: Data) -> Bool {
+    guard statusCode == 400 || statusCode == 422 else { return false }
+    guard !isAnthropicThinkingSignatureError(statusCode: statusCode, responseBody: responseBody) else { return false }
+    let lower = (String(data: responseBody, encoding: .utf8) ?? "").lowercased()
+    return lower.contains("thinking")
+        || lower.contains("output_config")
+}
+
 public static func supportsAnthropicExtendedThinking(model: String) -> Bool {
     let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let slug = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
@@ -493,12 +512,41 @@ public static func anthropicThinkingPayload(
 
 public static func anthropicThinkingPayload(
     for profile: EngineProfile,
-    maxTokens: Int = 1200
+    maxTokens: Int = 1200,
+    effortOverride: ReasoningEffort? = nil
 ) -> [String: Any] {
     guard supportsAnthropicExtendedThinking(model: profile.model) else {
         return ["max_tokens": maxTokens]
     }
-    return anthropicThinkingPayload(for: profile.effectiveReasoningEffort, maxTokens: maxTokens)
+    let mode = anthropicThinkingMode(for: profile.model)
+    switch mode {
+    case .unsupported:
+        return ["max_tokens": maxTokens]
+    case .legacyBudget:
+        return anthropicThinkingPayload(for: effortOverride ?? profile.effectiveReasoningEffort, maxTokens: maxTokens)
+    case .adaptive:
+        let effort = effortOverride ?? profile.effectiveReasoningEffort
+        let supportsXHigh = supportsAnthropicXHighEffort(model: profile.model)
+        let effortValue = effort.anthropicAdaptiveEffortValue(supportsXHigh: supportsXHigh)
+        if effort == .none {
+            if anthropicAdaptiveThinkingEnabledByDefault(model: profile.model) {
+                return [
+                    "max_tokens": max(maxTokens, effort.anthropicAdaptiveMaxTokens),
+                    "thinking": ["type": "adaptive"],
+                    "output_config": ["effort": "low"]
+                ]
+            }
+            return [
+                "max_tokens": maxTokens,
+                "output_config": ["effort": "low"]
+            ]
+        }
+        return [
+            "max_tokens": max(maxTokens, effort.anthropicAdaptiveMaxTokens),
+            "thinking": ["type": "adaptive"],
+            "output_config": ["effort": effortValue]
+        ]
+    }
 }
 
 public static func formatAttachedFileBlock(for attachment: ComposerAttachment) -> String {
@@ -532,7 +580,10 @@ public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
     )
 }
 
-public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
+public static func buildOpenAIUserContentBlocks(
+    for input: ConversationStepInput,
+    omitImage: Bool = false
+) -> [[String: Any]] {
     let viewportSize = input.frame.primaryViewportSize
     let pictureCursor = pictureCursorPoint(for: input.frame)
     var contentBlocks: [[String: Any]] = []
@@ -551,15 +602,20 @@ public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput
     Accessibility context:
     \(input.accessibilityText)
     """
+    if !input.dynamicContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        textHeader += "\n\n" + input.dynamicContext
+    }
     let imageDetail = max(viewportSize.width, viewportSize.height) > 1280 ? "high" : "auto"
     contentBlocks.append(["type": "text", "text": textHeader])
-    contentBlocks.append([
-        "type": "image_url",
-        "image_url": [
-            "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
-            "detail": imageDetail
-        ]
-    ])
+    if !omitImage {
+        contentBlocks.append([
+            "type": "image_url",
+            "image_url": [
+                "url": "data:image/jpeg;base64,\(input.frame.base64JPEG)",
+                "detail": imageDetail
+            ]
+        ])
+    }
     for attachment in input.attachments {
         if attachment.kind == .image, let base64 = attachment.base64JPEG, !base64.isEmpty {
             contentBlocks.append([
@@ -685,7 +741,9 @@ public static func extractProviderErrorMessage(from data: Data, statusCode: Int,
         apiKey: String,
         systemPrompt: String,
         messages: [[String: Any]],
-        omitThinking: Bool = false
+        omitThinking: Bool = false,
+        effortOverride: ReasoningEffort? = nil,
+        includeAnnotationTools: Bool = false
     ) throws -> URLRequest {
         let base = profile.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString = base.hasSuffix("/messages") ? base : "\(base)/messages"
@@ -693,7 +751,7 @@ public static func extractProviderErrorMessage(from data: Data, statusCode: Int,
             throw SkydiveError.invalidConfiguration("Invalid Anthropic URL: \(endpointString)")
         }
 
-        var tools = SkydiveToolSchemas.anthropicTools()
+        var tools = SkydiveToolSchemas.anthropicTools(includeAnnotationTools: includeAnnotationTools)
         if !tools.isEmpty {
             var lastTool = tools[tools.count - 1]
             lastTool["cache_control"] = ["type": "ephemeral"]
@@ -727,9 +785,16 @@ public static func extractProviderErrorMessage(from data: Data, statusCode: Int,
             "messages": cachedMessages
         ]
         if omitThinking {
-            body["max_tokens"] = 1200
+            if anthropicAdaptiveThinkingEnabledByDefault(model: profile.model) {
+                let effort = effortOverride ?? profile.effectiveReasoningEffort
+                body["max_tokens"] = max(4096, effort.anthropicAdaptiveMaxTokens)
+            } else {
+                body["max_tokens"] = 4096
+            }
+            body.removeValue(forKey: "thinking")
+            body.removeValue(forKey: "output_config")
         } else {
-            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 1200) {
+            for (key, value) in anthropicThinkingPayload(for: profile, maxTokens: 4096, effortOverride: effortOverride) {
                 body[key] = value
             }
         }
@@ -904,7 +969,7 @@ func sendAnthropicTurn(
     let viewportSize = input.frame.primaryViewportSize
 
     pruneOldAnthropicImages()
-    ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
+    let trimmedHistory = ConversationHistoryManager.trimAnthropicHistory(&anthropicMessages, maxMessages: 26)
 
     let deferredSnapshot = pendingAnthropicToolResults
     let mergedFeedback = ConversationHistoryManager.resolvedAnthropicToolFeedback(
@@ -945,6 +1010,12 @@ func sendAnthropicTurn(
         effectiveSystemPrompt += "\n\n" + emulatedReasoning
     }
 
+    let prefixChanged = trimmedHistory
+        || (lastAnthropicSystemPrompt != nil && lastAnthropicSystemPrompt != effectiveSystemPrompt)
+    if prefixChanged && Self.usesAnthropicPrefixBoundThinking(model: profile.model) {
+        ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: 0)
+    }
+
     let request = try Self.buildAnthropicMessagesRequest(
         profile: profile,
         apiKey: apiKey,
@@ -959,18 +1030,67 @@ func sendAnthropicTurn(
         let (retryData, retryResponse) = try await session.data(for: request)
         data = retryData
         http = retryResponse as? HTTPURLResponse
-    } else if let status = http?.statusCode, status == 400 || status == 422,
-              (String(data: data, encoding: .utf8) ?? "").lowercased().contains("thinking") {
+    }
+
+    var omitThinkingThisTurn = omitAnthropicThinkingConfig
+    if let status = http?.statusCode,
+       Self.isAnthropicThinkingSignatureError(statusCode: status, responseBody: data) {
+        let stripped = ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: 0)
+        if stripped > 0 {
+            omitThinkingThisTurn = omitThinkingThisTurn || Self.anthropicThinkingMode(for: profile.model) == .legacyBudget
+            let cleanedReq = try Self.buildAnthropicMessagesRequest(
+                profile: profile,
+                apiKey: apiKey,
+                systemPrompt: effectiveSystemPrompt,
+                messages: anthropicMessages,
+                omitThinking: omitThinkingThisTurn,
+                effortOverride: effortOverride,
+                includeAnnotationTools: includeAnnotationTools
+            )
+            let (retryData, retryResponse) = try await session.data(for: cleanedReq)
+            data = retryData
+            http = retryResponse as? HTTPURLResponse
+        }
+    }
+
+    if let status = http?.statusCode,
+       !omitThinkingThisTurn,
+       Self.isAnthropicUnsupportedThinkingConfigError(statusCode: status, responseBody: data) {
         let noThinkReq = try Self.buildAnthropicMessagesRequest(
             profile: profile,
             apiKey: apiKey,
             systemPrompt: effectiveSystemPrompt,
             messages: anthropicMessages,
-            omitThinking: true
+            omitThinking: true,
+            effortOverride: effortOverride,
+            includeAnnotationTools: includeAnnotationTools
         )
         let (retryData, retryResponse) = try await session.data(for: noThinkReq)
         data = retryData
         http = retryResponse as? HTTPURLResponse
+        if let retryStatus = http?.statusCode, (200...299).contains(retryStatus) {
+            omitAnthropicThinkingConfig = true
+        } else if let retryStatus = http?.statusCode,
+                  Self.isAnthropicThinkingSignatureError(statusCode: retryStatus, responseBody: data) {
+            let stripped = ConversationHistoryManager.stripAnthropicThinkingBlocks(in: &anthropicMessages, fromIndex: 0)
+            if stripped > 0 {
+                let finalReq = try Self.buildAnthropicMessagesRequest(
+                    profile: profile,
+                    apiKey: apiKey,
+                    systemPrompt: effectiveSystemPrompt,
+                    messages: anthropicMessages,
+                    omitThinking: true,
+                    effortOverride: effortOverride,
+                    includeAnnotationTools: includeAnnotationTools
+                )
+                let (finalData, finalResponse) = try await session.data(for: finalReq)
+                data = finalData
+                http = finalResponse as? HTTPURLResponse
+                if let finalStatus = http?.statusCode, (200...299).contains(finalStatus) {
+                    omitAnthropicThinkingConfig = true
+                }
+            }
+        }
     }
 
     guard let http, (200...299).contains(http.statusCode) else {
@@ -984,7 +1104,9 @@ func sendAnthropicTurn(
         throw SkydiveError.wire("Malformed Anthropic response.")
     }
 
-    anthropicMessages.append(["role": "assistant", "content": content])
+    let sanitizedContent = ConversationHistoryManager.sanitizeStoredAnthropicAssistantBlocks(content)
+    anthropicMessages.append(["role": "assistant", "content": sanitizedContent])
+    lastAnthropicSystemPrompt = effectiveSystemPrompt
     committed = true
 
     var textParts: [String] = []
@@ -997,7 +1119,9 @@ func sendAnthropicTurn(
         if bType == "text", let t = block["text"] as? String {
             textParts.append(t)
         } else if bType == "thinking", let t = block["thinking"] as? String {
-            thinkingParts.append(t)
+            if !t.isEmpty {
+                thinkingParts.append(t)
+            }
         } else if bType == "tool_use",
                   let callID = block["id"] as? String,
                   let name = block["name"] as? String,
