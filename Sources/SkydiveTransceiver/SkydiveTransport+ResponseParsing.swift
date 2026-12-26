@@ -4,6 +4,17 @@ import Foundation
 
 extension VisionTurnClient {
 // MARK: - Tool & Inline DSL Parsing Helpers
+public static func retryDelayMilliseconds(from response: HTTPURLResponse?, defaultMs: Int) -> Int {
+    guard let raw = response?.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty,
+          let seconds = Double(raw),
+          seconds.isFinite,
+          seconds > 0 else {
+        return defaultMs
+    }
+    let ms = Int((seconds * 1000.0).rounded())
+    return min(max(ms, 1_000), 8_000)
+}
 
 public static func parseToolCallCompatible(
     name: String,

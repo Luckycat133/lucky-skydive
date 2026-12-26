@@ -356,6 +356,80 @@ public static func supportsOpenAIReasoningEffort(model: String, baseURL: String)
     return slug.contains("gpt-5") || slug.contains("reasoner")
 }
 
+public enum AnthropicThinkingMode: Equatable, Sendable {
+        /// Claude 3 / 3.5 models with no wire thinking parameter.
+        case unsupported
+        /// Claude 3.7 / 4.0 / 4.1 / 4.5 models using manual `thinking: {type: "enabled", budget_tokens: N}`.
+        case legacyBudget
+        /// Claude 4.6 / 4.7+ / 5.x / Fable / Mythos models using Adaptive Thinking
+        /// (`thinking: {type: "adaptive"}` + `output_config: {effort: ...}`).
+        case adaptive
+    }
+
+    private static func normalizedAnthropicSlug(_ model: String) -> String {
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+    }
+
+    public static func anthropicThinkingMode(for model: String) -> AnthropicThinkingMode {
+        let slug = normalizedAnthropicSlug(model)
+        if slug.hasPrefix("claude-3.5") || slug.hasPrefix("claude-3-5")
+            || slug.hasPrefix("claude-3-opus") || slug.hasPrefix("claude-3-sonnet") || slug.hasPrefix("claude-3-haiku")
+            || slug.hasPrefix("claude-2") || slug.hasPrefix("claude-instant") {
+            return .unsupported
+        }
+
+        let legacyBudgetExact: Set<String> = [
+            "claude-sonnet-4", "claude-opus-4", "claude-4-sonnet", "claude-4-opus"
+        ]
+        let legacyBudgetPrefixes = [
+            "claude-3.7", "claude-3-7",
+            "claude-sonnet-4-2025", "claude-opus-4-2025",
+            "claude-sonnet-4-0", "claude-opus-4-0",
+            "claude-opus-4-1", "claude-opus-4.1",
+            "claude-sonnet-4-5", "claude-sonnet-4.5",
+            "claude-opus-4-5", "claude-opus-4.5",
+            "claude-haiku-4-5", "claude-haiku-4.5"
+        ]
+        if legacyBudgetExact.contains(slug) || legacyBudgetPrefixes.contains(where: { slug.hasPrefix($0) }) {
+            return .legacyBudget
+        }
+        return .adaptive
+    }
+
+    /// Whether the Anthropic model supports `output_config.effort = "xhigh"` (Claude 4.7+ / 5.x; false on 4.6).
+    public static func supportsAnthropicXHighEffort(model: String) -> Bool {
+        guard anthropicThinkingMode(for: model) == .adaptive else { return false }
+        let slug = normalizedAnthropicSlug(model)
+        if slug.hasPrefix("claude-sonnet-4-6") || slug.hasPrefix("claude-sonnet-4.6")
+            || slug.hasPrefix("claude-opus-4-6") || slug.hasPrefix("claude-opus-4.6") {
+            return false
+        }
+        return true
+    }
+
+    /// Whether adaptive thinking runs by default even when `thinking` is omitted (Claude 5.x / 5.5 / Fable / Mythos),
+    /// where `thinking: {type: "disabled"}` is rejected or restricted and `max_tokens` must always budget for thinking.
+    public static func anthropicAdaptiveThinkingEnabledByDefault(model: String) -> Bool {
+        guard anthropicThinkingMode(for: model) == .adaptive else { return false }
+        let slug = normalizedAnthropicSlug(model)
+        if slug.hasPrefix("claude-sonnet-4-6") || slug.hasPrefix("claude-sonnet-4.6")
+            || slug.hasPrefix("claude-opus-4-6") || slug.hasPrefix("claude-opus-4.6")
+            || slug.hasPrefix("claude-opus-4-7") || slug.hasPrefix("claude-opus-4.7")
+            || slug.hasPrefix("claude-opus-4-8") || slug.hasPrefix("claude-opus-4.8") {
+            return false
+        }
+        return true
+    }
+
+    /// Whether the model enforces preserved-thinking prefix binding (Claude 5.x / 5.5 / Fable / Mythos),
+    /// where changing `system`, `tools`, or any earlier message (e.g. screenshot pruning or history trimming)
+    /// invalidates the cryptographic `signature` of subsequent `thinking` / `redacted_thinking` blocks.
+    public static func usesAnthropicPrefixBoundThinking(model: String) -> Bool {
+        anthropicAdaptiveThinkingEnabledByDefault(model: model)
+    }
+
+    
 public static func supportsAnthropicExtendedThinking(model: String) -> Bool {
     let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let slug = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
@@ -447,7 +521,7 @@ public static func pictureCursorPoint(for frame: CapturedFrame) -> CGPoint {
 
 public static func buildOpenAIUserContentBlocks(for input: ConversationStepInput) -> [[String: Any]] {
     let viewportSize = input.frame.primaryViewportSize
-    let cursorPoint = pictureCursorPoint(for: input.frame)
+    _ = pictureCursorPoint(for: input.frame)
     var contentBlocks: [[String: Any]] = []
     var textHeader = ""
     if let prompt = input.userPrompt, !prompt.isEmpty {

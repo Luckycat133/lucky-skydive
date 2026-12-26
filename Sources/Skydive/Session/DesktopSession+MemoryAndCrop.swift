@@ -10,40 +10,43 @@ import SkydiveTransceiver
 @MainActor
 extension DesktopSession {
 
-        public func reloadTasksAndNotes() async {
-            guard let taskStore else { return }
-            let allTasks = await taskStore.listTasks(limit: 50)
-            recentTasks = allTasks
-            queuedTasks = allTasks
-                .filter { $0.state == .queued }
-                .sorted { lhs, rhs in
-                    if lhs.priority != rhs.priority {
-                        return lhs.priority > rhs.priority
-                    }
-                    if lhs.createdAt != rhs.createdAt {
-                        return lhs.createdAt < rhs.createdAt
-                    }
-                    return lhs.id < rhs.id
+
+
+    public func reloadTasksAndNotes() async {
+        await reloadLearnedKnowledge()
+        guard let taskStore else { return }
+        let allTasks = await taskStore.listTasks(limit: 50)
+        recentTasks = allTasks
+        queuedTasks = allTasks
+            .filter { $0.state == .queued }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority > rhs.priority
                 }
-            pausedTasks = allTasks.filter { $0.state == .paused }
-            savedNotes = await taskStore.listNotes()
-        }
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt < rhs.createdAt
+                }
+                return lhs.id < rhs.id
+            }
+        pausedTasks = allTasks.filter { $0.state == .paused }
+        savedNotes = await taskStore.listNotes()
+    }
 
-        public func reloadLearnedKnowledge() async {
-            learnedKnowledge = await adaptiveMemory.currentSnapshot()
-        }
+    public func reloadLearnedKnowledge() async {
+        learnedKnowledge = await adaptiveMemory.currentSnapshot()
+    }
 
-        public func saveNote(taskID: Int, path: String, content: String) async {
-            try? await taskStore?.writeNote(taskID: taskID, path: path, content: content)
-            await reloadTasksAndNotes()
-        }
+    public func saveNote(taskID: Int, path: String, content: String) async {
+        try? await taskStore?.writeNote(taskID: taskID, path: path, content: content)
+        await reloadTasksAndNotes()
+    }
 
-        public func resetMemory() async {
-            startNewConversation()
-            try? await taskStore?.resetMemoryAndCompletedTasks()
-            await reloadTasksAndNotes()
-            log.append(channel: .system, title: "Memory and completed tasks reset")
-        }
+    public func resetMemory() async {
+        startNewConversation()
+        try? await taskStore?.resetMemoryAndCompletedTasks()
+        await reloadTasksAndNotes()
+        log.append(channel: .system, title: "Memory and completed tasks reset")
+    }
 
         func handleInspectRegion(pictureRect: CGRect, latestFrame: CapturedFrame?) -> String {
             guard let frame = latestFrame,
