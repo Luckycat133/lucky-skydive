@@ -1020,7 +1020,10 @@ func sendAnthropicTurn(
         profile: profile,
         apiKey: apiKey,
         systemPrompt: effectiveSystemPrompt,
-        messages: anthropicMessages
+        messages: anthropicMessages,
+        omitThinking: omitAnthropicThinkingConfig,
+        effortOverride: effortOverride,
+        includeAnnotationTools: includeAnnotationTools
     )
     var (data, response) = try await session.data(for: request)
     var http = response as? HTTPURLResponse
