@@ -7,7 +7,7 @@ set -euo pipefail
 
 CERT_NAME="${1:-Skydive Local Signing}"
 
-if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$CERT_NAME\""; then
+if grep -Fq "\"$CERT_NAME\"" < <(security find-identity -v -p codesigning 2>/dev/null || true); then
   echo "✓ Code signing certificate '$CERT_NAME' already exists in your Keychain."
   exit 0
 fi

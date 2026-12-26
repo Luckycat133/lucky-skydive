@@ -146,7 +146,7 @@ plutil -lint "$HELPER_BUNDLE/Contents/Info.plist" >/dev/null
 # Auto-discover a persistent signing identity so TCC permissions survive rebuilds.
 if [[ "$SIGN_IDENTITY" == "auto" ]]; then
   IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  if echo "$IDENTITIES" | grep -Fq '"Skydive Local Signing"'; then
+  if grep -Fq '"Skydive Local Signing"' <<< "$IDENTITIES"; then
     SIGN_IDENTITY="Skydive Local Signing"
   elif DEV_ID="$(echo "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)" && [[ -n "$DEV_ID" ]]; then
     SIGN_IDENTITY="$DEV_ID"
