@@ -1866,6 +1866,48 @@ public final class DesktopSession {
                             }
                         }
 
+                        // Fallback for models (e.g., Qwen3/Qwen4/DeepSeek) that emit `<tool_call>` XML/JSON
+                        // or fenced action blocks even while in Fast Line-Command Streaming mode.
+                        if dispatch.executedActions.isEmpty && !dispatch.shouldStop && !fastTurn.assistantText.isEmpty {
+                            let inlineActions = VisionTurnClient.extractInlineActions(
+                                from: fastTurn.assistantText,
+                                pictureSize: frame.primaryViewportSize
+                            )
+                            if !inlineActions.isEmpty {
+                                let cleanFallbackReply = ModelCapabilityEmulator.sanitizeDisplayReply(fastTurn.assistantText)
+                                dispatch.plainTextLines = cleanFallbackReply.isEmpty ? [] : [cleanFallbackReply]
+                                for rawAction in inlineActions {
+                                    if interruptedForLiveSteering { break }
+                                    let action: DesktopAction = (coordSpace == .norm1000)
+                                        ? ModelCapabilityEmulator.convertFromNorm1000(action: rawAction, pictureSize: frame.primaryViewportSize)
+                                        : ModelCapabilityEmulator.adaptNormalizedCoordinates(action: rawAction, pictureSize: frame.primaryViewportSize)
+                                    let actionResult = await executeGuardedAction(
+                                        action,
+                                        callID: "fast_inline_\(step)_\(dispatch.executedActions.count + 1)",
+                                        captureTs: captureTs,
+                                        readyTs: readyTs,
+                                        focus: stepFocus,
+                                        latestFrame: frame,
+                                        taskID: currentTaskID
+                                    )
+                                    dispatch.executedActions.append(action)
+                                    if case .drag = action {
+                                        dispatch.hadVisualDragOrDrawing = true
+                                    }
+                                    if !actionResult.wasGrounded {
+                                        dispatch.hadUngroundedRawClick = true
+                                    }
+                                    dispatch.feedback.append(("fast_inline_\(dispatch.executedActions.count)", action.humanSummary, actionResult.message))
+                                    if actionResult.didStop {
+                                        dispatch.shouldStop = true
+                                        dispatch.doneSummary = actionResult.stopSummary
+                                        break
+                                    }
+                                    if actionResult.message.hasPrefix("Blocked") { break }
+                                }
+                            }
+                        }
+
                         let replySummary = !dispatch.spokenLines.isEmpty
                             ? dispatch.spokenLines.joined(separator: " ")
                             : (!dispatch.plainTextLines.isEmpty ? dispatch.plainTextLines.joined(separator: " ") : ModelCapabilityEmulator.sanitizeDisplayReply(fastTurn.assistantText))
@@ -2196,6 +2238,7 @@ public final class DesktopSession {
                 var stopSummary: String?
 
                 if !turn.toolCalls.isEmpty {
+                    var layoutChangedSinceCapture = false
                     for (callIdx, call) in turn.toolCalls.enumerated() {
                         if Task.isCancelled { break }
                         if interruptedForLiveSteering {
@@ -2206,7 +2249,22 @@ public final class DesktopSession {
                             ))
                             continue
                         }
-                        let layoutBefore = (callIdx + 1 < turn.toolCalls.count && Self.isLayoutChangingAction(call.action))
+                        if layoutChangedSinceCapture && Self.requiresFreshCoordinates(call.action) {
+                            for remaining in turn.toolCalls[callIdx...] {
+                                pendingToolFeedback.append((
+                                    remaining.id,
+                                    remaining.name,
+                                    "Skipped stale batched action: window layout changed earlier in this turn — re-observing fresh UI."
+                                ))
+                            }
+                            log.append(
+                                channel: .system,
+                                title: "Deferred mid-batch layout guard",
+                                detail: "Paused before coordinate-dependent \(call.action.humanSummary) after earlier layout change."
+                            )
+                            break
+                        }
+                        let layoutBefore = (callIdx + 1 < turn.toolCalls.count && !layoutChangedSinceCapture && Self.isLayoutChangingAction(call.action))
                             ? targetWindowLayoutSignature()
                             : nil
                         let result = await executeGuardedAction(
@@ -2236,21 +2294,11 @@ public final class DesktopSession {
                             break
                         }
                         if let layoutBefore {
-                            try? await Task.sleep(for: .milliseconds(120))
+                            try? await Task.sleep(for: .milliseconds(90))
                             if targetWindowLayoutSignature() != layoutBefore {
-                                for remaining in turn.toolCalls[(callIdx + 1)...] {
-                                    pendingToolFeedback.append((
-                                        remaining.id,
-                                        remaining.name,
-                                        "Skipped stale batched action: window layout changed after \(call.action.humanSummary) — re-observing fresh UI."
-                                    ))
-                                }
-                                log.append(
-                                    channel: .system,
-                                    title: "Mid-batch layout change detected",
-                                    detail: "Skipped \(turn.toolCalls.count - callIdx - 1) stale queued tool call(s) after \(call.action.humanSummary)."
-                                )
-                                break
+                                // Allow coordinate-free follow-ups (`hotkey`, `type_text`, `press_key`, `sleep`)
+                                // in the same turn; pause only if a later coordinate-dependent action arrives.
+                                layoutChangedSinceCapture = true
                             }
                         }
                     }

@@ -527,19 +527,38 @@ public enum DesktopCommandParser {
             }
             return .click(button: btn, count: cnt, point: pt)
 
-        case "drag_mouse", "drag":
-            guard let x1 = doubleVal(arguments["from_x"] ?? arguments["start_x"]),
-                  let y1 = doubleVal(arguments["from_y"] ?? arguments["start_y"]),
-                  let x2 = doubleVal(arguments["to_x"] ?? arguments["end_x"]),
-                  let y2 = doubleVal(arguments["to_y"] ?? arguments["end_y"]) else { return nil }
+        case "drag_mouse", "drag", "stroke":
             let btn = MouseButtonKind(rawValue: (arguments["button"] as? String)?.lowercased() ?? "left") ?? .left
-            return .drag(
-                from: CGPoint(x: x1, y: y1),
-                to: CGPoint(x: x2, y: y2),
-                waypoints: [],
-                button: btn,
-                speed: doubleVal(arguments["speed"])
-            )
+            let speed = doubleVal(arguments["speed"])
+            var parsedWaypoints: [CGPoint] = []
+            if let rawPts = (arguments["waypoints"] as? [Any]) ?? (arguments["points"] as? [Any]) {
+                for item in rawPts {
+                    if let pair = item as? [Any], pair.count >= 2,
+                       let px = doubleVal(pair[0]), let py = doubleVal(pair[1]) {
+                        parsedWaypoints.append(CGPoint(x: px, y: py))
+                    } else if let obj = item as? [String: Any],
+                              let px = doubleVal(obj["x"]), let py = doubleVal(obj["y"]) {
+                        parsedWaypoints.append(CGPoint(x: px, y: py))
+                    }
+                }
+            }
+            if let x1 = doubleVal(arguments["from_x"] ?? arguments["start_x"]),
+               let y1 = doubleVal(arguments["from_y"] ?? arguments["start_y"]),
+               let x2 = doubleVal(arguments["to_x"] ?? arguments["end_x"]),
+               let y2 = doubleVal(arguments["to_y"] ?? arguments["end_y"]) {
+                return .drag(
+                    from: CGPoint(x: x1, y: y1),
+                    to: CGPoint(x: x2, y: y2),
+                    waypoints: parsedWaypoints,
+                    button: btn,
+                    speed: speed
+                )
+            }
+            if parsedWaypoints.count >= 2, let first = parsedWaypoints.first, let last = parsedWaypoints.last {
+                let mids = parsedWaypoints.count > 2 ? Array(parsedWaypoints[1..<(parsedWaypoints.count - 1)]) : []
+                return .drag(from: first, to: last, waypoints: mids, button: btn, speed: speed)
+            }
+            return nil
 
         case "scroll_screen", "scroll":
             let dy = Int32(doubleVal(arguments["dy"] ?? arguments["delta_y"]) ?? 0)

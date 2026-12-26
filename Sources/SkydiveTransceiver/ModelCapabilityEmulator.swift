@@ -342,15 +342,24 @@ public enum ModelCapabilityEmulator {
     /// replies before HUD rendering and TTS playback while keeping Markdown links and code indices intact.
     public static func sanitizeDisplayReply(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        guard let regex = try? NSRegularExpression(pattern: #"\s*\[\s*cite\s*:\s*[0-9,\s-]+\]"#, options: [.caseInsensitive]) else {
-            return text
+        var working = text
+        var didModify = false
+        let tagged = scanTaggedBlocks(in: working)
+        if !tagged.isEmpty {
+            didModify = true
+            for block in tagged.reversed() {
+                working.removeSubrange(block.fullRange)
+            }
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard regex.firstMatch(in: text, options: [], range: range) != nil else {
-            return text
+        if let regex = try? NSRegularExpression(pattern: #"\s*\[\s*cite\s*:\s*[0-9,\s-]+\]"#, options: [.caseInsensitive]) {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            if regex.firstMatch(in: working, options: [], range: range) != nil {
+                didModify = true
+                working = regex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: "")
+            }
         }
-        let stripped = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
-        return stripped
+        guard didModify else { return text }
+        return working
             .replacingOccurrences(of: " .", with: ".")
             .replacingOccurrences(of: " 。", with: "。")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,6 +387,14 @@ public enum ModelCapabilityEmulator {
 
         var results: [(name: String, arguments: [String: Any])] = []
         for rawBlock in blocks {
+            // Support Qwen3 / Qwen4 native XML tool-call syntax:
+            // `<function=click><parameter=X>600</parameter><parameter=Y>850</parameter></function>`
+            let xmlCalls = parseXMLFunctionToolCalls(from: rawBlock)
+            if !xmlCalls.isEmpty {
+                results.append(contentsOf: xmlCalls)
+                continue
+            }
+
             let normalized = stripFencesAndTrailingCommas(rawBlock)
             guard let data = normalized.data(using: .utf8),
                   let parsed = try? JSONSerialization.jsonObject(with: data) else {
@@ -541,5 +558,65 @@ public enum ModelCapabilityEmulator {
             }
         }
         return [:]
+    }
+
+    /// Parses Qwen3 / Qwen4 XML tool calls inside `<tool_call>...</tool_call>`:
+    /// `<function=click_mouse><parameter=x>600</parameter><parameter=y>850</parameter></function>`
+    /// Normalizes parameter keys to lowercase so uppercase aliases like `X`/`Y` match desktop parsers.
+    private static func parseXMLFunctionToolCalls(from rawBlock: String) -> [(name: String, arguments: [String: Any])] {
+        guard rawBlock.range(of: "<function=", options: .caseInsensitive) != nil else { return [] }
+        var results: [(name: String, arguments: [String: Any])] = []
+        var cursor = rawBlock.startIndex
+
+        while let fnOpen = rawBlock.range(of: "<function=", options: .caseInsensitive, range: cursor..<rawBlock.endIndex) {
+            guard let nameEnd = rawBlock[fnOpen.upperBound...].firstIndex(of: ">") else { break }
+            let fnName = String(rawBlock[fnOpen.upperBound..<nameEnd])
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
+            let bodyStart = rawBlock.index(after: nameEnd)
+            let bodyEnd: String.Index
+            if let fnClose = rawBlock.range(of: "</function>", options: .caseInsensitive, range: bodyStart..<rawBlock.endIndex) {
+                bodyEnd = fnClose.lowerBound
+                cursor = fnClose.upperBound
+            } else {
+                bodyEnd = rawBlock.endIndex
+                cursor = rawBlock.endIndex
+            }
+
+            guard !fnName.isEmpty else { continue }
+            let body = String(rawBlock[bodyStart..<bodyEnd])
+            var args: [String: Any] = [:]
+            var pCursor = body.startIndex
+            while let pOpen = body.range(of: "<parameter=", options: .caseInsensitive, range: pCursor..<body.endIndex) {
+                guard let keyEnd = body[pOpen.upperBound...].firstIndex(of: ">") else { break }
+                let rawKey = String(body[pOpen.upperBound..<keyEnd])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
+                let valStart = body.index(after: keyEnd)
+                guard let pClose = body.range(of: "</parameter>", options: .caseInsensitive, range: valStart..<body.endIndex) else {
+                    break
+                }
+                let rawVal = String(body[valStart..<pClose.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                pCursor = pClose.upperBound
+                guard !rawKey.isEmpty else { continue }
+                let key = rawKey.lowercased()
+                args[key] = parseXMLParameterValue(rawVal)
+            }
+            results.append((name: fnName, arguments: args))
+        }
+        return results
+    }
+
+    private static func parseXMLParameterValue(_ raw: String) -> Any {
+        let lower = raw.lowercased()
+        if lower == "true" { return true }
+        if lower == "false" { return false }
+        if let intVal = Int(raw) { return intVal }
+        if let dblVal = Double(raw), dblVal.isFinite { return dblVal }
+        if (raw.hasPrefix("[") && raw.hasSuffix("]")) || (raw.hasPrefix("{") && raw.hasSuffix("}")),
+           let data = raw.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            return json
+        }
+        return raw
     }
 }
