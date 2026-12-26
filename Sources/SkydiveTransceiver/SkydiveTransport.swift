@@ -523,7 +523,8 @@ public actor VisionTurnClient {
             responseBody: data
         )
         if !accountQuotaExhausted && [429, 502, 503].contains(http.statusCode) {
-            try await Task.sleep(for: .milliseconds(1200))
+            let delayMs = Self.retryDelayMilliseconds(from: http, defaultMs: 1200)
+            try await Task.sleep(for: .milliseconds(delayMs))
             let (retryData, retryHTTP) = try await performOpenAIRequest(primaryRequest, onTextDelta: onTextDelta, onLine: onLine)
             data = retryData
             http = retryHTTP
@@ -1272,6 +1273,21 @@ public actor VisionTurnClient {
         return request
     }
 
+    /// Parses numeric `Retry-After` seconds from an HTTP response and clamps into `[1_000, 8_000]` ms.
+    public static func retryDelayMilliseconds(from response: HTTPURLResponse, defaultMs: Int = 1200) -> Int {
+        let clampedDefault = max(0, defaultMs)
+        guard let rawHeader = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHeader.isEmpty,
+              let seconds = Double(rawHeader),
+              seconds.isFinite,
+              seconds > 0 else {
+            return clampedDefault
+        }
+        let ms = Int((seconds * 1000.0).rounded())
+        return min(8_000, max(1_000, ms))
+    }
+
     /// Executes an OpenAI-compatible Chat Completions request with SSE streaming (`stream: true`)
     /// when `onTextDelta` is supplied, streaming visible assistant text live while preserving full
     /// compatibility with non-streaming JSON servers and error/retry pipelines.
@@ -1551,7 +1567,8 @@ public actor VisionTurnClient {
         var http = response as? HTTPURLResponse
 
         if let status = http?.statusCode, [429, 502, 503].contains(status) {
-            try await Task.sleep(for: .milliseconds(1200))
+            let delayMs = http.map { Self.retryDelayMilliseconds(from: $0, defaultMs: 1200) } ?? 1200
+            try await Task.sleep(for: .milliseconds(delayMs))
             let (retryData, retryResponse) = try await session.data(for: request)
             data = retryData
             http = retryResponse as? HTTPURLResponse
