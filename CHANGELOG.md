@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added & Improved
+- **Qwen3/Qwen4 XML Tool Parser, Explicit Instant `reasoning_effort` & Multi-Process Browser Focus**:
+  - Added Qwen XML `<tool_call>` / `<function_call>` parsing and `reasoning_effort: "none"` wire support for Instant/no-thinking mode (`SkydiveTransport`, `ModelCapabilityEmulator`).
+  - Added deferred mid-batch layout guard for standard tool calls and guarded against runaway loops on consecutive empty `fast_line_stream` turns (`DesktopSession`).
+  - Returned focus on direct pill clicks (`BorrowedFocusController`) and activated multi-process browsers prior to keyboard actions (`DesktopSession`).
+  - Prevented background full-desktop `SCStream` updates from clobbering window-scoped coordinate geometry (`DesktopSession`) and hardened Cryptex app discovery paths for CI hygiene (`MacAppFocusController`).
 - **Anthropic `claude-sonnet-5-5` Adaptive Thinking & High-Hit-Rate Caching** (PR #2 by `@baily-zhang`): native Adaptive Thinking + `output_config.effort`, 3-breakpoint `cache_control: ephemeral`, OpenAI sticky `prompt_cache_key`, slimmed 15 core tools (+ 3 on-demand annotation tools), and Freefall-style `8 → 4` chunked rolling image pool.
 - **Dual-Track Voice Companion & CoreAudio Hardening** (PR #5 & PR #6 by `@baily-zhang`): parallel image-free voice companion responding while desktop automation runs uninterrupted, async non-blocking microphone start/stop, typing-induced VAD suppression, CoreAudio HAL `-10868` device pre-check + `AVCaptureSession` fallback, and TTS-end speech-preservation guard.
 - **120Hz Smooth Freehand Drawing & Visual Completion Gate**: continuous dense-sampled `performSmoothDrag`, tolerant multi-point `stroke`/`drag` coordinate parsing, 100-unit interior coordinate grid with 200-unit intersection labels (`SetOfMarksAnnotator`), post-draw visual verification gate before trusting `done`, deferred coordinate-only mid-batch layout guard, mid-task prose continuation nudge, and macOS Cryptex (`Safari.app`) + localized app discovery (`MacAppFocusController`).
