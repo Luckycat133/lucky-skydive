@@ -131,10 +131,12 @@ public final class BorrowedFocusController {
     }
 
     /// Returns focus to the borrowed application if Skydive still holds focus and the borrow is fresh.
+    /// Falls back to `lastObservedExternalApp` when the user clicked Skydive's floating pill directly
+    /// (bypassing `captureCurrentFrontmostIfExternal`).
     /// Returns the name of the re-activated app if focus was returned.
     @discardableResult
     public func returnFocusIfAppropriate(now: Date = Date()) -> String? {
-        let borrow = currentBorrow
+        let borrow = currentBorrow ?? lastObservedExternalApp
         currentBorrow = nil
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let selfPID = ProcessInfo.processInfo.processIdentifier

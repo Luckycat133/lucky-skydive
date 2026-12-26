@@ -2611,7 +2611,11 @@ public final class DesktopSession {
 
     private static func isChromiumOrElectronBundle(_ bundleID: String?) -> Bool {
         guard let b = bundleID?.lowercased(), !b.isEmpty else { return false }
-        let markers = ["chrome", "chromium", "electron", "vscode", "cursor", "codex", "antigravity", "slack", "discord", "notion", "arc", "brave", "edge"]
+        let markers = [
+            "safari", "webkit", "firefox", "zen", "orion", "opera", "vivaldi",
+            "chrome", "chromium", "electron", "vscode", "cursor", "codex", "antigravity",
+            "slack", "discord", "notion", "arc", "brave", "edge"
+        ]
         return markers.contains { b.contains($0) }
     }
 
@@ -3183,6 +3187,32 @@ public final class DesktopSession {
         defer { physicalMonitor.isAgentOperating = false }
 
         do {
+            // Never deliver keyboard/drag events while Skydive itself still holds foreground focus,
+            // and activate multi-process browser/Electron targets (Safari/Chrome/Firefox/etc.) before
+            // posting keyboard shortcuts so WebContent/renderer processes actually receive them.
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            let currentFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if !activeCaptureScopeIsDesktop,
+               let pin = activeTargetWindowPin,
+               pin.ownerPID != selfPID {
+                let needsTargetActivation: Bool
+                switch resolvedAction {
+                case .press, .hotkey, .text:
+                    needsTargetActivation = (currentFrontPID == selfPID)
+                        || (pin.ownerPID != currentFrontPID && Self.isChromiumOrElectronBundle(pin.ownerBundleIdentifier))
+                case .drag:
+                    needsTargetActivation = (currentFrontPID == selfPID)
+                default:
+                    needsTargetActivation = false
+                }
+                if needsTargetActivation,
+                   let targetApp = NSRunningApplication(processIdentifier: pin.ownerPID),
+                   !targetApp.isTerminated {
+                    targetApp.activate(options: [])
+                    try? await Task.sleep(for: .milliseconds(70))
+                }
+            }
+
             // CUA background keyboard delivery (`CGEvent.postToPid`) when targeting a backgrounded native app
             var executedInBackground = false
             if !activeCaptureScopeIsDesktop,
