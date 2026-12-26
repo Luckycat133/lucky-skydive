@@ -10,6 +10,8 @@ An open-source, bring-your-own-key (BYOK) & local-first native macOS Swift / Swi
 
 > Independent clean-room open-source project — not affiliated with Apple or OpenAI. See [DISCLAIMER.md](DISCLAIMER.md).
 
+> **Showcase Demo (Coming Soon):** Add a short screen recording or GIF at `docs/assets/demo.gif` (or link a GitHub Release video) to preview 120Hz drawing, window-scoped CUA grounding, and dual-track voice.
+
 > **Why Lucky Skydive?**
 > Bring **any** multimodal model — local Apple Silicon MLX / Ollama, OpenRouter `:free`, Anthropic Claude, OpenAI-compatible gateways, or native OpenAI Realtime / Gemini Live WebSockets. Client-side emulation (`ModelCapabilityEmulator`, simulated full-duplex voice, and local multi-turn context) bridges OpenAI-exclusive capabilities so every model gets the complete Skydive experience.
 

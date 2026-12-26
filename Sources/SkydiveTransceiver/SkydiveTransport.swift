@@ -883,6 +883,20 @@ public actor VisionTurnClient {
         } else {
             resolvedEffort = profile.effectiveReasoningEffort
         }
+        if resolvedEffort == .none {
+            let slug = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .split(separator: "/")
+                .last
+                .map(String.init) ?? model.lowercased()
+            // Hybrid-thinking models (Qwen3/Qwen4/QwQ, GPT-5.1+) enable thinking by default when
+            // `reasoning_effort` is omitted, so `.none` / Instant must explicitly send `"none"`.
+            let explicitNonePrefixes = ["qwen3", "qwen4", "qwq", "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4"]
+            if explicitNonePrefixes.contains(where: { slug.hasPrefix($0) }) {
+                return ["reasoning_effort": "none"]
+            }
+            return [:]
+        }
         guard let effortValue = resolvedEffort.openAIReasoningEffortValue else {
             return [:]
         }

@@ -9,6 +9,8 @@
 
 > **独立开源声明**：本项目为独立的洁净室开源实现，与 Apple 或 OpenAI 无关联，不包含任何闭源二进制或专有素材。详见 [DISCLAIMER.md](DISCLAIMER.md)。
 
+> **演示视频/动图占位**：后续可将录屏或 GIF 放至 `docs/assets/demo.gif`（或关联 GitHub Release 演示链接），展示单窗口零漂移定位、120Hz 手绘与双轨语音。
+
 ---
 
 ## 核心特性

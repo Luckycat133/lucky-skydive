@@ -143,4 +143,65 @@ final class ModelPresetsAndParserRegressionTests: XCTestCase {
         XCTAssertTrue(formatted.contains("<attached_file name=\"notes.txt\">"), formatted)
         XCTAssertTrue(formatted.contains("hello world"), formatted)
     }
+
+    func testExtractInlineActionsParsesQwenXMLToolCallAndSanitizesDisplay() {
+        let fixture = """
+        我先在画布下方点击。<tool_call>
+        <function=click>
+        <parameter=scope>window</parameter>
+        <parameter=X>600</parameter>
+        <parameter=Y>850</parameter>
+        </function>
+        </tool_call>
+        """
+        let payloads = ModelCapabilityEmulator.extractEmulatedToolCallPayloads(from: fixture)
+        XCTAssertEqual(payloads.count, 1)
+        XCTAssertEqual(payloads[0].name, "click")
+        XCTAssertEqual(payloads[0].arguments["x"] as? Int, 600)
+        XCTAssertEqual(payloads[0].arguments["y"] as? Int, 850)
+
+        let actions = VisionTurnClient.extractInlineActions(from: fixture, pictureSize: CGSize(width: 1280, height: 720))
+        XCTAssertEqual(actions.count, 1)
+        XCTAssertEqual(actions.first, .click(button: .left, count: .single, point: CGPoint(x: 600, y: 850)))
+
+        let clean = ModelCapabilityEmulator.sanitizeDisplayReply(fixture)
+        XCTAssertEqual(clean, "我先在画布下方点击。")
+        XCTAssertFalse(clean.contains("<tool_call>"))
+    }
+
+    func testQwen4InstantEffortEmitsExplicitNoneReasoningEffort() {
+        let qwenInstant = EngineProfile(
+            name: "Local Qwen4 Instant",
+            provider: .openAICompatible,
+            baseURL: "http://127.0.0.1:7613/v1",
+            model: "qwen4-35b-a3b",
+            reasoningEffort: .none
+        )
+        XCTAssertEqual(
+            VisionTurnClient.reasoningEffortPayload(for: qwenInstant)["reasoning_effort"] as? String,
+            "none"
+        )
+    }
+
+    func testDragMouseToolCallSupportsWaypoints() {
+        let action = DesktopCommandParser.parseToolCall(
+            name: "drag_mouse",
+            arguments: [
+                "from_x": 100, "from_y": 200,
+                "to_x": 400, "to_y": 500,
+                "waypoints": [[200, 260], [300, 380]]
+            ],
+            pictureSize: CGSize(width: 1000, height: 1000)
+        )
+        XCTAssertEqual(
+            action,
+            .drag(
+                from: CGPoint(x: 100, y: 200),
+                to: CGPoint(x: 400, y: 500),
+                waypoints: [CGPoint(x: 200, y: 260), CGPoint(x: 300, y: 380)],
+                button: .left,
+                speed: nil
+            )
+        )
+    }
 }
