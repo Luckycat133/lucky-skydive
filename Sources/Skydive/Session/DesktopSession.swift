@@ -164,6 +164,7 @@ public final class DesktopSession {
     /// CUA-style window-first capture state (default: capture active target window, not full desktop).
     private var activeCaptureScopeIsDesktop: Bool = false
     private var activeTargetWindowPin: SkydiveWindowPin?
+    private var captureScopeGeneration: UInt64 = 0
     private var activeZoomDesktopRect: CGRect?
     private var activeZoomImageSize: CGSize?
     private var lastTaskCompletedAt: Date?
@@ -419,10 +420,11 @@ public final class DesktopSession {
         }
         screenCapture.onFrame = { [weak self] frame in
             guard let self else { return }
+            let capturedGeneration = self.captureScopeGeneration
             Task { @MainActor in
                 // Never let the background full-desktop SCStream overwrite window-scoped
-                // coordinate geometry while a vision task is actively running.
-                if self.runState != .working {
+                // coordinate geometry while a vision task is actively running or across scope transitions.
+                if self.runState != .working, capturedGeneration == self.captureScopeGeneration {
                     self.desktopInput.updateGeometry(displayBounds: frame.displayBounds, pictureSize: frame.primaryViewportSize)
                 }
                 self.attachOverlay(toDisplayID: frame.displayID, displayUUID: frame.displayUUID)
@@ -1124,6 +1126,7 @@ public final class DesktopSession {
         }
 
         _ = teardownGuard.advance()
+        captureScopeGeneration &+= 1
         runState = .working
         glassForm = .collapsed
         // Return borrowed focus back to the user's prior app before Step 1 captures AX tree or types/clicks.
@@ -1332,10 +1335,16 @@ public final class DesktopSession {
                     if let pin = resolvedWindowPin {
                         captureConfig.pinnedWindowID = pin.windowID
                         captureConfig.pinnedWindowTitle = pin.windowTitle
+                        if activeTargetWindowPin?.windowID != pin.windowID {
+                            captureScopeGeneration &+= 1
+                        }
                         activeTargetWindowPin = pin
                     } else {
                         captureConfig.pinnedWindowID = nil
                         captureConfig.pinnedWindowTitle = nil
+                        if activeTargetWindowPin != nil {
+                            captureScopeGeneration &+= 1
+                        }
                         activeTargetWindowPin = nil
                     }
                 } else {
@@ -2736,6 +2745,7 @@ public final class DesktopSession {
             }
             activeTargetWindowPin = target
             activeCaptureScopeIsDesktop = false
+            captureScopeGeneration &+= 1
             activeZoomDesktopRect = nil
             activeZoomImageSize = nil
             let msg = "OK: selected window wid=\(target.windowID) \(target.ownerName) \"\(target.windowTitle)\" in background (use focus_app only if foreground focus is required)."
@@ -2745,6 +2755,7 @@ public final class DesktopSession {
 
         if case .captureScope(let desktop) = action {
             activeCaptureScopeIsDesktop = desktop
+            captureScopeGeneration &+= 1
             activeZoomDesktopRect = nil
             activeZoomImageSize = nil
             let msg = desktop
@@ -2777,6 +2788,7 @@ public final class DesktopSession {
             let msg = await MacAppFocusController.focusApplication(named: appName)
             activeTargetWindowPin = nil
             activeCaptureScopeIsDesktop = false
+            captureScopeGeneration &+= 1
             activeZoomDesktopRect = nil
             activeZoomImageSize = nil
             log.append(channel: .command, title: action.humanSummary, detail: msg)

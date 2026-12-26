@@ -99,6 +99,27 @@ public enum ModelCapabilityEmulator {
         return markers.contains { lower.contains($0) }
     }
 
+    private static let quotaResetFormatterLock = NSLock()
+    private static var quotaResetFormatters: [String: DateFormatter] = [:]
+
+    private static func formatQuotaResetTimestamp(_ date: Date, timeZone: TimeZone) -> String {
+        let key = "\(timeZone.identifier)_\(timeZone.secondsFromGMT())"
+        quotaResetFormatterLock.lock()
+        defer { quotaResetFormatterLock.unlock() }
+        let formatter: DateFormatter
+        if let existing = quotaResetFormatters[key] {
+            formatter = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "en_US_POSIX")
+            created.timeZone = timeZone
+            created.dateFormat = "HH:mm"
+            quotaResetFormatters[key] = created
+            formatter = created
+        }
+        return formatter.string(from: date)
+    }
+
     /// Extracts a human-readable rate-limit reset hint from OpenRouter / OpenAI error metadata
     /// headers (e.g. `X-RateLimit-Reset` in epoch milliseconds or seconds).
     public static func formatQuotaResetHint(from responseBody: Data, timeZone: TimeZone = .current) -> String? {
@@ -118,10 +139,7 @@ public enum ModelCapabilityEmulator {
         guard let rawReset, rawReset > 1_000_000_000 else { return nil }
         let epochSeconds = rawReset > 10_000_000_000 ? (rawReset / 1000.0) : rawReset
         let resetDate = Date(timeIntervalSince1970: epochSeconds)
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "HH:mm"
-        return "resets at \(formatter.string(from: resetDate))"
+        return "resets at \(formatQuotaResetTimestamp(resetDate, timeZone: timeZone))"
     }
 
     /// Optimal capture-resolution tuning for different model deployment classes so local MLX/Ollama
