@@ -804,6 +804,20 @@ final class VoiceFallbackAndVADConfigTests: XCTestCase {
             FastLineCommandParser.parse(line: "drag nan 20 30 40"),
             .plainText("drag nan 20 30 40")
         )
+
+        // Verify NORM1000 -> window-scoped picture -> desktop coordinate mapping has zero scale drift
+        let windowBounds = CGRect(x: 0, y: 30, width: 1460, height: 960)
+        let windowPicture = CGSize(width: 1280, height: 842)
+        let input = DesktopInput(settings: DesktopInputSettings())
+        input.updateGeometry(displayBounds: windowBounds, pictureSize: windowPicture)
+        let normClick = DesktopAction.click(button: .left, count: .single, point: CGPoint(x: 41, y: 255))
+        if case .click(_, _, let picPt?) = ModelCapabilityEmulator.convertFromNorm1000(action: normClick, pictureSize: windowPicture) {
+            let desktopPt = input.desktopPoint(from: picPt)
+            XCTAssertEqual(desktopPt.x, 60, accuracy: 2.0)
+            XCTAssertEqual(desktopPt.y, 275, accuracy: 2.0)
+        } else {
+            XCTFail("Expected converted click action")
+        }
     }
 
     func testFastLinePromptIsUltraLeanAndOmitsToolSchemasInRequest() throws {

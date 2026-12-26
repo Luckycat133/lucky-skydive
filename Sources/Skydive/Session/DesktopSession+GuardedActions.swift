@@ -345,6 +345,22 @@ extension DesktopSession {
                     let displayPath = $0.taskID == 0 ? $0.path : "task\($0.taskID)/\($0.path)"
                     return "\(displayPath): \($0.content.prefix(160))"
                 }.joined(separator: "\n")
+
+            case .learnHotword(let term):
+                await adaptiveMemory.learnHotword(term)
+                return "Learned hotword: \(term)"
+
+            case .learnCorrection(let misheard, let replacement):
+                await adaptiveMemory.learnASRCorrection(misheard: misheard, replacement: replacement)
+                return "Learned ASR correction: \(misheard) -> \(replacement)"
+
+            case .learnAlias(let phrase, let target):
+                await adaptiveMemory.learnAlias(phrase: phrase, target: target)
+                return "Learned alias: \(phrase) -> \(target)"
+
+            case .learnWorkflow(let trigger, let appContext, let steps):
+                await adaptiveMemory.recordWorkflow(trigger: trigger, appContext: appContext, steps: steps)
+                return "Learned workflow: \(trigger) (\(steps.count) steps)"
             }
         }
 

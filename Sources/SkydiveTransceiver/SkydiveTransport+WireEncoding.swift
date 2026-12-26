@@ -1,4 +1,5 @@
 import CoreGraphics
+import DesktopCapture
 import DesktopControl
 import Foundation
 import SkydiveSupport

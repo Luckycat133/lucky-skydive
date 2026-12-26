@@ -504,6 +504,12 @@ public enum DesktopCommandParser {
         case "click_mouse", "click", "click_element":
             let btn = MouseButtonKind(rawValue: (arguments["button"] as? String)?.lowercased() ?? "left") ?? .left
             let cnt = ClickCountKind(rawValue: (arguments["click_type"] as? String)?.lowercased() ?? "single") ?? .single
+            if let eid = doubleVal(arguments["element_id"] ?? arguments["ax_id"] ?? (name == "click_element" ? arguments["id"] : nil)) {
+                let intID = Int(eid.rounded())
+                if intID > 0 {
+                    return .clickElement(id: intID, button: btn, count: cnt)
+                }
+            }
             let hasX = arguments["x"] != nil && !(arguments["x"] is NSNull)
             let hasY = arguments["y"] != nil && !(arguments["y"] is NSNull)
             let pt: CGPoint?

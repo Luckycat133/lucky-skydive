@@ -35,7 +35,6 @@ public struct GeminiFunctionResponseItem: Sendable, Equatable {
 public actor RealtimeVoiceTransceiver {
     private let profile: EngineProfile
     private let apiKey: String
-    private let session: URLSession
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var lastPictureSize: CGSize = CGSize(width: 1440, height: 900)
@@ -64,10 +63,6 @@ public actor RealtimeVoiceTransceiver {
     public init(profile: EngineProfile, apiKey: String) {
         self.profile = profile
         self.apiKey = apiKey
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        self.session = URLSession(configuration: config)
     }
 
     // MARK: - Pure Wire Builders & Parsers
@@ -308,7 +303,7 @@ public actor RealtimeVoiceTransceiver {
             throw SkydiveError.invalidConfiguration("\(profile.provider.displayName) does not use WebSocket realtime mode.")
         }
 
-        let ws = session.webSocketTask(with: request)
+        let ws = URLSession.shared.webSocketTask(with: request)
         self.webSocketTask = ws
         ws.resume()
 

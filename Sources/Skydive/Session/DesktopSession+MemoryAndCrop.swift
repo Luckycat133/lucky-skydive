@@ -29,6 +29,10 @@ extension DesktopSession {
             savedNotes = await taskStore.listNotes()
         }
 
+        public func reloadLearnedKnowledge() async {
+            learnedKnowledge = await adaptiveMemory.currentSnapshot()
+        }
+
         public func saveNote(taskID: Int, path: String, content: String) async {
             try? await taskStore?.writeNote(taskID: taskID, path: path, content: content)
             await reloadTasksAndNotes()
