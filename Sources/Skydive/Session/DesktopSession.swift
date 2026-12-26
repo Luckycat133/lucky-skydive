@@ -2224,6 +2224,7 @@ public final class DesktopSession {
 
                 var shouldStop = false
                 var stopSummary: String?
+                var hadVisualDrag = false
 
                 if !turn.toolCalls.isEmpty {
                     var layoutChangedSinceCapture = false
@@ -2252,7 +2253,12 @@ public final class DesktopSession {
                             )
                             break
                         }
-                        let layoutBefore = (callIdx + 1 < turn.toolCalls.count && !layoutChangedSinceCapture && Self.isLayoutChangingAction(call.action))
+                        if case .drag = call.action {
+                            hadVisualDrag = true
+                        }
+                        let hasRemainingCoordinateAction = (callIdx + 1 < turn.toolCalls.count)
+                            && turn.toolCalls[(callIdx + 1)...].contains(where: { Self.requiresFreshCoordinates($0.action) })
+                        let layoutBefore = (hasRemainingCoordinateAction && !layoutChangedSinceCapture && Self.isLayoutChangingAction(call.action))
                             ? targetWindowLayoutSignature()
                             : nil
                         let result = await executeGuardedAction(
@@ -2341,7 +2347,15 @@ public final class DesktopSession {
                     continue
                 }
 
-                if shouldStop {
+                if shouldStop && hadVisualDrag && consecutiveDoneDeferrals == 0 {
+                    shouldStop = false
+                    stopSummary = nil
+                    consecutiveDoneDeferrals += 1
+                    lastTurnHadMutatingAction = true
+                    await waitForScreenReaction(sinceFrameTimestamp: frame.timestamp, maxMilliseconds: 200)
+                    let verifyNote = "Visual verification required before finish_task: inspect the fresh canvas frame to confirm every requested shape, color, and label is clearly visible and aligned, fix any issues, then call finish_task."
+                    stepPrompt = (stepPrompt?.isEmpty == false) ? "\(stepPrompt!)\n\n\(verifyNote)" : verifyNote
+                } else if shouldStop {
                     // Flush final tool results into the retained VisionTurnClient so the next user prompt
                     // continues cleanly in the same multi-turn conversation without dangling tool_calls.
                     if !pendingToolFeedback.isEmpty {
@@ -2364,6 +2378,8 @@ public final class DesktopSession {
                     }()
                     await finishTaskSuccessfully(taskRec: taskRec, summary: resolvedSummary, executedSteps: executedActionSummaries)
                     return
+                } else {
+                    consecutiveDoneDeferrals = 0
                 }
 
                 // Brief settle pause before capturing the next visual state (skip for pure overlay drawings)
