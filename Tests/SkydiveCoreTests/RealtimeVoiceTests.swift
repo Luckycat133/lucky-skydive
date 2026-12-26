@@ -118,7 +118,7 @@ final class RealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(session["tool_choice"] as? String, "auto")
 
         let tools = try XCTUnwrap(session["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 15)
+        XCTAssertEqual(tools.count, 16)
 
         let audio = try XCTUnwrap(session["audio"] as? [String: Any])
         let input = try XCTUnwrap(audio["input"] as? [String: Any])
