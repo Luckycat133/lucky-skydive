@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lucky Skydive — 原生 macOS 实时语音与屏幕控制 Agent</title>
+  <meta name="description" content="Lucky Skydive：面向 macOS 15+ / 26–27 Liquid Glass 的开源 BYOK 与本地优先原生 Swift / Metal 桌面 Agent，支持实时语音、120Hz 屏幕标注、窗口级 CUA 控制与多后端模型兼容。" />
+  <meta name="theme-color" content="#060916" />
+
+  <!-- Open Graph / Social -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Lucky Skydive — Native macOS Real-Time Voice & Screen Control Agent" />
+  <meta property="og:description" content="Clean-room Swift / SwiftUI / AppKit / Metal recreation with Liquid Glass HUD, 120Hz drawing, window-scoped CUA grounding, and BYOK / local-first multi-backend support." />
+  <meta property="og:url" content="https://luckycat133.github.io/lucky-skydive/" />
+  <meta property="og:image" content="./assets/hero.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Lucky Skydive" />
+  <meta name="twitter:description" content="BYOK & local-first native macOS desktop agent with Liquid Glass HUD." />
+  <meta name="twitter:image" content="./assets/hero.jpg" />
+
+  <link rel="icon" type="image/png" href="./assets/logo.png" />
+  <link rel="apple-touch-icon" href="./assets/logo.png" />
+
+  <script
+    defer
+    src="https://vibefriends.com/telemetry/v1.js"
+    data-vc-product-id="cmy8hdzhx00am01qhpxsxr4vf"
+    data-vc-auth-key="vc_web_H3cpqk3rlnRlzzGshQv0qqCr2Y9ZQgQZ5qSL3NsVzIA"
+  ></script>
+
+  <style>
+    :root {
+      --bg-top: #060916;
+      --bg-mid: #091024;
+      --bg-bot: #0d1530;
+      --surface: rgba(15, 25, 56, 0.56);
+      --surface-strong: rgba(18, 30, 68, 0.78);
+      --border: rgba(164, 224, 255, 0.16);
+      --border-bright: rgba(75, 227, 255, 0.42);
+      --text: #eef6ff;
+      --muted: #9eb4d4;
+      --accent: #4be3ff;
+      --accent-soft: rgba(75, 227, 255, 0.14);
+      --accent-2: #7b9cff;
+      --ok: #5eead4;
+      --radius-lg: 24px;
+      --radius-md: 16px;
+      --radius-sm: 10px;
+      --max-w: 1120px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      overflow-x: hidden;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(920px 540px at 50% -10%, rgba(75, 227, 255, 0.18), transparent 62%),
+        radial-gradient(760px 500px at 85% 18%, rgba(123, 156, 255, 0.14), transparent 60%),
+        linear-gradient(180deg, var(--bg-top) 0%, var(--bg-mid) 52%, var(--bg-bot) 100%);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Top Nav */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px) saturate(150%);
+      -webkit-backdrop-filter: blur(18px) saturate(150%);
+      background: rgba(6, 9, 22, 0.72);
+      border-bottom: 1px solid rgba(164, 224, 255, 0.1);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      height: 64px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      font-size: 16px;
+    }
+
+    .brand img {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      object-fit: cover;
+      border: 1px solid rgba(75, 227, 255, 0.35);
+      box-shadow: 0 0 18px rgba(75, 227, 255, 0.22);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .lang-btn {
+      cursor: pointer;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: border-color 0.2s, background 0.2s;
+    }
+
+    .lang-btn:hover {
+      border-color: var(--border-bright);
+      background: var(--surface-strong);
+    }
+
+    /* Glass card */
+    .glass {
+      background: var(--surface);
+      backdrop-filter: blur(22px) saturate(155%);
+      -webkit-backdrop-filter: blur(22px) saturate(155%);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.12),
+        0 24px 60px rgba(0, 0, 0, 0.38);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 40px;
+      text-align: center;
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--accent);
+      background: rgba(75, 227, 255, 0.09);
+      border: 1px solid rgba(75, 227, 255, 0.28);
+    }
+
+    .badge.muted {
+      color: var(--muted);
+      background: rgba(158, 180, 212, 0.08);
+      border-color: rgba(164, 224, 255, 0.18);
+    }
+
+    h1 {
+      margin: 0 auto 14px;
+      max-width: 860px;
+      font-size: clamp(36px, 5.6vw, 62px);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      font-weight: 700;
+      background: linear-gradient(180deg, #ffffff 0%, #c8ecff 65%, #7be8ff 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero-en {
+      margin: 0 auto 18px;
+      font-size: 14px;
+      color: var(--accent);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      font-weight: 500;
+    }
+
+    .hero-sub {
+      margin: 0 auto 30px;
+      max-width: 720px;
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--muted);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 44px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 12px;
+      font-size: 14.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+    }
+
+    .btn:hover {
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      color: #04101c;
+      background: linear-gradient(135deg, #6beaff 0%, #4be3ff 55%, #8bb4ff 100%);
+      border-color: rgba(255, 255, 255, 0.35);
+      box-shadow: 0 10px 30px rgba(75, 227, 255, 0.28);
+    }
+
+    .btn-secondary {
+      background: var(--surface-strong);
+      color: var(--text);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-bright);
+    }
+
+    .hero-media {
+      overflow: hidden;
+      padding: 10px;
+    }
+
+    .hero-media img {
+      display: block;
+      width: 100%;
+      height: auto;
+      max-height: 540px;
+      object-fit: cover;
+      border-radius: 18px;
+      border: 1px solid rgba(164, 224, 255, 0.14);
+    }
+
+    /* Sections */
+    section {
+      padding: 64px 0;
+    }
+
+    .sec-head {
+      margin-bottom: 28px;
+    }
+
+    .sec-head h2 {
+      margin: 0 0 8px;
+      font-size: clamp(26px, 3.4vw, 38px);
+      letter-spacing: -0.02em;
+    }
+
+    .sec-head p {
+      margin: 0;
+      color: var(--muted);
+      max-width: 680px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .card {
+      padding: 24px;
+      border-radius: var(--radius-md);
+    }
+
+    .card-kicker {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14.5px;
+    }
+
+    /* Quick Start */
+    .code-box {
+      position: relative;
+      padding: 22px 24px;
+      border-radius: var(--radius-md);
+      background: rgba(4, 8, 20, 0.86);
+      border: 1px solid rgba(75, 227, 255, 0.22);
+      overflow-x: auto;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-strong);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--border-bright);
+    }
+
+    pre {
+      margin: 0;
+      padding-right: 76px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13.5px;
+      line-height: 1.65;
+      color: #d9f3ff;
+      white-space: pre;
+    }
+
+    .note {
+      margin-top: 14px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    /* Table */
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      backdrop-filter: blur(18px);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      min-width: 640px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 14px 18px;
+      border-bottom: 1px solid rgba(164, 224, 255, 0.1);
+    }
+
+    th {
+      color: var(--text);
+      font-weight: 600;
+      background: rgba(10, 18, 42, 0.65);
+    }
+
+    td {
+      color: var(--muted);
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Footer */
+    footer {
+      padding: 40px 0 64px;
+      border-top: 1px solid rgba(164, 224, 255, 0.12);
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      margin: 14px 0;
+    }
+
+    .footer-links a:hover {
+      color: var(--accent);
+    }
+
+    @media (max-width: 860px) {
+      .grid-3, .grid-2 {
+        grid-template-columns: 1fr;
+      }
+      .nav-links {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav" aria-label="Primary">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top">
+        <img src="./assets/logo.png" alt="Lucky Skydive Logo" />
+        <span>Lucky Skydive</span>
+      </a>
+      <div class="nav-links">
+        <a href="#highlights" data-i18n="nav_highlights">核心亮点</a>
+        <a href="#quickstart" data-i18n="nav_quickstart">快速开始</a>
+        <a href="#combos" data-i18n="nav_combos">模型组合</a>
+        <a href="#safety" data-i18n="nav_safety">安全与架构</a>
+      </div>
+      <button type="button" class="lang-btn" id="langToggle" aria-label="Switch language">EN / 中文</button>
+    </div>
+  </nav>
+
+  <main id="top">
+    <header class="hero">
+      <div class="wrap">
+        <div class="badges">
+          <span class="badge">macOS 15+ · Liquid Glass 26/27</span>
+          <span class="badge muted">MIT License</span>
+          <span class="badge muted">172/172 Unit Tests</span>
+        </div>
+        <div class="hero-en">Clean-Room Native macOS Desktop Agent</div>
+        <h1 data-i18n="hero_title">Lucky Skydive</h1>
+        <p class="hero-sub" data-i18n="hero_sub">
+          开源、BYOK 与本地优先的原生 macOS Swift / SwiftUI / AppKit / Metal 桌面 Agent。融合 Liquid Glass HUD、120Hz 屏幕标注、窗口级 CUA 控制与多后端实时语音。
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/Luckycat133/lucky-skydive" target="_blank" rel="noopener noreferrer" data-i18n="cta_github">GitHub 仓库</a>
+          <a class="btn btn-secondary" href="https://github.com/Luckycat133/lucky-skydive/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer" data-i18n="cta_arch">架构文档</a>
+          <a class="btn btn-secondary" href="https://vibefriends.com/products/cmy8hdzhx00am01qhpxsxr4vf" target="_blank" rel="noopener noreferrer" data-i18n="cta_vf">VibeFriends 主页</a>
+        </div>
+        <div class="glass hero-media">
+          <img src="./assets/hero.jpg" alt="Lucky Skydive macOS Liquid Glass HUD showcase" />
+        </div>
+      </div>
+    </header>
+
+    <section id="highlights">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2 data-i18n="sec_highlights_title">核心能力</h2>
+          <p data-i18n="sec_highlights_sub">独立净室复刻架构，兼容本地模型与云端多模态网关，无需绑定单一厂商。</p>
+        </div>
+        <div class="grid-3">
+          <article class="glass card">
+            <div class="card-kicker">Metal &amp; HUD</div>
+            <h3 data-i18n="h1_title">Liquid Glass 与 5 个 Metal 着色器</h3>
+            <p data-i18n="h1_desc">原生 Swift / SwiftUI / AppKit / Metal 实现，包含六瓣冰青 Blossom 等 5 个运行时着色器，macOS 15 自动降级。</p>
+          </article>
+          <article class="glass card">
+            <div class="card-kicker">120Hz Grounding</div>
+            <h3 data-i18n="h2_title">120Hz 自由标注与动态光标</h3>
+            <p data-i18n="h2_desc">DesktopDrawingOverlay 实时矢量/墨迹标注与独立 Agent 光标，配合视觉完成校验降低误判。</p>
+          </article>
+          <article class="glass card">
+            <div class="card-kicker">Window-Scoped CUA</div>
+            <h3 data-i18n="h3_title">窗口级采集与 AX 后台控制</h3>
+            <p data-i18n="h3_desc">默认基于 ScreenCaptureKit 窗口级采集，结合 AXUIElement 实时定位与 ClickPacing 点击节律控制。</p>
+          </article>
+          <article class="glass card">
+            <div class="card-kicker">BYOK &amp; Local-First</div>
+            <h3 data-i18n="h4_title">多后端模型与离线语音</h3>
+            <p data-i18n="h4_desc">支持 Apple Silicon MLX / Ollama、本地 Qwen3-ASR / 离线识别、Claude、Gemini、OpenAI、OpenRouter（:free）及原生 Realtime/Live WS。</p>
+          </article>
+          <article class="glass card">
+            <div class="card-kicker">ModelCapabilityEmulator</div>
+            <h3 data-i18n="h5_title">能力仿真与提示词缓存</h3>
+            <p data-i18n="h5_desc">为非实时或无原生工具调用端点提供仿真回退、Anthropic 3 断点缓存、OpenAI 粘性缓存与 8→4 滚动图像池。</p>
+          </article>
+          <article class="glass card">
+            <div class="card-kicker">Defense in Depth</div>
+            <h3 data-i18n="h6_title">双击 Escape 急停与安全守卫</h3>
+            <p data-i18n="h6_desc">PhysicalInputMonitor 双击 Escape 立即接管、SafetyGuardian 双层风控与 0600 权限本地凭据存储。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2 data-i18n="sec_qs_title">快速构建与运行</h2>
+          <p data-i18n="sec_qs_sub">使用仓库脚本完成工具链检查、单元测试、持久化本地签名与打包安装。</p>
+        </div>
+        <div class="code-box">
+          <button type="button" class="copy-btn" id="copyCmdBtn" data-i18n="copy_btn">复制</button>
+          <pre id="qsCode">git clone https://github.com/Luckycat133/lucky-skydive.git
+cd lucky-skydive
+
+# 0. 检查 macOS 工具链与本地模型/ASR 端点
+./scripts/doctor.sh
+
+# 1. 运行单元测试（含 Apple Silicon Metal 着色器编译）
+swift test
+
+# 2. 创建一次持久化本地签名证书（避免重建后重置 TCC 权限）
+./scripts/setup_local_signing_cert.sh
+
+# 3. 构建、签名并安装到 ~/Applications/Skydive.app
+./scripts/bundle_app.sh --install
+open ~/Applications/Skydive.app</pre>
+        </div>
+        <p class="note" data-i18n="qs_note">首次为 ~/Applications/Skydive.app 授予屏幕录制、辅助功能与麦克风权限后，后续 --install 重建可保留授权。</p>
+      </div>
+    </section>
+
+    <section id="combos">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2 data-i18n="sec_combo_title">模型与语音组合</h2>
+          <p data-i18n="sec_combo_sub">完整配方与实测延迟见仓库 docs/MODEL_COMBOS.md。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_stack">技术栈</th>
+                <th data-i18n="th_cost">成本</th>
+                <th data-i18n="th_voice">语音模式</th>
+                <th data-i18n="th_notes">说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Local MLX / Ollama + Local Qwen3-ASR</strong></td>
+                <td>$0 (Offline)</td>
+                <td>Simulated Full-Duplex</td>
+                <td data-i18n="t1_note">自动适配 1024px 采集与本地模型延迟阈值</td>
+              </tr>
+              <tr>
+                <td><strong>OpenRouter :free Vision + Local Qwen3-ASR</strong></td>
+                <td>$0 (Free tier)</td>
+                <td>Simulated Full-Duplex</td>
+                <td data-i18n="t2_note">严格 :free 故障转移与每日配额重置诊断</td>
+              </tr>
+              <tr>
+                <td><strong>Anthropic Claude + Qwen3-ASR</strong></td>
+                <td>BYOK</td>
+                <td>Dual-Track Duplex</td>
+                <td data-i18n="t3_note">自适应思考、3 断点缓存与严格交替角色</td>
+              </tr>
+              <tr>
+                <td><strong>OpenAI Realtime GA / Gemini Live</strong></td>
+                <td>BYOK</td>
+                <td>Native Full-Duplex WS</td>
+                <td data-i18n="t4_note">双向实时音频 + 节流画面帧 + FIFO 工具</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="safety">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2 data-i18n="sec_safe_title">安全边界与模块架构</h2>
+          <p data-i18n="sec_safe_sub">8 个 Swift Package Manager 目标各司其职，敏感凭据默认保存在本地 0600 文件。</p>
+        </div>
+        <div class="grid-2">
+          <div class="glass card">
+            <div class="card-kicker">Safety Invariants</div>
+            <h3 data-i18n="s1_title">物理接管与本地凭据</h3>
+            <p data-i18n="s1_desc">双击 Escape 立即中止会话并释放按键；移动鼠标或键入自动暂停；凭据存于 ~/Library/Application Support/Skydive/credentials.json（0600），支持环境变量回退。</p>
+          </div>
+          <div class="glass card">
+            <div class="card-kicker">SPM Targets</div>
+            <h3 data-i18n="s2_title">八模块清晰拆分</h3>
+            <p data-i18n="s2_desc">SkydiveSupport、SkyPermissions、AccessibilitySupport、DesktopCapture、DesktopControl、SkydiveTransceiver、Skydive 主应用与 SkydiveHelper 常驻 XPC 代理。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <strong data-i18n="disc_title">独立净室开源项目声明</strong>
+      <p data-i18n="disc_body">Lucky Skydive 为独立净室开源复刻项目，与 Apple Inc. 或 OpenAI 均无隶属、赞助或背书关系。详见仓库 DISCLAIMER.md 与 LICENSE。</p>
+      <div class="footer-links">
+        <a href="https://github.com/Luckycat133/lucky-skydive" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Luckycat133/lucky-skydive/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">ARCHITECTURE.md</a>
+        <a href="https://github.com/Luckycat133/lucky-skydive/blob/main/docs/MODEL_COMBOS.md" target="_blank" rel="noopener noreferrer">MODEL_COMBOS.md</a>
+        <a href="https://vibefriends.com/products/cmy8hdzhx00am01qhpxsxr4vf" target="_blank" rel="noopener noreferrer">VibeFriends</a>
+        <a href="https://github.com/Luckycat133/lucky-skydive/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const copyBtn = document.getElementById('copyCmdBtn');
+      const codeEl = document.getElementById('qsCode');
+      const langBtn = document.getElementById('langToggle');
+      let lang = 'zh';
+
+      const dict = {
+        en: {
+          nav_highlights: 'Highlights',
+          nav_quickstart: 'Quick Start',
+          nav_combos: 'Model Combos',
+          nav_safety: 'Safety & Arch',
+          hero_sub: 'Open-source, BYOK & local-first native macOS Swift / SwiftUI / AppKit / Metal desktop agent with Liquid Glass HUD, 120Hz drawing, window-scoped CUA, and dual-track voice.',
+          cta_github: 'GitHub Repo',
+          cta_arch: 'Architecture Docs',
+          cta_vf: 'VibeFriends Page',
+          sec_highlights_title: 'Highlights',
+          sec_highlights_sub: 'Independent clean-room architecture supporting local Apple Silicon runtimes and cloud multimodal gateways.',
+          h1_title: 'Liquid Glass & 5 Metal Shaders',
+          h1_desc: 'Native Swift / SwiftUI / AppKit / Metal with 6-petal icy-cyan Blossom and automatic macOS 15 fallback.',
+          h2_title: '120Hz Drawing & Agent Cursor',
+          h2_desc: 'DesktopDrawingOverlay freehand annotation, independent cursor overlay, and post-draw visual verification.',
+          h3_title: 'Window-Scoped CUA & AX Control',
+          h3_desc: 'ScreenCaptureKit window capture by default, live AXUIElement grounding, and ClickPacing confirmation.',
+          h4_title: 'BYOK & Local-First Multi-Backend',
+          h4_desc: 'MLX / Ollama + local Qwen3-ASR / offline STT, Claude, Gemini, OpenAI, OpenRouter (:free), and native Realtime/Live WS.',
+          h5_title: 'Capability Emulation & Caching',
+          h5_desc: 'Tool/reasoning emulation, Anthropic 3-breakpoint prompt caching, OpenAI sticky cache, and 8→4 rolling image pool.',
+          h6_title: 'Double-Escape Kill Switch & Guard',
+          h6_desc: 'PhysicalInputMonitor instant takeover, two-layer SafetyGuardian, and 0600 local credential storage.',
+          sec_qs_title: 'Quick Start',
+          sec_qs_sub: 'Verify toolchain, run tests, create a persistent local signing cert, and build ~/Applications/Skydive.app.',
+          copy_btn: 'Copy',
+          qs_note: 'Grant Screen Recording, Accessibility, and Microphone once; subsequent --install rebuilds retain permissions.',
+          sec_combo_title: 'Model & Voice Combinations',
+          sec_combo_sub: 'Full recipes and measured latencies in docs/MODEL_COMBOS.md.',
+          th_stack: 'Stack', th_cost: 'Cost', th_voice: 'Voice', th_notes: 'Notes',
+          t1_note: 'Auto-tuned 1024px captures & local latency thresholds',
+          t2_note: 'Strict :free-only failover & daily quota diagnostics',
+          t3_note: 'Adaptive Thinking, 3-breakpoint cache & strict alternation',
+          t4_note: 'Bidirectional audio + throttled frames + FIFO tools',
+          sec_safe_title: 'Safety & Architecture',
+          sec_safe_sub: 'Eight SPM targets with local 0600 credentials by default.',
+          s1_title: 'Physical Takeover & 0600 Credentials',
+          s1_desc: 'Double-Escape stops sessions immediately; credentials stored at ~/Library/Application Support/Skydive/credentials.json (0600).',
+          s2_title: 'Eight Modular SPM Targets',
+          s2_desc: 'SkydiveSupport, SkyPermissions, AccessibilitySupport, DesktopCapture, DesktopControl, SkydiveTransceiver, Skydive, and SkydiveHelper.',
+          disc_title: 'Independent Clean-Room Disclaimer',
+          disc_body: 'Lucky Skydive is an independent clean-room open-source recreation, not affiliated with Apple Inc. or OpenAI. See DISCLAIMER.md and LICENSE.'
+        },
+        zh: {
+          nav_highlights: '核心亮点',
+          nav_quickstart: '快速开始',
+          nav_combos: '模型组合',
+          nav_safety: '安全与架构',
+          hero_sub: '开源、BYOK 与本地优先的原生 macOS Swift / SwiftUI / AppKit / Metal 桌面 Agent。融合 Liquid Glass HUD、120Hz 屏幕标注、窗口级 CUA 控制与多后端实时语音。',
+          cta_github: 'GitHub 仓库',
+          cta_arch: '架构文档',
+          cta_vf: 'VibeFriends 主页',
+          sec_highlights_title: '核心能力',
+          sec_highlights_sub: '独立净室复刻架构，兼容本地模型与云端多模态网关，无需绑定单一厂商。',
+          h1_title: 'Liquid Glass 与 5 个 Metal 着色器',
+          h1_desc: '原生 Swift / SwiftUI / AppKit / Metal 实现，包含六瓣冰青 Blossom 等 5 个运行时着色器，macOS 15 自动降级。',
+          h2_title: '120Hz 自由标注与动态光标',
+          h2_desc: 'DesktopDrawingOverlay 实时矢量/墨迹标注与独立 Agent 光标，配合视觉完成校验降低误判。',
+          h3_title: '窗口级采集与 AX 后台控制',
+          h3_desc: '默认基于 ScreenCaptureKit 窗口级采集，结合 AXUIElement 实时定位与 ClickPacing 点击节律控制。',
+          h4_title: '多后端模型与离线语音',
+          h4_desc: '支持 Apple Silicon MLX / Ollama、本地 Qwen3-ASR / 离线识别、Claude、Gemini、OpenAI、OpenRouter（:free）及原生 Realtime/Live WS。',
+          h5_title: '能力仿真与提示词缓存',
+          h5_desc: '为非实时或无原生工具调用端点提供仿真回退、Anthropic 3 断点缓存、OpenAI 粘性缓存与 8→4 滚动图像池。',
+          h6_title: '双击 Escape 急停与安全守卫',
+          h6_desc: 'PhysicalInputMonitor 双击 Escape 立即接管、SafetyGuardian 双层风控与 0600 权限本地凭据存储。',
+          sec_qs_title: '快速构建与运行',
+          sec_qs_sub: '使用仓库脚本完成工具链检查、单元测试、持久化本地签名与打包安装。',
+          copy_btn: '复制',
+          qs_note: '首次为 ~/Applications/Skydive.app 授予屏幕录制、辅助功能与麦克风权限后，后续 --install 重建可保留授权。',
+          sec_combo_title: '模型与语音组合',
+          sec_combo_sub: '完整配方与实测延迟见仓库 docs/MODEL_COMBOS.md。',
+          th_stack: '技术栈', th_cost: '成本', th_voice: '语音模式', th_notes: '说明',
+          t1_note: '自动适配 1024px 采集与本地模型延迟阈值',
+          t2_note: '严格 :free 故障转移与每日配额重置诊断',
+          t3_note: '自适应思考、3 断点缓存与严格交替角色',
+          t4_note: '双向实时音频 + 节流画面帧 + FIFO 工具',
+          sec_safe_title: '安全边界与模块架构',
+          sec_safe_sub: '8 个 Swift Package Manager 目标各司其职，敏感凭据默认保存在本地 0600 文件。',
+          s1_title: '物理接管与本地凭据',
+          s1_desc: '双击 Escape 立即中止会话并释放按键；移动鼠标或键入自动暂停；凭据存于 ~/Library/Application Support/Skydive/credentials.json（0600），支持环境变量回退。',
+          s2_title: '八模块清晰拆分',
+          s2_desc: 'SkydiveSupport、SkyPermissions、AccessibilitySupport、DesktopCapture、DesktopControl、SkydiveTransceiver、Skydive 主应用与 SkydiveHelper 常驻 XPC 代理。',
+          disc_title: '独立净室开源项目声明',
+          disc_body: 'Lucky Skydive 为独立净室开源复刻项目，与 Apple Inc. 或 OpenAI 均无隶属、赞助或背书关系。详见仓库 DISCLAIMER.md 与 LICENSE。'
+        }
+      };
+
+      langBtn.addEventListener('click', function () {
+        lang = lang === 'zh' ? 'en' : 'zh';
+        document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+        const entries = dict[lang];
+        document.querySelectorAll('[data-i18n]').forEach(function (el) {
+          const key = el.getAttribute('data-i18n');
+          if (entries[key]) el.textContent = entries[key];
+        });
+      });
+
+      copyBtn.addEventListener('click', function () {
+        const text = codeEl.textContent || '';
+        navigator.clipboard.writeText(text).then(function () {
+          const prev = copyBtn.textContent;
+          copyBtn.textContent = lang === 'zh' ? '已复制' : 'Copied';
+          setTimeout(function () { copyBtn.textContent = prev; }, 1600);
+        }).catch(function () {});
+      });
+    })();
+  </script>
+</body>
+</html>
